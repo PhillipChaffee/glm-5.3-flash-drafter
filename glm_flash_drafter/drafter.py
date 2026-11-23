@@ -28,7 +28,9 @@ DEFAULT_MASK_TOKEN_ID = 154_856
 DEFAULT_CONTEXT_WINDOW = 2048
 DEFAULT_MARKOV_RANK = 256
 DEFAULT_RMS_NORM_EPS = 1e-5
+DEFAULT_TEACHER_RMS_NORM_EPS = 1e-5
 _INIT_STD = 0.02
+_REQUIRED_FROZEN_TENSOR_KEYS = frozenset({"embed_tokens", "lm_head", "teacher_norm"})
 
 
 def _require_positive_int(value: int, name: str) -> None:
@@ -71,6 +73,8 @@ class GlmDrafterConfig:
         markov_rank: Rank of the vanilla sequential Markov logit correction head (`0` disables it).
         pre_fc_slot_norm: Optional per-slot RMSNorm applied before context projection (`fc`).
         rms_norm_eps: Numerical stabilization epsilon for draft RMSNorm modules.
+        teacher_rms_norm_eps: Epsilon for frozen target `teacher_norm` matching
+            `reference/glm-5.3-flash/config.json` (`text_config.rms_norm_eps = 1e-5`).
     """
 
     feature_set: FeatureSet
@@ -88,6 +92,7 @@ class GlmDrafterConfig:
     markov_rank: int = DEFAULT_MARKOV_RANK
     pre_fc_slot_norm: PreFcSlotNorm = "none"
     rms_norm_eps: float = DEFAULT_RMS_NORM_EPS
+    teacher_rms_norm_eps: float = DEFAULT_TEACHER_RMS_NORM_EPS
 
     def __post_init__(self) -> None:
         """Validate dimensions, head divisibility, and token bounds."""
@@ -114,6 +119,7 @@ class GlmDrafterConfig:
         _require_non_negative_int(self.context_window, "context_window")
         _require_non_negative_int(self.markov_rank, "markov_rank")
         _require_positive_float(self.rms_norm_eps, "rms_norm_eps")
+        _require_positive_float(self.teacher_rms_norm_eps, "teacher_rms_norm_eps")
 
 
 @dataclass(frozen=True)
@@ -277,15 +283,36 @@ def _copy_and_freeze_target_tensors(
     lm_head: nn.Linear,
     teacher_norm: nn.RMSNorm,
     frozen_tensors: Mapping[str, torch.Tensor],
-) -> None:  # pragma: no cover
+) -> None:
+    provided_keys = frozenset(frozen_tensors.keys())
+    missing_keys = sorted(_REQUIRED_FROZEN_TENSOR_KEYS - provided_keys)
+    if missing_keys:
+        message = f"frozen_tensors is missing required key(s): {missing_keys}."
+        raise ValueError(message)
+    unknown_keys = sorted(provided_keys - _REQUIRED_FROZEN_TENSOR_KEYS)
+    if unknown_keys:
+        message = f"frozen_tensors contains unknown key(s): {unknown_keys}."
+        raise ValueError(message)
+
+    targets: tuple[tuple[str, nn.Module, torch.Tensor], ...] = (
+        ("embed_tokens", embed_tokens, embed_tokens.weight),
+        ("lm_head", lm_head, lm_head.weight),
+        ("teacher_norm", teacher_norm, teacher_norm.weight),
+    )
+    for name, _, target_weight in targets:
+        source = frozen_tensors[name]
+        if tuple(source.shape) != tuple(target_weight.shape):
+            message = (
+                f"frozen_tensors[{name!r}] shape {tuple(source.shape)} does not match "
+                f"expected weight shape {tuple(target_weight.shape)}."
+            )
+            raise ValueError(message)
+
     with torch_mod.no_grad():
-        if "embed_tokens" in frozen_tensors:
-            embed_tokens.weight.copy_(frozen_tensors["embed_tokens"])
-        if "lm_head" in frozen_tensors:
-            lm_head.weight.copy_(frozen_tensors["lm_head"])
-        if "teacher_norm" in frozen_tensors:
-            teacher_norm.weight.copy_(frozen_tensors["teacher_norm"])
-    for frozen_module in (embed_tokens, lm_head, teacher_norm):
+        for name, _, target_weight in targets:
+            target_weight.copy_(frozen_tensors[name].detach())
+
+    for _, frozen_module, _ in targets:
         for param in frozen_module.parameters():
             param.requires_grad = False
 
@@ -304,7 +331,7 @@ def build_glm_dspark_drafter(
 
     Args:
         config: Drafter architecture and feature-set configuration.
-        frozen_tensors: Mapping containing optional `"embed_tokens"`, `"lm_head"`, and
+        frozen_tensors: Mapping containing `"embed_tokens"`, `"lm_head"`, and
             `"teacher_norm"` tensors copied from the frozen target model.
 
     Returns:
@@ -328,16 +355,26 @@ def _build_torch_drafter(
     class _RotaryEmbedding(module_base):  # type: ignore[valid-type,misc]
         def __init__(self, head_dim: int, theta: float) -> None:
             super().__init__()
-            steps = torch_mod.arange(0, head_dim, 2, dtype=torch_mod.float32) / head_dim
-            inv_freq = 1.0 / (theta**steps)
-            self.register_buffer("inv_freq", inv_freq, persistent=False)
+            self.head_dim = head_dim
+            self.theta = theta
 
         def forward(
             self,
             position_ids: torch.Tensor,
             dtype: torch.dtype,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            freqs = torch_mod.einsum("bi,j->bij", position_ids.to(torch_mod.float32), self.inv_freq)
+            steps = (
+                torch_mod.arange(
+                    0,
+                    self.head_dim,
+                    2,
+                    device=position_ids.device,
+                    dtype=torch_mod.float32,
+                )
+                / self.head_dim
+            )
+            inv_freq = 1.0 / (self.theta**steps)
+            freqs = torch_mod.einsum("bi,j->bij", position_ids.to(torch_mod.float32), inv_freq)
             emb = torch_mod.cat((freqs, freqs), dim=-1)
             return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
 
@@ -456,7 +493,7 @@ def _build_torch_drafter(
             self.confidence_head = nn_mod.Linear(cfg.hidden_size + cfg.markov_rank, 1, bias=True)
             self.embed_tokens = nn_mod.Embedding(cfg.vocab_size, cfg.hidden_size)
             self.lm_head = nn_mod.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
-            self.teacher_norm = nn_mod.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+            self.teacher_norm = nn_mod.RMSNorm(cfg.hidden_size, eps=cfg.teacher_rms_norm_eps)
 
         def project_context(self, context_features: torch.Tensor) -> torch.Tensor:
             if self.pre_fc_norms is not None:
@@ -469,8 +506,9 @@ def _build_torch_drafter(
             return projected
 
         def compute_teacher_logits(self, raw_m45: torch.Tensor) -> torch.Tensor:
-            logits: torch.Tensor = self.lm_head(self.teacher_norm(raw_m45))
-            return logits
+            with torch_mod.no_grad():
+                logits: torch.Tensor = self.lm_head(self.teacher_norm(raw_m45))
+                return logits
 
         def forward(
             self,
@@ -531,6 +569,7 @@ __all__ = [
     "DEFAULT_NUM_LAYERS",
     "DEFAULT_RMS_NORM_EPS",
     "DEFAULT_ROPE_THETA",
+    "DEFAULT_TEACHER_RMS_NORM_EPS",
     "GlmDrafterConfig",
     "ParameterCounts",
     "PreFcSlotNorm",
