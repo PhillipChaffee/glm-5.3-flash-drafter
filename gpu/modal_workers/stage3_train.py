@@ -1,0 +1,1115 @@
+"""Modal Stage 3 parallel drafter training and offline held-out evaluation workers."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+from glm_flash_drafter import budget as _budget
+from glm_flash_drafter import drafter as _drafter
+from glm_flash_drafter import features as _features
+from glm_flash_drafter import objectives as _objectives
+from glm_flash_drafter import offline_eval as _offline
+from glm_flash_drafter import trainer as _trainer
+from glm_flash_drafter.drafter import GlmDrafterConfig, PreFcSlotNorm, build_glm_dspark_drafter
+from glm_flash_drafter.feature_cache import CachedSampleView, FeatureCacheReader
+from glm_flash_drafter.features import (
+    CANONICAL_ARMS,
+    HIDDEN_SIZE,
+    FeatureSet,
+    FeatureSlot,
+    StreamMode,
+)
+from glm_flash_drafter.target_adapter import load_frozen_target_tensors
+from gpu.modal_workers import common as _common
+from gpu.modal_workers.common import (
+    DEFAULT_TARGET_MODEL_PATH,
+    EXPERIMENT_MOUNT_PATH,
+    RunReceipt,
+    build_run_receipt,
+    execute_budgeted_wave,
+    modal_gpu_spec,
+)
+
+if TYPE_CHECKING:
+    import types
+    from collections.abc import Callable, Iterator, Mapping, Sequence
+
+APP_NAME = "glm53-layer-stream-exp1-stage3"
+DEFAULT_ARTIFACTS_DIR = "artifacts/runs"
+DEFAULT_EVAL_OUT_DIR = "artifacts/runs/stage3_eval"
+DEFAULT_TRAIN_ESTIMATED_USD = 40.0
+DEFAULT_EVAL_ESTIMATED_USD = 8.0
+CHECKPOINT_WEIGHTS_FILENAME = "checkpoint.pt"
+RANKINGS_FILENAME = "stage3_arm_rankings.json"
+FINALISTS_FILENAME = "top2_finalists.json"
+
+_BYTES_PER_GIB = 1024.0**3
+_VALID_STREAM_MODES = frozenset(
+    {"raw_mean", "stream_0", "stream_1", "stream_2", "stream_3", "concat4"}
+)
+_VALID_PRE_FC_NORMS: dict[str, PreFcSlotNorm] = {"none": "none", "per_slot_rms": "per_slot_rms"}
+
+
+@dataclass(frozen=True)
+class _WorkerRuntime:
+    torch_mod: types.ModuleType
+    drafter: object
+    device: str
+
+
+@dataclass(frozen=True)
+class _AnchorBlock:
+    anchor_pos: int
+    draft_token_ids: tuple[int, ...]
+    target_token_ids: tuple[int, ...]
+    prev_token_ids: tuple[int, ...]
+    valid_mask: tuple[int, ...]
+    full_eight_eligible: bool
+
+
+@dataclass
+class _TrainLoopState:
+    step: int
+    tokens_seen: int
+    cursor_idx: int
+    block_idx: int = 0
+    final_loss: float = 0.0
+
+
+def serialize_feature_set(feature_set: FeatureSet) -> list[dict[str, Any]]:
+    """Serialize a ``FeatureSet`` into JSON-safe slot dictionaries for remote workers."""
+    return [
+        {
+            "decoder_index": slot.decoder_index,
+            "stream_mode": slot.stream_mode,
+            "normalization": slot.normalization,
+        }
+        for slot in feature_set.slots
+    ]
+
+
+def deserialize_feature_set(
+    arm_name: str, serialized_slots: Sequence[Mapping[str, Any]]
+) -> FeatureSet:
+    """Reconstruct a validated ``FeatureSet`` from serialized slot dictionaries."""
+    if not serialized_slots:
+        message = f"Serialized slots for arm {arm_name!r} must be non-empty."
+        raise ValueError(message)
+    slots: list[FeatureSlot] = []
+    for entry in serialized_slots:
+        mode_key = str(entry["stream_mode"])
+        if mode_key not in _VALID_STREAM_MODES:
+            message = f"Unsupported stream_mode {mode_key!r} for arm {arm_name!r}."
+            raise ValueError(message)
+        slots.append(
+            FeatureSlot(
+                int(entry["decoder_index"]),
+                cast("StreamMode", mode_key),
+                str(entry.get("normalization", "none")),
+            )
+        )
+    return FeatureSet(name=arm_name, slots=tuple(slots))
+
+
+def load_candidate_c_feature_set(candidate_c_path: Path) -> FeatureSet:
+    """Load Candidate C's ``FeatureSet`` locally from a JSON manifest file."""
+    raw = json.loads(candidate_c_path.read_text(encoding="utf-8"))
+    arm_name = str(raw.get("name", "C")) if isinstance(raw, dict) else "C"
+    entries = raw.get("slots") if isinstance(raw, dict) else raw
+    if not isinstance(entries, list) or not entries:
+        message = f"Expected non-empty slot list in {candidate_c_path}."
+        raise ValueError(message)
+    return deserialize_feature_set(arm_name, entries)
+
+
+def resolve_stage3_arms(candidate_c_path: Path | None = None) -> tuple[FeatureSet, ...]:
+    """Return the deduplicated Stage 3 arm suite including optional Candidate C."""
+    arms = list(CANONICAL_ARMS.values())
+    if candidate_c_path is not None:
+        arms.append(load_candidate_c_feature_set(candidate_c_path))
+    return _features.deduplicate_arms(arms)
+
+
+def _resolve_single_arm(arm_name: str, candidate_c: str | None) -> FeatureSet:
+    if arm_name in CANONICAL_ARMS:
+        return CANONICAL_ARMS[arm_name]
+    if (
+        candidate_c is not None
+        and (cand := load_candidate_c_feature_set(Path(candidate_c))).name == arm_name
+    ):
+        return cand
+    message = f"Unknown arm {arm_name!r}; expected one of {sorted(CANONICAL_ARMS)} or Candidate C."
+    raise ValueError(message)
+
+
+def _parse_pre_fc_norm(value: str) -> PreFcSlotNorm:
+    if value not in _VALID_PRE_FC_NORMS:
+        message = f"pre_fc_slot_norm must be one of {sorted(_VALID_PRE_FC_NORMS)}, got {value!r}."
+        raise ValueError(message)
+    return _VALID_PRE_FC_NORMS[value]
+
+
+def _try_import_modal() -> types.ModuleType | None:
+    try:
+        return importlib.import_module("modal")
+    except ImportError:
+        return None
+
+
+def _directory_size_gib(path: Path) -> float:
+    return (
+        sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / _BYTES_PER_GIB
+        if path.exists()
+        else 0.0
+    )
+
+
+def _commit_volume(volume: object | None) -> None:
+    if callable(commit := getattr(volume, "commit", None)):
+        commit()
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _receipt_from_payload(payload: dict[str, Any]) -> RunReceipt:
+    r = payload["receipt"]
+    return RunReceipt(
+        str(r["run_id"]),
+        float(r["elapsed_seconds"]),
+        float(r["gpu_usd"]),
+        float(r["cpu_ram_usd"]),
+        float(r.get("incremental_volume_gib", 0.0)),
+    )
+
+
+def _invoke_remote(
+    remote_handle: object,
+    timeout_s: int,
+    kwargs: dict[str, Any],
+    *,
+    gpu_spec: str | None = None,
+) -> dict[str, Any]:
+    with_options = getattr(remote_handle, "with_options", None)
+    if callable(with_options):
+        opts: dict[str, Any] = {"timeout": timeout_s}
+        if gpu_spec is not None:
+            opts["gpu"] = gpu_spec
+        return cast("dict[str, Any]", with_options(**opts).remote(**kwargs))
+    return cast("Callable[..., dict[str, Any]]", remote_handle)(**kwargs)
+
+
+def _select_device(torch_mod: types.ModuleType) -> str:
+    cuda = getattr(torch_mod, "cuda", None)
+    return (
+        "cuda"
+        if cuda and callable(getattr(cuda, "is_available", None)) and cuda.is_available()
+        else "cpu"
+    )
+
+
+def _load_drafter_frozen_tensors(model_path: str, *, device: str) -> dict[str, Any]:
+    model_dir = Path(model_path)
+    raw = load_frozen_target_tensors(
+        model_dir, model_dir / "model.safetensors.index.json", framework="pt", device=device
+    )
+    return {
+        "embed_tokens": raw["model.language_model.embed_tokens.weight"],
+        "lm_head": raw["lm_head.weight"],
+        "teacher_norm": raw["model.language_model.norm.weight"],
+    }
+
+
+def _tensor_sha256(torch_mod: types.ModuleType, tensor: object) -> str:
+    t_mod = cast("Any", torch_mod)
+    detached = cast("Any", tensor).detach().to(device="cpu", dtype=t_mod.float32).contiguous()
+    return hashlib.sha256(bytes(detached.numpy().tobytes())).hexdigest()
+
+
+def _derive_param_seed(param_name: str, base_seed: int) -> int:
+    key = json.dumps([base_seed, "trunk", param_name], separators=(",", ":")).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "big") & ((1 << 63) - 1)
+
+
+def _init_normal_seeded(torch_mod: types.ModuleType, param: object, seed: int) -> None:
+    t, p = cast("Any", torch_mod), cast("Any", param)
+    gen = t.Generator(device="cpu")
+    gen.manual_seed(seed)
+    buf = t.empty(tuple(p.shape), dtype=t.float32)
+    buf.normal_(mean=0.0, std=0.02, generator=gen)
+    p.copy_(buf.to(device=p.device, dtype=p.dtype))
+
+
+def _apply_matched_shared_init(
+    runtime: _WorkerRuntime, feature_set: FeatureSet, base_seed: int
+) -> tuple[dict[str, str], dict[str, str]]:
+    t_mod, drafter = cast("Any", runtime.torch_mod), cast("Any", runtime.drafter)
+    fc_weight, hidden = drafter.fc.weight, drafter.config.hidden_size
+    fc_hashes: dict[str, str] = {}
+    trunk_hashes: dict[str, str] = {}
+    with t_mod.no_grad():
+        for name, param in drafter.named_parameters():
+            if name.startswith(("fc.", "pre_fc_norms.")):
+                continue
+            if param.requires_grad:
+                if len(param.shape) == 1 and "norm" in name:
+                    param.fill_(1.0)
+                elif name.endswith(".bias"):
+                    param.zero_()
+                else:
+                    _init_normal_seeded(
+                        runtime.torch_mod, param, _derive_param_seed(name, base_seed)
+                    )
+            trunk_hashes[name] = _tensor_sha256(runtime.torch_mod, param)
+        col = 0
+        for slot in feature_set.slots:
+            cols = slot.width_units * hidden
+            col_slice = fc_weight[:, col : col + cols]
+            _init_normal_seeded(
+                runtime.torch_mod,
+                col_slice,
+                _trainer.derive_feature_block_seed(slot, base_seed=base_seed),
+            )
+            fc_hashes[slot.slot_id] = _tensor_sha256(runtime.torch_mod, col_slice)
+            col += cols
+    return trunk_hashes, fc_hashes
+
+
+def _assert_teacher_norm_frozen(drafter: object) -> None:
+    params = list(cast("Any", drafter).teacher_norm.parameters())
+    if not params or any(bool(p.requires_grad) for p in params):
+        msg = "teacher_norm must remain frozen (requires_grad=False)."
+        raise RuntimeError(msg)
+
+
+def _decode_sample_tensors(
+    runtime: _WorkerRuntime, sample: CachedSampleView, width_units: int
+) -> tuple[object, object]:
+    t, seq_len = cast("Any", runtime.torch_mod), len(sample.token_ids)
+    feat = t.frombuffer(bytearray(sample.feature_bytes), dtype=t.uint16).clone().view(t.bfloat16)
+    ctx = feat.reshape((width_units, seq_len, HIDDEN_SIZE)).to(device=runtime.device)
+    ctx = ctx.permute(1, 0, 2).reshape(1, seq_len, -1)
+    t_raw = t.frombuffer(bytearray(sample.teacher_bytes), dtype=t.uint16).clone().view(t.bfloat16)
+    teacher = t_raw.reshape((1, seq_len, HIDDEN_SIZE)).to(device=runtime.device)
+    return cast("object", ctx), cast("object", teacher)
+
+
+def _build_rng_state_hash(torch_mod: types.ModuleType, step: int, seed: int) -> str:
+    get_rng = getattr(torch_mod, "get_rng_state", None)
+    if callable(get_rng):
+        return hashlib.sha256(bytes(cast("Any", get_rng()).numpy().tobytes())).hexdigest()
+    return hashlib.sha256(f"{seed}:{step}".encode()).hexdigest()
+
+
+def _extract_anchor_blocks(
+    sample: CachedSampleView,
+    block_size: int = _drafter.DEFAULT_BLOCK_SIZE,
+    mask_token_id: int = _drafter.DEFAULT_MASK_TOKEN_ID,
+) -> list[_AnchorBlock]:
+    seq_len = len(sample.token_ids)
+    blocks: list[_AnchorBlock] = []
+    pos = 1
+    while pos < seq_len:
+        if not sample.loss_mask[pos]:
+            pos += 1
+            continue
+        span = min(block_size, seq_len - pos)
+        targets = list(sample.token_ids[pos : pos + span])
+        valid = [int(sample.loss_mask[pos + j]) for j in range(span)]
+        full_eight = span == block_size and all(valid)
+        if span < block_size:
+            pad = block_size - span
+            targets.extend([mask_token_id] * pad)
+            valid.extend([0] * pad)
+        anchor_idx = pos - 1
+        anchor_tok = sample.token_ids[anchor_idx]
+        blocks.append(
+            _AnchorBlock(
+                anchor_pos=anchor_idx,
+                draft_token_ids=(anchor_tok, *([mask_token_id] * (block_size - 1))),
+                target_token_ids=tuple(targets),
+                prev_token_ids=(anchor_tok, *targets[:-1]),
+                valid_mask=tuple(valid),
+                full_eight_eligible=full_eight,
+            )
+        )
+        pos += block_size
+    return blocks
+
+
+def _forward_block_logits(
+    runtime: _WorkerRuntime,
+    context_features: object,
+    teacher_m45: object,
+    block: _AnchorBlock,
+) -> tuple[object, object, object]:
+    t_mod, drafter = cast("Any", runtime.torch_mod), cast("Any", runtime.drafter)
+    block_size, seq_len = drafter.config.block_size, int(cast("Any", context_features).shape[1])
+    mask_rows = _drafter.build_document_window_mask(
+        anchor_position=block.anchor_pos,
+        context_doc_ids=(0,) * seq_len,
+        anchor_doc_id=0,
+        block_size=block_size,
+        context_window=getattr(drafter.config, "context_window", _drafter.DEFAULT_CONTEXT_WINDOW),
+    )
+    attn_mask = (
+        t_mod.tensor(mask_rows, dtype=t_mod.bool, device=runtime.device).unsqueeze(0).unsqueeze(0)
+    )
+    ctx_pos = t_mod.arange(seq_len, dtype=t_mod.long, device=runtime.device)
+    draft_pos = t_mod.arange(
+        block.anchor_pos, block.anchor_pos + block_size, dtype=t_mod.long, device=runtime.device
+    )
+    pos_ids = t_mod.cat([ctx_pos, draft_pos], dim=0).unsqueeze(0)
+    draft_ids = t_mod.tensor([block.draft_token_ids], dtype=t_mod.long, device=runtime.device)
+    prev_ids = t_mod.tensor([block.prev_token_ids], dtype=t_mod.long, device=runtime.device)
+    out = drafter(
+        draft_token_ids=draft_ids,
+        context_features=context_features,
+        position_ids=pos_ids,
+        attention_mask=attn_mask,
+        prev_token_ids=prev_ids,
+    )
+    end_pos = min(block.anchor_pos + block_size, seq_len)
+    t_slice = cast("Any", teacher_m45)[:, block.anchor_pos : end_pos, :]
+    if int(t_slice.shape[1]) < block_size:
+        pad = block_size - int(t_slice.shape[1])
+        t_slice = t_mod.cat([t_slice, t_slice[:, -1:, :].expand(-1, pad, -1)], dim=1)
+    return (
+        out["logits"].to(t_mod.float32),
+        drafter.compute_teacher_logits(t_slice).to(t_mod.float32),
+        out["confidence_logits"],
+    )
+
+
+def _compute_block_loss_tensor(
+    runtime: _WorkerRuntime,
+    context_features: object,
+    teacher_m45: object,
+    block: _AnchorBlock,
+) -> tuple[object, float, int]:
+    t_mod = cast("Any", runtime.torch_mod)
+    functional = t_mod.nn.functional
+    block_size = cast("Any", runtime.drafter).config.block_size
+    draft_raw, teacher_raw, conf_logits = _forward_block_logits(
+        runtime, context_features, teacher_m45, block
+    )
+    draft_logits = cast("Any", draft_raw)
+    teacher_probs = functional.softmax(teacher_raw, dim=-1)
+    draft_probs = functional.softmax(draft_logits, dim=-1)
+    target_ids = t_mod.tensor([block.target_token_ids], dtype=t_mod.long, device=runtime.device)
+    valid_t = t_mod.tensor([block.valid_mask], dtype=t_mod.float32, device=runtime.device)
+    ce = functional.cross_entropy(
+        draft_logits.reshape(-1, draft_logits.shape[-1]), target_ids.reshape(-1), reduction="none"
+    ).reshape(1, block_size)
+    tv = 0.5 * (teacher_probs - draft_probs).abs().sum(dim=-1)
+    decay = t_mod.tensor(
+        _objectives.position_decay_weights(block_size), dtype=t_mod.float32, device=runtime.device
+    ).unsqueeze(0)
+    token_num = (decay * (_objectives.CE_WEIGHT * ce + _objectives.TV_WEIGHT * tv) * valid_t).sum()
+    conf_num = t_mod.tensor(0.0, dtype=t_mod.float32, device=runtime.device)
+    if conf_logits is not None:
+        targets = (1.0 - tv.detach()).clamp(0.0, 1.0)
+        conf_bce = functional.binary_cross_entropy_with_logits(
+            cast("Any", conf_logits).to(t_mod.float32), targets, reduction="none"
+        )
+        conf_num = (decay * conf_bce * valid_t).sum()
+    loss_sum = token_num + _objectives.CONF_WEIGHT * conf_num
+    return (
+        cast("object", loss_sum),
+        float(loss_sum.detach().item()),
+        int(sum(block.valid_mask)),
+    )
+
+
+def _save_training_checkpoint(
+    runtime: _WorkerRuntime,
+    optimizer: object,
+    checkpoint_dir: Path,
+    train_cfg: _trainer.TrainingRunConfig,
+    state: _TrainLoopState,
+) -> _trainer.ExactResumeMetadata:
+    _assert_teacher_norm_frozen(runtime.drafter)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    cursor_str = (
+        f"sample={state.cursor_idx}:block={state.block_idx}:"
+        f"step={state.step}:tokens={state.tokens_seen}"
+    )
+    get_rng = getattr(runtime.torch_mod, "get_rng_state", None)
+    rng_state = get_rng() if callable(get_rng) else None
+    metadata = _trainer.ExactResumeMetadata(
+        arm_name=train_cfg.arm_name,
+        step=state.step,
+        tokens_seen=state.tokens_seen,
+        feature_slot_ids=tuple(slot.slot_id for slot in train_cfg.feature_set.slots),
+        pre_fc_slot_norm=train_cfg.pre_fc_slot_norm,
+        data_cursor_hash=hashlib.sha256(cursor_str.encode()).hexdigest(),
+        teacher_norm_frozen=True,
+        rng_state_hash=_build_rng_state_hash(runtime.torch_mod, state.step, train_cfg.seed),
+    )
+    weights_path = checkpoint_dir / CHECKPOINT_WEIGHTS_FILENAME
+    fd, tmp_name = tempfile.mkstemp(dir=checkpoint_dir, prefix=".checkpoint.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        cast("Any", runtime.torch_mod).save(
+            {
+                "model_state_dict": cast("Any", runtime.drafter).state_dict(),
+                "optimizer_state_dict": cast("Any", optimizer).state_dict(),
+                "rng_state": rng_state,
+                "step": state.step,
+                "tokens_seen": state.tokens_seen,
+                "sample_index": state.cursor_idx,
+                "block_index": state.block_idx,
+            },
+            tmp_path,
+        )
+        tmp_path.replace(weights_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    _trainer.save_resume_metadata(checkpoint_dir, metadata)
+    return metadata
+
+
+def _maybe_resume_checkpoint(
+    runtime: _WorkerRuntime,
+    optimizer: object,
+    checkpoint_dir: Path,
+    train_cfg: _trainer.TrainingRunConfig,
+) -> _TrainLoopState:
+    meta_path = checkpoint_dir / _trainer.RESUME_METADATA_FILENAME
+    weights_path = checkpoint_dir / CHECKPOINT_WEIGHTS_FILENAME
+    if not meta_path.is_file() or not weights_path.is_file():
+        return _TrainLoopState(step=0, tokens_seen=0, cursor_idx=0, block_idx=0)
+    metadata = _trainer.load_and_verify_resume_metadata(
+        checkpoint_dir, train_cfg.feature_set, train_cfg.pre_fc_slot_norm
+    )
+    payload = cast("Any", runtime.torch_mod).load(weights_path, map_location=runtime.device)
+    cast("Any", runtime.drafter).load_state_dict(payload["model_state_dict"])
+    cast("Any", optimizer).load_state_dict(payload["optimizer_state_dict"])
+    set_rng = getattr(runtime.torch_mod, "set_rng_state", None)
+    rng_state = payload.get("rng_state")
+    if rng_state is not None and callable(set_rng):
+        set_rng(
+            rng_state.to(device="cpu") if callable(getattr(rng_state, "to", None)) else rng_state
+        )
+    _assert_teacher_norm_frozen(runtime.drafter)
+    return _TrainLoopState(
+        metadata.step,
+        metadata.tokens_seen,
+        int(payload.get("sample_index", 0)),
+        int(payload.get("block_index", 0)),
+    )
+
+
+def _stream_split_samples(
+    reader: FeatureCacheReader, split: str, start_index: int = 0
+) -> Iterator[tuple[int, CachedSampleView]]:
+    index = start_index
+    while True:
+        try:
+            sample = reader.read_sample(index)
+        except IndexError:
+            return
+        if sample.split == split:
+            yield index, sample
+        index += 1
+
+
+def _run_optimizer_step(
+    runtime: _WorkerRuntime,
+    optimizer: object,
+    step_items: Sequence[tuple[CachedSampleView, _AnchorBlock]],
+    width_units: int,
+    max_grad_norm: float,
+) -> float:
+    total_valid = sum(sum(block.valid_mask) for _, block in step_items)
+    step_pairs: list[tuple[float, int]] = []
+    decoded_sample_id: int | None = None
+    ctx: object = None
+    teacher: object = None
+    for sample, block in step_items:
+        if sample.sample_index != decoded_sample_id:
+            ctx, teacher = _decode_sample_tensors(runtime, sample, width_units)
+            decoded_sample_id = sample.sample_index
+        loss_t, loss_sum, valid_count = _compute_block_loss_tensor(runtime, ctx, teacher, block)
+        (cast("Any", loss_t) / float(total_valid)).backward()
+        step_pairs.append((loss_sum, valid_count))
+    mean_loss = _trainer.accumulate_valid_count_loss(step_pairs)
+    trainable = [p for p in cast("Any", runtime.drafter).parameters() if p.requires_grad]
+    cast("Any", runtime.torch_mod).nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+    cast("Any", optimizer).step()
+    cast("Any", optimizer).zero_grad()
+    return mean_loss
+
+
+def _run_training_samples(  # noqa: PLR0913 - bundles training loop state and dependencies
+    runtime: _WorkerRuntime,
+    optimizer: object,
+    sample_stream: Iterator[tuple[int, CachedSampleView]],
+    train_cfg: _trainer.TrainingRunConfig,
+    checkpoint_dir: Path,
+    state: _TrainLoopState,
+) -> int:
+    cast("Any", runtime.drafter).train()
+    width_units = train_cfg.feature_set.total_width_units
+    step_block_limit = train_cfg.batch_size * train_cfg.grad_accum_steps
+    pending: list[tuple[CachedSampleView, _AnchorBlock]] = []
+    seen_samples = 0
+
+    for sample_idx, sample in sample_stream:
+        seen_samples += 1
+        if state.tokens_seen >= train_cfg.total_tokens:
+            break
+        blocks = _extract_anchor_blocks(sample)
+        start_b = state.block_idx if sample_idx == state.cursor_idx else 0
+        state.block_idx = 0
+        for b_idx in range(start_b, len(blocks)):
+            block = blocks[b_idx]
+            valid_count = int(sum(block.valid_mask))
+            if valid_count == 0:
+                continue
+            pending.append((sample, block))
+            state.tokens_seen += valid_count
+            next_sample = sample_idx + 1 if b_idx + 1 >= len(blocks) else sample_idx
+            next_block = 0 if b_idx + 1 >= len(blocks) else b_idx + 1
+            state.cursor_idx, state.block_idx = next_sample, next_block
+            if len(pending) >= step_block_limit or state.tokens_seen >= train_cfg.total_tokens:
+                state.final_loss = _run_optimizer_step(
+                    runtime, optimizer, pending, width_units, train_cfg.max_grad_norm
+                )
+                pending.clear()
+                state.step += 1
+                if state.step % train_cfg.checkpoint_every_steps == 0:
+                    _save_training_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg, state)
+                if state.tokens_seen >= train_cfg.total_tokens:
+                    break
+        if state.tokens_seen >= train_cfg.total_tokens:
+            break
+        state.cursor_idx, state.block_idx = sample_idx + 1, 0
+
+    if pending:
+        state.final_loss = _run_optimizer_step(
+            runtime, optimizer, pending, width_units, train_cfg.max_grad_norm
+        )
+        state.step += 1
+    return seen_samples
+
+
+def _execute_stage3_train_arm(  # noqa: PLR0913 - GPU worker configuration surface
+    *,
+    arm_name: str,
+    serialized_slots: list[dict[str, Any]],
+    cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",
+    checkpoints_root: str = f"{EXPERIMENT_MOUNT_PATH}/checkpoints",
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
+    run_id: str = "stage3_train_H",
+    stage: str = "stage_3",
+    seed: int = _trainer.DEFAULT_SEED,
+    learning_rate: float = _trainer.DEFAULT_LEARNING_RATE,
+    batch_size: int = _trainer.DEFAULT_BATCH_SIZE,
+    grad_accum_steps: int = _trainer.DEFAULT_GRAD_ACCUM_STEPS,
+    total_tokens: int = _trainer.DEFAULT_TOTAL_TOKENS,
+    pre_fc_slot_norm: str = "none",
+    checkpoint_every_steps: int = _trainer.DEFAULT_CHECKPOINT_EVERY_STEPS,
+    verify_resume: bool = False,
+    split: str = "train",
+) -> dict[str, Any]:
+    """GPU-only Stage 3 single-arm drafter trainer writing to ``/experiment/checkpoints/<arm>/``."""
+    started = time.monotonic()
+    norm_mode = _parse_pre_fc_norm(pre_fc_slot_norm)
+    feature_set = deserialize_feature_set(arm_name, serialized_slots)
+    train_cfg = _trainer.TrainingRunConfig(
+        arm_name=arm_name,
+        feature_set=feature_set,
+        seed=seed,
+        learning_rate=learning_rate,
+        batch_size=batch_size,
+        grad_accum_steps=grad_accum_steps,
+        total_tokens=total_tokens,
+        pre_fc_slot_norm=norm_mode,
+        checkpoint_every_steps=checkpoint_every_steps,
+    )
+    torch_mod = importlib.import_module("torch")
+    t_mod = cast("Any", torch_mod)
+    device = _select_device(torch_mod)
+    t_mod.manual_seed(train_cfg.seed)
+    frozen = _load_drafter_frozen_tensors(model_path, device=device)
+    drafter = build_glm_dspark_drafter(train_cfg.to_drafter_config(), frozen).to(
+        device=device, dtype=t_mod.bfloat16
+    )
+    runtime = _WorkerRuntime(torch_mod=torch_mod, drafter=drafter, device=device)
+    _assert_teacher_norm_frozen(drafter)
+    trunk_hashes, fc_hashes = _apply_matched_shared_init(runtime, feature_set, train_cfg.seed)
+    trainable = [param for param in drafter.parameters() if param.requires_grad]
+    optimizer = t_mod.optim.AdamW(
+        trainable, lr=train_cfg.learning_rate, weight_decay=train_cfg.weight_decay
+    )
+
+    checkpoint_dir = Path(checkpoints_root) / arm_name
+    before_gib = _directory_size_gib(checkpoint_dir)
+    state = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg)
+    reader = FeatureCacheReader(Path(cache_dir), feature_set)
+    resume_verified = False
+    try:
+        stream = _stream_split_samples(reader, split, start_index=state.cursor_idx)
+        seen = _run_training_samples(runtime, optimizer, stream, train_cfg, checkpoint_dir, state)
+        if seen == 0 and state.step == 0:
+            message = f"No cached samples found for split {split!r} in {cache_dir}."
+            raise ValueError(message)
+        final_meta = _save_training_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg, state)
+        if verify_resume:
+            rel = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg)
+            rel_rng = _build_rng_state_hash(torch_mod, rel.step, train_cfg.seed)
+            expected_cursor = (state.step, state.tokens_seen, state.cursor_idx, state.block_idx)
+            actual_cursor = (rel.step, rel.tokens_seen, rel.cursor_idx, rel.block_idx)
+            if actual_cursor != expected_cursor or rel_rng != final_meta.rng_state_hash:
+                message = "Exact-resume verification mismatch after reloading checkpoint.pt."
+                raise RuntimeError(message)
+            resume_verified = True
+    finally:
+        reader.close()
+        _commit_volume(_EXPERIMENT_VOLUME)
+
+    after_gib = _directory_size_gib(checkpoint_dir)
+    receipt = build_run_receipt(
+        stage,
+        run_id,
+        time.monotonic() - started,
+        incremental_volume_gib=max(0.0, after_gib - before_gib),
+    )
+    return {
+        "receipt": asdict(receipt),
+        "arm_name": arm_name,
+        "step": state.step,
+        "tokens_seen": state.tokens_seen,
+        "final_loss": state.final_loss,
+        "checkpoint_dir": str(checkpoint_dir),
+        "resume_verified": resume_verified,
+        "teacher_norm_frozen": True,
+        "trunk_hashes": trunk_hashes,
+        "fc_block_hashes": fc_hashes,
+    }
+
+
+def _evaluate_sample_blocks(
+    runtime: _WorkerRuntime, sample: CachedSampleView, width_units: int
+) -> list[_offline.AnchorEvalRecord]:
+    functional = cast("Any", runtime.torch_mod).nn.functional
+    ctx, teacher = _decode_sample_tensors(runtime, sample, width_units)
+    block_size = cast("Any", runtime.drafter).config.block_size
+    domain = sample.family.split("_", maxsplit=1)[0]
+    records: list[_offline.AnchorEvalRecord] = []
+    for block in _extract_anchor_blocks(sample, block_size=block_size):
+        draft_logits, teacher_logits, _ = _forward_block_logits(runtime, ctx, teacher, block)
+        draft_probs = functional.softmax(draft_logits, dim=-1)
+        teacher_probs = functional.softmax(teacher_logits, dim=-1)
+        tv = 0.5 * (teacher_probs - draft_probs).abs().sum(dim=-1).squeeze(0)
+        overlaps = tuple(max(0.0, min(1.0, 1.0 - float(val))) for val in tv.tolist())
+        records.append(
+            _offline.AnchorEvalRecord(
+                sample.family, domain, block.anchor_pos, block.full_eight_eligible, overlaps
+            )
+        )
+    return records
+
+
+def _execute_stage3_offline_eval_arm(  # noqa: PLR0913 - remote GPU worker configuration surface
+    *,
+    arm_name: str,
+    serialized_slots: list[dict[str, Any]],
+    cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",
+    checkpoints_root: str = f"{EXPERIMENT_MOUNT_PATH}/checkpoints",
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
+    run_id: str = "stage3_eval_H",
+    stage: str = "stage_3",
+    pre_fc_slot_norm: str = "none",
+    split: str = "val",
+    long_context_threshold: int = 2048,
+) -> dict[str, Any]:
+    """GPU-only Stage 3 held-out offline evaluator for one trained drafter arm."""
+    started = time.monotonic()
+    norm_mode = _parse_pre_fc_norm(pre_fc_slot_norm)
+    feature_set = deserialize_feature_set(arm_name, serialized_slots)
+    checkpoint_dir = Path(checkpoints_root) / arm_name
+    _trainer.load_and_verify_resume_metadata(checkpoint_dir, feature_set, norm_mode)
+
+    torch_mod = importlib.import_module("torch")
+    t_mod = cast("Any", torch_mod)
+    device = _select_device(torch_mod)
+    frozen = _load_drafter_frozen_tensors(model_path, device=device)
+    drafter = build_glm_dspark_drafter(
+        GlmDrafterConfig(feature_set=feature_set, pre_fc_slot_norm=norm_mode), frozen
+    ).to(device=device, dtype=t_mod.bfloat16)
+    payload = t_mod.load(checkpoint_dir / CHECKPOINT_WEIGHTS_FILENAME, map_location=device)
+    drafter.load_state_dict(payload["model_state_dict"])
+    _assert_teacher_norm_frozen(drafter)
+    drafter.eval()
+    runtime = _WorkerRuntime(torch_mod=torch_mod, drafter=drafter, device=device)
+
+    reader = FeatureCacheReader(Path(cache_dir), feature_set)
+    records: list[_offline.AnchorEvalRecord] = []
+    try:
+        seen_samples = 0
+        with t_mod.no_grad():
+            for _, sample in _stream_split_samples(reader, split):
+                seen_samples += 1
+                records.extend(
+                    _evaluate_sample_blocks(runtime, sample, feature_set.total_width_units)
+                )
+        if seen_samples == 0:
+            message = f"No cached samples found for split {split!r} in {cache_dir}."
+            raise ValueError(message)
+    finally:
+        reader.close()
+        _commit_volume(_EXPERIMENT_VOLUME)
+
+    report = _offline.summarize_offline_arm(
+        arm_name, records, long_context_threshold=long_context_threshold
+    )
+    receipt = build_run_receipt(stage, run_id, time.monotonic() - started)
+    return {
+        "receipt": asdict(receipt),
+        "arm_name": arm_name,
+        "checkpoint_dir": str(checkpoint_dir),
+        "report": asdict(report),
+    }
+
+
+def _offline_report_from_dict(raw: Mapping[str, Any]) -> _offline.OfflineArmReport:
+    return _offline.OfflineArmReport(
+        str(raw["arm_name"]),
+        float(raw["s_tau"]),
+        tuple(float(v) for v in raw["survival_by_pos"]),
+        tuple(float(v) for v in raw["mean_overlap_by_pos"]),
+        int(raw["eligible_anchor_count"]),
+        int(raw["censored_block_count"]),
+        {str(k): float(v) for k, v in raw["by_domain_s_tau"].items()},
+        {str(k): float(v) for k, v in raw["by_length_bin_s_tau"].items()},
+        {str(k): float(v) for k, v in raw["family_s_tau"].items()},
+    )
+
+
+def _verify_wave_shared_init(results_by_arm: Mapping[str, dict[str, Any]]) -> None:
+    items = [r for r in results_by_arm.values() if "trunk_hashes" in r and "fc_block_hashes" in r]
+    if len(items) < 2:  # noqa: PLR2004
+        return
+    ref = items[0]
+    for cand in items[1:]:
+        _trainer.assert_matched_shared_init(
+            ref["trunk_hashes"],
+            cand["trunk_hashes"],
+            ref["fc_block_hashes"],
+            cand["fc_block_hashes"],
+        )
+
+
+def run_stage3_arm(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+    arm: str = "H",
+    verify_resume: bool = False,  # noqa: FBT001, FBT002 - Modal CLI flag
+    candidate_c: str | None = None,
+    cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",
+    checkpoints_root: str = f"{EXPERIMENT_MOUNT_PATH}/checkpoints",
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
+    budget_file: str = "artifacts/budget.json",
+    gates_file: str = "artifacts/gates.json",
+    artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
+    run_id: str | None = None,
+    estimated_usd: float = DEFAULT_TRAIN_ESTIMATED_USD,
+    stage: str = "stage_3",
+    seed: int = _trainer.DEFAULT_SEED,
+    learning_rate: float = _trainer.DEFAULT_LEARNING_RATE,
+    batch_size: int = _trainer.DEFAULT_BATCH_SIZE,
+    grad_accum_steps: int = _trainer.DEFAULT_GRAD_ACCUM_STEPS,
+    total_tokens: int = _trainer.DEFAULT_TOTAL_TOKENS,
+    pre_fc_slot_norm: str = "none",
+    checkpoint_every_steps: int = _trainer.DEFAULT_CHECKPOINT_EVERY_STEPS,
+) -> dict[str, Any]:
+    """Local controller: reserve budget, train one Stage 3 arm, commit ledger & Gate 3a."""
+    if verify_resume:
+        _budget.GateLedger(Path(gates_file)).assert_prerequisite_passed("gate_3a_single_arm_resume")
+    feature_set = _resolve_single_arm(arm, candidate_c)
+    resolved_run_id = run_id or f"stage3_train_{arm}"
+    gpu_spec = modal_gpu_spec(stage)
+    ledger = _budget.BudgetLedger(Path(budget_file), experiment_id=_budget.DEFAULT_EXPERIMENT_ID)
+    result_box: dict[str, dict[str, Any]] = {}
+    base_kw: dict[str, Any] = {
+        "arm_name": feature_set.name,
+        "serialized_slots": serialize_feature_set(feature_set),
+        "cache_dir": cache_dir,
+        "checkpoints_root": checkpoints_root,
+        "model_path": model_path,
+        "stage": stage,
+        "seed": seed,
+        "learning_rate": learning_rate,
+        "batch_size": batch_size,
+        "grad_accum_steps": grad_accum_steps,
+        "total_tokens": total_tokens,
+        "pre_fc_slot_norm": pre_fc_slot_norm,
+        "checkpoint_every_steps": checkpoint_every_steps,
+        "verify_resume": verify_resume,
+    }
+
+    def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
+        payload = _invoke_remote(
+            _remote_stage3_train_arm,
+            timeout_s,
+            {**base_kw, "run_id": dispatched_id},
+            gpu_spec=gpu_spec,
+        )
+        result_box[dispatched_id] = payload
+        return _receipt_from_payload(payload)
+
+    execute_budgeted_wave(ledger, stage, [(resolved_run_id, estimated_usd)], _dispatch)
+    result = result_box[resolved_run_id]
+    _atomic_write_json(Path(artifacts_dir) / f"{resolved_run_id}.json", result)
+    if verify_resume:
+        if not result.get("resume_verified"):
+            message = f"Gate 3a failed: resume_verified was not True for arm {arm!r}."
+            raise RuntimeError(message)
+        ev = f"arm={arm} step={result['step']} tokens_seen={result['tokens_seen']}"
+        _budget.GateLedger(Path(gates_file)).record_pass("gate_3a_single_arm_resume", evidence=ev)
+    return result
+
+
+def run_stage3_parallel_arms(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+    candidate_c: str | None = None,
+    skip_arms: str = "H",
+    cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",
+    checkpoints_root: str = f"{EXPERIMENT_MOUNT_PATH}/checkpoints",
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
+    budget_file: str = "artifacts/budget.json",
+    gates_file: str = "artifacts/gates.json",
+    artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
+    run_prefix: str = "stage3_train",
+    estimated_usd_per_arm: float = DEFAULT_TRAIN_ESTIMATED_USD,
+    stage: str = "stage_3",
+    max_workers: int | None = None,
+    seed: int = _trainer.DEFAULT_SEED,
+    learning_rate: float = _trainer.DEFAULT_LEARNING_RATE,
+    batch_size: int = _trainer.DEFAULT_BATCH_SIZE,
+    grad_accum_steps: int = _trainer.DEFAULT_GRAD_ACCUM_STEPS,
+    total_tokens: int = _trainer.DEFAULT_TOTAL_TOKENS,
+    pre_fc_slot_norm: str = "none",
+    checkpoint_every_steps: int = _trainer.DEFAULT_CHECKPOINT_EVERY_STEPS,
+) -> dict[str, Any]:
+    """Local controller: deduplicate arms and fan out remaining 6-7 arms concurrently."""
+    _budget.GateLedger(Path(gates_file)).assert_prerequisite_passed("gate_3b_all_arms_ranked")
+    all_arms = resolve_stage3_arms(Path(candidate_c) if candidate_c is not None else None)
+    excluded = {token.strip() for token in skip_arms.split(",") if token.strip()}
+    target_arms = tuple(arm for arm in all_arms if arm.name not in excluded)
+    if not target_arms:
+        message = "No remaining Stage 3 arms to launch after applying skip_arms."
+        raise ValueError(message)
+
+    arm_by_run_id = {f"{run_prefix}_{arm.name}": arm for arm in target_arms}
+    slots_by_run_id = {rid: serialize_feature_set(arm) for rid, arm in arm_by_run_id.items()}
+    run_specs = [(rid, estimated_usd_per_arm) for rid in arm_by_run_id]
+    gpu_spec = modal_gpu_spec(stage)
+    ledger = _budget.BudgetLedger(Path(budget_file), experiment_id=_budget.DEFAULT_EXPERIMENT_ID)
+    results_by_arm: dict[str, dict[str, Any]] = {}
+    base_kw: dict[str, Any] = {
+        "cache_dir": cache_dir,
+        "checkpoints_root": checkpoints_root,
+        "model_path": model_path,
+        "stage": stage,
+        "seed": seed,
+        "learning_rate": learning_rate,
+        "batch_size": batch_size,
+        "grad_accum_steps": grad_accum_steps,
+        "total_tokens": total_tokens,
+        "pre_fc_slot_norm": pre_fc_slot_norm,
+        "checkpoint_every_steps": checkpoint_every_steps,
+        "verify_resume": False,
+    }
+
+    def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
+        arm = arm_by_run_id[dispatched_id]
+        kw = {
+            **base_kw,
+            "arm_name": arm.name,
+            "serialized_slots": slots_by_run_id[dispatched_id],
+            "run_id": dispatched_id,
+        }
+        payload = _invoke_remote(_remote_stage3_train_arm, timeout_s, kw, gpu_spec=gpu_spec)
+        results_by_arm[arm.name] = payload
+        return _receipt_from_payload(payload)
+
+    execute_budgeted_wave(ledger, stage, run_specs, _dispatch, max_workers=max_workers)
+    artifacts_root = Path(artifacts_dir)
+    init_check_map = dict(results_by_arm)
+    for skipped_name in sorted(excluded):
+        prior_path = artifacts_root / f"{run_prefix}_{skipped_name}.json"
+        if prior_path.is_file():
+            init_check_map[skipped_name] = json.loads(prior_path.read_text(encoding="utf-8"))
+    _verify_wave_shared_init(init_check_map)
+    for arm in target_arms:
+        _atomic_write_json(
+            artifacts_root / f"{run_prefix}_{arm.name}.json", results_by_arm[arm.name]
+        )
+    summary = {
+        "launched_arms": [arm.name for arm in target_arms],
+        "deduplicated_suite": [arm.name for arm in all_arms],
+        "skipped_arms": sorted(excluded),
+        "results": {arm.name: results_by_arm[arm.name] for arm in target_arms},
+    }
+    _atomic_write_json(artifacts_root / f"{run_prefix}_wave_summary.json", summary)
+    return summary
+
+
+def run_stage3_parallel_offline_eval(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+    candidate_c: str | None = None,
+    out_dir: str = DEFAULT_EVAL_OUT_DIR,
+    cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",
+    checkpoints_root: str = f"{EXPERIMENT_MOUNT_PATH}/checkpoints",
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
+    budget_file: str = "artifacts/budget.json",
+    gates_file: str = "artifacts/gates.json",
+    run_prefix: str = "stage3_eval",
+    estimated_usd_per_arm: float = DEFAULT_EVAL_ESTIMATED_USD,
+    stage: str = "stage_3",
+    max_workers: int | None = None,
+    control_arm: str = "H",
+    pre_fc_slot_norm: str = "none",
+    split: str = "val",
+    long_context_threshold: int = 2048,
+    bootstrap_seed: int = _trainer.DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Local controller: evaluate all Stage 3 arms in parallel, rank, and record Gate 3b."""
+    _budget.GateLedger(Path(gates_file)).assert_prerequisite_passed("gate_3b_all_arms_ranked")
+    all_arms = resolve_stage3_arms(Path(candidate_c) if candidate_c is not None else None)
+    arm_by_name = {arm.name: arm for arm in all_arms}
+    arm_by_run_id = {f"{run_prefix}_{arm.name}": arm for arm in all_arms}
+    slots_by_run_id = {rid: serialize_feature_set(arm) for rid, arm in arm_by_run_id.items()}
+    run_specs = [(rid, estimated_usd_per_arm) for rid in arm_by_run_id]
+    gpu_spec = modal_gpu_spec(stage)
+    ledger = _budget.BudgetLedger(Path(budget_file), experiment_id=_budget.DEFAULT_EXPERIMENT_ID)
+    results_by_arm: dict[str, dict[str, Any]] = {}
+
+    def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
+        arm = arm_by_run_id[dispatched_id]
+        payload = _invoke_remote(
+            _remote_stage3_offline_eval_arm,
+            timeout_s,
+            {
+                "arm_name": arm.name,
+                "serialized_slots": slots_by_run_id[dispatched_id],
+                "cache_dir": cache_dir,
+                "checkpoints_root": checkpoints_root,
+                "model_path": model_path,
+                "run_id": dispatched_id,
+                "stage": stage,
+                "pre_fc_slot_norm": pre_fc_slot_norm,
+                "split": split,
+                "long_context_threshold": long_context_threshold,
+            },
+            gpu_spec=gpu_spec,
+        )
+        results_by_arm[arm.name] = payload
+        return _receipt_from_payload(payload)
+
+    execute_budgeted_wave(ledger, stage, run_specs, _dispatch, max_workers=max_workers)
+    reports = [_offline_report_from_dict(results_by_arm[arm.name]["report"]) for arm in all_arms]
+    rankings = _offline.rank_stage3_arms(reports, control_name=control_arm, seed=bootstrap_seed)
+
+    output_root = Path(out_dir)
+    rankings_payload: dict[str, Any] = {
+        "control_arm": control_arm,
+        "split": split,
+        "rankings": [asdict(row) for row in rankings],
+        "arm_reports": {report.arm_name: asdict(report) for report in reports},
+    }
+    finalists = [
+        {
+            **asdict(row),
+            "checkpoint_dir": str(Path(checkpoints_root) / row.arm_name),
+            "slots": serialize_feature_set(arm_by_name[row.arm_name]),
+        }
+        for row in rankings[:2]
+    ]
+    finalists_payload: dict[str, Any] = {"control_arm": control_arm, "finalists": finalists}
+    _atomic_write_json(output_root / RANKINGS_FILENAME, rankings_payload)
+    _atomic_write_json(output_root / FINALISTS_FILENAME, finalists_payload)
+    top2_names = ",".join(item["arm_name"] for item in finalists)
+    _budget.GateLedger(Path(gates_file)).record_pass(
+        "gate_3b_all_arms_ranked", evidence=f"arms={len(rankings)} top2={top2_names}"
+    )
+    return {
+        "rankings": rankings_payload["rankings"],
+        "finalists": finalists,
+        "rankings_path": str(output_root / RANKINGS_FILENAME),
+        "finalists_path": str(output_root / FINALISTS_FILENAME),
+    }
+
+
+_MODAL = _try_import_modal()
+_EXPERIMENT_VOLUME: Any | None = None
+app: Any | None = None
+_remote_stage3_train_arm: Any
+_remote_stage3_offline_eval_arm: Any
+
+if _MODAL is not None:
+    app = _MODAL.App(APP_NAME)
+    _IMAGE = _common.build_modal_image()
+    _EXPERIMENT_VOLUME = _common.get_experiment_volume()
+    _VOLUMES = {
+        _common.WEIGHTS_MOUNT_PATH: _common.get_weights_volume(),
+        EXPERIMENT_MOUNT_PATH: _EXPERIMENT_VOLUME,
+    }
+    _remote_stage3_train_arm = app.function(
+        image=_IMAGE, gpu=modal_gpu_spec("stage_3"), volumes=_VOLUMES, timeout=14400
+    )(_execute_stage3_train_arm)
+    _remote_stage3_offline_eval_arm = app.function(
+        image=_IMAGE, gpu=modal_gpu_spec("stage_3"), volumes=_VOLUMES, timeout=3600
+    )(_execute_stage3_offline_eval_arm)
+    run_stage3_arm = app.local_entrypoint(name="run_stage3_arm")(run_stage3_arm)
+    run_stage3_parallel_arms = app.local_entrypoint(name="run_stage3_parallel_arms")(
+        run_stage3_parallel_arms
+    )
+    run_stage3_parallel_offline_eval = app.local_entrypoint(
+        name="run_stage3_parallel_offline_eval"
+    )(run_stage3_parallel_offline_eval)
+else:
+    _remote_stage3_train_arm = _execute_stage3_train_arm
+    _remote_stage3_offline_eval_arm = _execute_stage3_offline_eval_arm
+
+
+__all__ = [
+    "APP_NAME",
+    "CHECKPOINT_WEIGHTS_FILENAME",
+    "DEFAULT_ARTIFACTS_DIR",
+    "DEFAULT_EVAL_ESTIMATED_USD",
+    "DEFAULT_EVAL_OUT_DIR",
+    "DEFAULT_TRAIN_ESTIMATED_USD",
+    "FINALISTS_FILENAME",
+    "RANKINGS_FILENAME",
+    "app",
+    "deserialize_feature_set",
+    "load_candidate_c_feature_set",
+    "resolve_stage3_arms",
+    "run_stage3_arm",
+    "run_stage3_parallel_arms",
+    "run_stage3_parallel_offline_eval",
+    "serialize_feature_set",
+]
