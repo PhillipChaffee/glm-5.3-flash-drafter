@@ -8,7 +8,7 @@ import math
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from glm_flash_drafter.budget import (
     MODAL_TOPOLOGIES,
@@ -17,6 +17,7 @@ from glm_flash_drafter.budget import (
     BudgetLedger,
     compute_run_cost_usd,
 )
+from glm_flash_drafter.features import FeatureSet, FeatureSlot, StreamMode
 
 if TYPE_CHECKING:
     import types
@@ -331,6 +332,80 @@ def execute_budgeted_wave(
     return [receipts_by_id[run_id] for run_id, _ in run_specs]
 
 
+_BF16_ELEMENT_BYTES = 2
+
+
+def resolve_fast_read_plan(
+    cache_dir: Path,
+    feature_set: FeatureSet,
+) -> tuple[FeatureSet, tuple[bool, ...]]:
+    """Replace derived ``raw_mean`` slots with ``concat4`` reads for fast PyTorch reduction."""
+    manifest_path = cache_dir / "manifest.json"
+    stored_ids: set[str] = set()
+    if manifest_path.is_file():
+        manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        stored_ids = {
+            FeatureSlot(
+                decoder_index=int(s["decoder_index"]),
+                stream_mode=cast("StreamMode", s["stream_mode"]),
+                normalization=str(s.get("normalization", "none")),
+            ).slot_id
+            for s in manifest_raw.get("slots", [])
+        }
+    read_slots: list[FeatureSlot] = []
+    reduce_flags: list[bool] = []
+    for slot in feature_set.slots:
+        if slot.stream_mode == "raw_mean" and stored_ids and slot.slot_id not in stored_ids:
+            read_slots.append(FeatureSlot(slot.decoder_index, "concat4", slot.normalization))
+            reduce_flags.append(True)
+        else:
+            read_slots.append(slot)
+            reduce_flags.append(False)
+    return FeatureSet(feature_set.name, tuple(read_slots)), tuple(reduce_flags)
+
+
+def decode_sample_features(  # noqa: PLR0913 - slot-major bf16 decode & mean reduction
+    raw_bytes: bytes,
+    seq_len: int,
+    read_feature_set: FeatureSet,
+    reduce_flags: tuple[bool, ...],
+    hidden_size: int,
+    torch_mod: object,
+) -> object:
+    """Decode slot-major bf16 bytes and reduce any flagged ``concat4`` slots to ``raw_mean``."""
+    torch = cast("Any", torch_mod)
+    if not any(reduce_flags):
+        width_units = read_feature_set.total_width_units
+        expected_bytes = seq_len * width_units * hidden_size * _BF16_ELEMENT_BYTES
+        if len(raw_bytes) != expected_bytes:
+            message = f"Expected {expected_bytes} bf16 bytes, got {len(raw_bytes)}."
+            raise ValueError(message)
+        raw_buf = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint16)
+        tensor = raw_buf.view(torch.bfloat16).reshape(width_units, seq_len, hidden_size)
+        return cast(
+            "object",
+            tensor.transpose(0, 1).contiguous().reshape(seq_len, width_units * hidden_size),
+        )
+    unit_bytes = seq_len * hidden_size * _BF16_ELEMENT_BYTES
+    chunks: list[Any] = []
+    offset = 0
+    for slot, should_reduce in zip(read_feature_set.slots, reduce_flags, strict=True):
+        nbytes = slot.width_units * unit_bytes
+        slot_bytes = raw_bytes[offset : offset + nbytes]
+        offset += nbytes
+        raw_buf = torch.frombuffer(bytearray(slot_bytes), dtype=torch.uint16)
+        tensor = raw_buf.view(torch.bfloat16).reshape(slot.width_units, seq_len, hidden_size)
+        if should_reduce:
+            chunks.append(tensor.mean(dim=0))
+        else:
+            chunks.append(
+                tensor.transpose(0, 1).contiguous().reshape(seq_len, slot.width_units * hidden_size)
+            )
+    if len(chunks) == 1:
+        return cast("object", chunks[0])
+    return cast("object", torch.cat(chunks, dim=-1))
+
+
 __all__ = [
     "DEFAULT_TARGET_MODEL_PATH",
     "EXPERIMENT_MOUNT_PATH",
@@ -342,8 +417,10 @@ __all__ = [
     "RunReceipt",
     "build_modal_image",
     "build_run_receipt",
+    "decode_sample_features",
     "execute_budgeted_wave",
     "get_experiment_volume",
     "get_weights_volume",
     "modal_gpu_spec",
+    "resolve_fast_read_plan",
 ]

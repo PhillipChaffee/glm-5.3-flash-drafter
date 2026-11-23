@@ -55,10 +55,12 @@ from gpu.modal_workers.common import (
     RunReceipt,
     build_modal_image,
     build_run_receipt,
+    decode_sample_features,
     execute_budgeted_wave,
     get_experiment_volume,
     get_weights_volume,
     modal_gpu_spec,
+    resolve_fast_read_plan,
 )
 
 if TYPE_CHECKING:
@@ -244,9 +246,10 @@ def _clone_tensor(tensor: object) -> object:
     return tensor
 
 
-def _extract_sample_anchors(
+def _extract_sample_anchors(  # noqa: PLR0913 - cache sample decoding parameters
     sample: CachedSampleView,
-    width_units: int,
+    read_feature_set: FeatureSet,
+    reduce_flags: tuple[bool, ...],
     hidden_size: int,
     horizons: int,
     torch_mod: object,
@@ -257,7 +260,14 @@ def _extract_sample_anchors(
         return []
     features = cast(
         "Any",
-        _decode_bf16_matrix(sample.feature_bytes, seq_len, width_units, hidden_size, torch_mod),
+        decode_sample_features(
+            sample.feature_bytes,
+            seq_len,
+            read_feature_set,
+            reduce_flags,
+            hidden_size,
+            torch_mod,
+        ),
     )
     teacher = cast(
         "Any",
@@ -301,7 +311,8 @@ def _stream_split_anchor_examples(  # noqa: PLR0913 - streaming cache reader par
     eval_examples: list[_AnchorExample] = []
     train_sample_count = 0
     val_sample_count = 0
-    reader = FeatureCacheReader(cache_dir, feature_set)
+    read_feature_set, reduce_flags = resolve_fast_read_plan(cache_dir, feature_set)
+    reader = FeatureCacheReader(cache_dir, read_feature_set)
     try:
         sample_index = 0
         while True:
@@ -316,7 +327,7 @@ def _stream_split_anchor_examples(  # noqa: PLR0913 - streaming cache reader par
                 train_sample_count += 1
                 train_examples.extend(
                     _extract_sample_anchors(
-                        sample, feature_set.total_width_units, hidden_size, horizons, torch_mod
+                        sample, read_feature_set, reduce_flags, hidden_size, horizons, torch_mod
                     )
                 )
             elif sample.split == "val" and (
@@ -325,7 +336,7 @@ def _stream_split_anchor_examples(  # noqa: PLR0913 - streaming cache reader par
                 val_sample_count += 1
                 eval_examples.extend(
                     _extract_sample_anchors(
-                        sample, feature_set.total_width_units, hidden_size, horizons, torch_mod
+                        sample, read_feature_set, reduce_flags, hidden_size, horizons, torch_mod
                     )
                 )
     finally:
