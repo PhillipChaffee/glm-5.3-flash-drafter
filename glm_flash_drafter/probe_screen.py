@@ -220,27 +220,28 @@ def is_redundant_slot_addition(
 ) -> bool:
     """Return whether adding ``candidate`` is linearly redundant with ``selected``.
 
-    A candidate is redundant if it is already selected, if it requests ``raw_mean`` when all
-    four streams (or ``concat4``) at that decoder are already selected, or if it mixes
-    ``concat4`` with any individual stream at the same decoder.
+    A candidate is redundant if it is already selected, if it combines ``concat4`` with any
+    other slot at the same decoder, or if adding it would produce ``raw_mean`` alongside all
+    four individual streams at the same decoder in any order.
 
     Args:
         selected: Currently selected feature slots.
         candidate: Candidate slot being considered for addition.
 
     Returns:
-        ``True`` if adding ``candidate`` adds no new linear span or duplicates a slot.
+        ``True`` if adding ``candidate`` creates linear redundancy or duplicates a slot.
     """
     if candidate in selected:
         return True
     same_decoder_modes = {
         slot.stream_mode for slot in selected if slot.decoder_index == candidate.decoder_index
     }
-    if candidate.stream_mode == "raw_mean":
-        return "concat4" in same_decoder_modes or _INDIVIDUAL_STREAMS.issubset(same_decoder_modes)
     if candidate.stream_mode == "concat4":
-        return bool(same_decoder_modes.intersection(_INDIVIDUAL_STREAMS))
-    return "concat4" in same_decoder_modes
+        return bool(same_decoder_modes)
+    if "concat4" in same_decoder_modes:
+        return True
+    combined = same_decoder_modes | {candidate.stream_mode}
+    return "raw_mean" in combined and _INDIVIDUAL_STREAMS.issubset(combined)
 
 
 def _score_batch(
@@ -423,8 +424,8 @@ def compute_elsi_diagnostic(
 ) -> dict[int, float]:
     """Compute the non-gating Early-Layer Saturation Index (ELSI) across decoder depth.
 
-    Normalizes each decoder's probe score relative to the earliest measured decoder and the
-    peak score along the depth curve so callers can inspect how quickly probe quality
+    Normalizes each decoder's probe score into ``[0.0, 1.0]`` relative to the minimum and
+    peak scores along the depth curve so callers can inspect how quickly probe quality
     saturates with depth.
 
     Args:
@@ -435,7 +436,7 @@ def compute_elsi_diagnostic(
 
     Returns:
         Dictionary ordered by ascending decoder index mapping each decoder to its
-        normalized saturation score (``1.0`` at peak or for a flat curve).
+        normalized saturation score in ``[0.0, 1.0]`` (``1.0`` at peak or for a flat curve).
     """
     if not scores_by_decoder:
         message = "scores_by_decoder must be non-empty."
@@ -444,7 +445,7 @@ def compute_elsi_diagnostic(
     ordered_decoders = sorted(scores_by_decoder)
     sign = 1.0 if higher_is_better else -1.0
     oriented_scores = [sign * scores_by_decoder[decoder] for decoder in ordered_decoders]
-    baseline = oriented_scores[0]
+    baseline = min(oriented_scores)
     peak = max(oriented_scores)
     span = peak - baseline
 

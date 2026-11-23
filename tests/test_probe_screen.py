@@ -124,6 +124,9 @@ def test_estimate_probe_params_and_alignment_validation() -> None:
 
 def test_is_redundant_slot_addition_all_modes() -> None:
     s0 = FeatureSlot(44, "stream_0")
+    s1 = FeatureSlot(44, "stream_1")
+    s2 = FeatureSlot(44, "stream_2")
+    s3 = FeatureSlot(44, "stream_3")
     concat4 = FeatureSlot(44, "concat4")
     raw_mean = FeatureSlot(44, "raw_mean")
     other_decoder_s0 = FeatureSlot(43, "stream_0")
@@ -132,9 +135,11 @@ def test_is_redundant_slot_addition_all_modes() -> None:
     assert is_redundant_slot_addition([concat4], raw_mean) is True
     assert is_redundant_slot_addition([concat4], s0) is True
     assert is_redundant_slot_addition([s0], concat4) is True
+    assert is_redundant_slot_addition([raw_mean], concat4) is True
+    assert is_redundant_slot_addition([raw_mean, s0, s1, s2], s3) is True
     assert is_redundant_slot_addition([other_decoder_s0], concat4) is False
-    assert is_redundant_slot_addition([raw_mean], concat4) is False
     assert is_redundant_slot_addition([raw_mean], s0) is False
+    assert is_redundant_slot_addition([raw_mean, s0, s1], s2) is False
 
 
 def test_greedy_selection_batches_per_round_respects_min_width_and_early_stops() -> None:
@@ -304,6 +309,16 @@ def test_compute_elsi_diagnostic() -> None:
     assert math.isclose(elsi_tvd[2], 0.0, abs_tol=1e-12)
     assert math.isclose(elsi_tvd[17], 0.5, rel_tol=1e-9)
     assert math.isclose(elsi_tvd[44], 1.0, rel_tol=1e-9)
+
+    declining = compute_elsi_diagnostic({2: 3.0, 17: 2.5, 44: 2.0})
+    assert math.isclose(declining[2], 1.0, rel_tol=1e-9)
+    assert math.isclose(declining[17], 0.5, rel_tol=1e-9)
+    assert math.isclose(declining[44], 0.0, abs_tol=1e-12)
+
+    non_monotonic = compute_elsi_diagnostic({2: 2.5, 17: 2.0, 44: 3.0})
+    assert math.isclose(non_monotonic[2], 0.5, rel_tol=1e-9)
+    assert math.isclose(non_monotonic[17], 0.0, abs_tol=1e-12)
+    assert math.isclose(non_monotonic[44], 1.0, rel_tol=1e-9)
 
     flat = compute_elsi_diagnostic({2: 2.5, 44: 2.5})
     assert flat == {2: 1.0, 44: 1.0}
