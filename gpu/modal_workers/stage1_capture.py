@@ -1,10 +1,15 @@
-"""Modal Stage 1 GPU workers: Gate 0 parity, Stage 1a vLLM regen, and Stage 1b capture."""
+"""Modal Stage 1 GPU workers and local-controller entrypoints."""
 
 from __future__ import annotations
 
 import importlib
 import json
+import os
+import tempfile
+import threading
 import time
+from collections import deque
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,6 +25,7 @@ from glm_flash_drafter.feature_cache import (
     FeatureCacheWriter,
 )
 from glm_flash_drafter.features import (
+    CANONICAL_ARMS,
     HC_MULT,
     HIDDEN_SIZE,
     CapturePoolPlan,
@@ -31,6 +37,7 @@ from glm_flash_drafter.regeneration import (
     GenerationRecipe,
     RegenerationJournal,
     TurnAttemptRecord,
+    assign_prompt_family_splits,
     build_current_turn_loss_mask,
     strip_padding_by_length,
 )
@@ -40,11 +47,13 @@ from glm_flash_drafter.target_adapter import (
     verify_final_boundary_parity,
 )
 from gpu.modal_workers.common import (
+    DEFAULT_TARGET_MODEL_PATH,
     EXPERIMENT_MOUNT_PATH,
     WEIGHTS_MOUNT_PATH,
     RunReceipt,
     build_modal_image,
     build_run_receipt,
+    execute_budgeted_wave,
     get_experiment_volume,
     get_weights_volume,
     modal_gpu_spec,
@@ -52,17 +61,91 @@ from gpu.modal_workers.common import (
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 APP_NAME = "glm53-layer-stream-exp1-stage1"
 DEFAULT_MODEL_REVISION = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
 DEFAULT_DATASET_REVISION = "openperfectblend-pinned"
 DEFAULT_SHARD_MAX_BYTES = 1024 * 1024 * 1024
 DEFAULT_QUEUE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+DEFAULT_COMMIT_INTERVAL = 10
+DEFAULT_ARTIFACTS_DIR = "artifacts/runs"
 TIER_A_SMOKE_TOKENS = 100_000
 TIER_A_FULL_TOKENS = 500_000
 _BYTES_PER_GIB = 1024.0**3
 _STREAM_MODES: tuple[StreamMode, ...] = ("stream_0", "stream_1", "stream_2", "stream_3")
+_VALID_STREAM_MODES: dict[str, StreamMode] = {
+    "raw_mean": "raw_mean",
+    "stream_0": "stream_0",
+    "stream_1": "stream_1",
+    "stream_2": "stream_2",
+    "stream_3": "stream_3",
+    "concat4": "concat4",
+}
+
+
+def load_candidate_c_slots(candidate_c_path: Path) -> tuple[FeatureSlot, ...]:
+    """Load Candidate C's selected feature slots from a JSON file.
+
+    Accepts either a JSON object with a ``"slots"`` list or a bare JSON list of
+    slot dictionaries (``decoder_index``, ``stream_mode``, optional ``normalization``).
+
+    Args:
+        candidate_c_path: Path to the Candidate C JSON manifest.
+
+    Returns:
+        Tuple of validated ``FeatureSlot`` entries.
+    """
+    raw = json.loads(candidate_c_path.read_text(encoding="utf-8"))
+    entries = raw["slots"] if isinstance(raw, dict) else raw
+    if not isinstance(entries, list) or not entries:
+        message = f"Expected non-empty slot list in {candidate_c_path}."
+        raise ValueError(message)
+    slots: list[FeatureSlot] = []
+    for entry in entries:
+        mode_key = str(entry["stream_mode"])
+        if mode_key not in _VALID_STREAM_MODES:
+            message = f"Unsupported stream_mode {mode_key!r} in {candidate_c_path}."
+            raise ValueError(message)
+        slots.append(
+            FeatureSlot(
+                decoder_index=int(entry["decoder_index"]),
+                stream_mode=_VALID_STREAM_MODES[mode_key],
+                normalization=str(entry.get("normalization", "none")),
+            )
+        )
+    return tuple(slots)
+
+
+def build_tier_b_capture_pool_plan(candidate_c_path: Path | None = None) -> CapturePoolPlan:
+    """Build the compact Tier B shortlist union across canonical arms and Candidate C.
+
+    Preserves full 4-stream capture only for decoders requiring individual streams
+    (such as Arm D's B45 and B30, plus any stream-specific Candidate C slots) and
+    stores all remaining required decoders as mean-only (`M_k`).
+
+    Args:
+        candidate_c_path: Optional JSON file describing Candidate C's selected slots.
+
+    Returns:
+        Compact ``CapturePoolPlan`` for Tier B capture.
+    """
+    all_slots: list[FeatureSlot] = [slot for arm in CANONICAL_ARMS.values() for slot in arm.slots]
+    if candidate_c_path is not None:
+        all_slots.extend(load_candidate_c_slots(candidate_c_path))
+
+    full_stream_set: set[int] = set()
+    mean_only_set: set[int] = set()
+    for slot in all_slots:
+        if slot.stream_mode == "raw_mean":
+            mean_only_set.add(slot.decoder_index)
+        else:
+            full_stream_set.add(slot.decoder_index)
+    mean_only_set -= full_stream_set
+    return CapturePoolPlan(
+        full_stream_decoders=tuple(sorted(full_stream_set)),
+        mean_only_decoders=tuple(sorted(mean_only_set)),
+    )
 
 
 def build_cache_manifest_from_plan(
@@ -117,22 +200,51 @@ def _verify_linear_attention_kernels() -> None:
 
 
 def _load_target_model(model_path: str) -> tuple[Any, Any]:
-    """Load GLM-5.3-Flash with normalized DSA layer types in bfloat16."""
-    torch = importlib.import_module("torch")
+    """Load GLM-5.3-Flash via Glm5NextForConditionalGeneration with native mixed-FP8 dtype."""
     transformers = importlib.import_module("transformers")
     config = transformers.AutoConfig.from_pretrained(model_path, trust_remote_code=False)
     text_config = getattr(config, "text_config", config)
     if hasattr(text_config, "layer_types") and text_config.layer_types is not None:
         text_config.layer_types = normalize_glm5_layer_types(text_config.layer_types)
-    model = transformers.AutoModelForCausalLM.from_pretrained(
+    model_cls = getattr(transformers, "Glm5NextForConditionalGeneration", None)
+    if model_cls is None:
+        model_cls = transformers.AutoModelForImageTextToText
+    model = model_cls.from_pretrained(
         model_path,
         config=config,
-        torch_dtype=torch.bfloat16,
+        dtype="auto",
         device_map="auto",
     )
     model.eval()
     tokenizer = transformers.AutoTokenizer.from_pretrained(model_path)
     return model, tokenizer
+
+
+def _resolve_input_device(language_model: object, model: object) -> object:
+    """Resolve input embedding device for multi-GPU ``device_map='auto'`` sharding."""
+    embed_tokens = getattr(language_model, "embed_tokens", None)
+    weight = getattr(embed_tokens, "weight", None)
+    if weight is not None and hasattr(weight, "device"):
+        return cast("object", weight.device)
+    return cast("object", getattr(model, "device", "cpu"))
+
+
+def _resolve_norm_device(norm_module: object) -> object | None:
+    """Resolve final RMSNorm device when exposed via ``norm_module.weight``."""
+    weight = getattr(norm_module, "weight", None)
+    if weight is not None and hasattr(weight, "device"):
+        return cast("object", weight.device)
+    return None
+
+
+def _align_tensor_device[T](tensor: T, device: object | None) -> T:
+    """Move ``tensor`` onto ``device`` when it supports ``.to(...)``."""
+    if device is None:
+        return tensor
+    to_method = getattr(tensor, "to", None)
+    if callable(to_method):
+        return cast("T", to_method(device))
+    return tensor
 
 
 def _tensor_to_bf16_bytes(tensor: object) -> bytes:
@@ -169,50 +281,157 @@ def _directory_size_gib(path: Path) -> float:
     return total_bytes / _BYTES_PER_GIB
 
 
-def _record_receipt_if_configured(
-    budget_path: str | None,
-    stage: str,
-    receipt: RunReceipt,
-    *,
-    estimated_usd: float | None = None,
-) -> None:
-    """Commit ``receipt`` to ``BudgetLedger`` when a ledger path is supplied."""
-    if budget_path is None:
-        return
-    ledger = BudgetLedger(Path(budget_path), experiment_id=DEFAULT_EXPERIMENT_ID)
-    if estimated_usd is not None:
-        ledger.reserve_run(
-            receipt.run_id,
-            stage,
-            estimated_usd,
-            experiment_id=DEFAULT_EXPERIMENT_ID,
-        )
-    ledger.record_actual(
-        receipt.run_id,
-        receipt.elapsed_seconds,
-        receipt.gpu_usd,
-        receipt.cpu_ram_usd,
-        receipt.incremental_volume_gib,
-        experiment_id=DEFAULT_EXPERIMENT_ID,
-    )
-
-
 def _commit_volume(volume: object | None) -> None:
     commit = getattr(volume, "commit", None)
     if callable(commit):
         commit()
 
 
-def _execute_gate0_parity(  # noqa: PLR0913 - CLI and Modal worker configuration surface
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically persist local run metrics JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _receipt_from_payload(payload: dict[str, Any]) -> RunReceipt:
+    raw = payload["receipt"]
+    return RunReceipt(
+        run_id=str(raw["run_id"]),
+        elapsed_seconds=float(raw["elapsed_seconds"]),
+        gpu_usd=float(raw["gpu_usd"]),
+        cpu_ram_usd=float(raw["cpu_ram_usd"]),
+        incremental_volume_gib=float(raw.get("incremental_volume_gib", 0.0)),
+    )
+
+
+@dataclass(frozen=True)
+class _QueuedSample:
+    record_id: str
+    family: str
+    split: str
+    token_ids: tuple[int, ...]
+    attention_mask: tuple[int, ...]
+    loss_mask: tuple[int, ...]
+    slot_payloads: dict[str, bytes]
+    teacher_bytes: bytes
+    queue_chunks: int
+
+
+class _AsyncCacheWriter:
+    """Bounded producer/consumer writer using ``ByteBudgetQueue`` without copying payload bytes."""
+
+    def __init__(self, writer: FeatureCacheWriter, max_bytes: int) -> None:
+        self._writer = writer
+        self._max_bytes = max_bytes
+        self._byte_queue = ByteBudgetQueue(max_bytes=max_bytes)
+        self._pending: deque[_QueuedSample] = deque()
+        self._condition = threading.Condition()
+        self._closed = False
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while not self._pending and not self._closed:
+                    self._condition.wait()
+                if not self._pending and self._closed:
+                    return
+                sample = self._pending.popleft()
+            try:
+                self._writer.write_sample(
+                    record_id=sample.record_id,
+                    family=sample.family,
+                    split=sample.split,
+                    token_ids=sample.token_ids,
+                    attention_mask=sample.attention_mask,
+                    loss_mask=sample.loss_mask,
+                    slot_payloads=sample.slot_payloads,
+                    teacher_bytes=sample.teacher_bytes,
+                )
+            except BaseException as exc:  # noqa: BLE001 - propagate worker failure to producer
+                with self._condition:
+                    self._error = exc
+                    self._condition.notify_all()
+                return
+            with self._condition:
+                for _ in range(sample.queue_chunks):
+                    self._byte_queue.pop()
+                self._condition.notify_all()
+
+    def enqueue(
+        self,
+        record: TurnAttemptRecord,
+        split: str,
+        slot_payloads: dict[str, bytes],
+        teacher_bytes: bytes,
+    ) -> None:
+        """Enqueue one sample under ``ByteBudgetQueue`` backpressure without byte concatenation."""
+        chunks = [*slot_payloads.values(), teacher_bytes]
+        sample_bytes = sum(len(chunk) for chunk in chunks)
+        sequence_ids = (*record.prompt_token_ids, *record.completion_token_ids)
+        with self._condition:
+            while (
+                self._error is None
+                and self._byte_queue.queued_bytes > 0
+                and self._byte_queue.queued_bytes + sample_bytes > self._max_bytes
+            ):
+                self._condition.wait()
+            if self._error is not None:
+                raise self._error
+            pushed_chunks = 0
+            if sample_bytes <= self._max_bytes:
+                for chunk in chunks:
+                    self._byte_queue.try_push(chunk)
+                    pushed_chunks += 1
+            self._pending.append(
+                _QueuedSample(
+                    record_id=record.turn_id,
+                    family=record.turn_id.split(":", maxsplit=1)[0],
+                    split=split,
+                    token_ids=sequence_ids,
+                    attention_mask=(1,) * len(sequence_ids),
+                    loss_mask=build_current_turn_loss_mask(
+                        record.prompt_len,
+                        record.completion_len,
+                    ),
+                    slot_payloads=slot_payloads,
+                    teacher_bytes=teacher_bytes,
+                    queue_chunks=pushed_chunks,
+                )
+            )
+            self._condition.notify_all()
+
+    def close(self) -> None:
+        """Drain queued writes, join the writer thread, and close ``FeatureCacheWriter``."""
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        self._thread.join()
+        self._writer.close()
+        if self._error is not None:
+            raise self._error
+
+
+def _execute_gate0_parity(
     *,
     run_id: str = "gate0_parity",
-    model_path: str = WEIGHTS_MOUNT_PATH,
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
     stage: str = "stage_1a",
-    budget_path: str | None = None,
-    gates_path: str | None = None,
-    estimated_usd: float | None = None,
-) -> RunReceipt:
-    """Run Gate 0 stack parity check against GLM-5.3-Flash raw B45 and final RMSNorm."""
+) -> dict[str, Any]:
+    """GPU-only Gate 0 parity worker returning receipt and parity metrics."""
     started = time.monotonic()
     _verify_linear_attention_kernels()
     torch = importlib.import_module("torch")
@@ -220,15 +439,19 @@ def _execute_gate0_parity(  # noqa: PLR0913 - CLI and Modal worker configuration
     language_model = model.model.language_model
     plan = build_capture_pool_plan()
 
+    input_device = _resolve_input_device(language_model, model)
     encoded = tokenizer("Gate 0 raw B45 parity check.", return_tensors="pt")
-    input_ids = encoded["input_ids"].to(model.device)
+    input_ids = _align_tensor_device(encoded["input_ids"], input_device)
     with torch.no_grad(), RawBlockCaptureSession(language_model, plan) as session:
         outputs = language_model(input_ids=input_ids, use_cache=False)
         raw_b45 = session.captured_full_streams[plan.teacher_decoder]
 
+    norm_device = _resolve_norm_device(language_model.norm)
+    aligned_raw_b45 = _align_tensor_device(cast("Any", raw_b45), norm_device)
+    aligned_last_hidden = _align_tensor_device(outputs.last_hidden_state, norm_device)
     report = verify_final_boundary_parity(
-        raw_b45,
-        outputs.last_hidden_state,
+        aligned_raw_b45,
+        aligned_last_hidden,
         language_model.norm,
         atol=0.0,
     )
@@ -239,14 +462,17 @@ def _execute_gate0_parity(  # noqa: PLR0913 - CLI and Modal worker configuration
         raise RuntimeError(message)
 
     receipt = build_run_receipt(stage, run_id, time.monotonic() - started)
-    _record_receipt_if_configured(budget_path, stage, receipt, estimated_usd=estimated_usd)
-    if gates_path is not None:
-        GateLedger(Path(gates_path)).record_pass(
-            "gate_0_stack_parity",
-            evidence=f"max_abs_diff={report.max_abs_diff} dtype={report.dtype_name}",
-        )
     _commit_volume(_EXPERIMENT_VOLUME)
-    return receipt
+    return {
+        "receipt": asdict(receipt),
+        "parity": {
+            "matched": report.matched,
+            "max_abs_diff": report.max_abs_diff,
+            "dtype_name": report.dtype_name,
+        },
+        "model_path": model_path,
+        "stage": stage,
+    }
 
 
 def _iter_prompt_records(prompts_path: Path) -> Iterator[dict[str, Any]]:
@@ -258,18 +484,34 @@ def _iter_prompt_records(prompts_path: Path) -> Iterator[dict[str, Any]]:
                 yield json.loads(line)
 
 
-def _execute_stage1a_regen(  # noqa: PLR0913 - CLI and Modal worker configuration surface
+def _reserve_next_attempt(journal: RegenerationJournal, turn_id: str) -> tuple[str, int | None]:
+    """Reserve a regeneration attempt, classifying cap exhaustion vs per-turn retry limit."""
+    try:
+        return "ok", journal.reserve_attempt(turn_id)
+    except ValueError as exc:
+        message = str(exc)
+        if (
+            "Total attempt limit reached" in message
+            or "Accounted output budget exhausted" in message
+        ):
+            return "stop", None
+        if "Per-turn retry limit reached" in message:
+            return "skip", None
+        raise
+
+
+def _execute_stage1a_regen(  # noqa: PLR0913 - remote GPU worker configuration surface
     *,
     prompts_jsonl_path: str,
     journal_path: str,
     run_id: str = "stage1a_regen",
-    model_path: str = WEIGHTS_MOUNT_PATH,
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
     dataset_revision: str = DEFAULT_DATASET_REVISION,
+    max_attempts: int = 50,
     max_accounted_output_tokens: int = 500_000,
-    budget_path: str | None = None,
-    estimated_usd: float | None = None,
-) -> RunReceipt:
-    """Run sequential vLLM turn regeneration and journal exact engine token IDs."""
+    commit_interval: int = DEFAULT_COMMIT_INTERVAL,
+) -> dict[str, Any]:
+    """GPU-only sequential vLLM regeneration worker with periodic and finally volume commits."""
     started = time.monotonic()
     recipe = GenerationRecipe(
         dataset_revision=dataset_revision,
@@ -277,6 +519,7 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - CLI and Modal worker configuratio
         top_p=0.95,
         reasoning_effort="max",
         clear_thinking=False,
+        max_attempts=max_attempts,
         max_accounted_output_tokens=max_accounted_output_tokens,
     )
     journal_file = Path(journal_path)
@@ -287,7 +530,7 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - CLI and Modal worker configuratio
     llm = vllm.LLM(
         model=model_path,
         tensor_parallel_size=MODAL_TOPOLOGIES["stage_1a"].gpu_count,
-        dtype="bfloat16",
+        dtype="auto",
     )
     sampling_params = vllm.SamplingParams(
         temperature=recipe.temperature,
@@ -295,38 +538,47 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - CLI and Modal worker configuratio
         max_tokens=recipe.max_output_tokens,
     )
 
-    for entry in _iter_prompt_records(Path(prompts_jsonl_path)):
-        turn_id = str(entry["turn_id"])
-        if turn_id in journal.accepted_turn_ids():
-            continue
-        if journal.remaining_output_budget() <= 0:
-            break
-        attempt_index = journal.reserve_attempt(turn_id)
-        prompt_token_ids = [int(tok) for tok in entry["prompt_token_ids"]]
-        outputs = llm.generate(
-            prompts=[{"prompt_token_ids": prompt_token_ids}],
-            sampling_params=sampling_params,
-        )
-        completion = outputs[0].outputs[0]
-        raw_prompt = strip_padding_by_length(outputs[0].prompt_token_ids, len(prompt_token_ids))
-        raw_completion = strip_padding_by_length(
-            completion.token_ids,
-            len(completion.token_ids),
-        )
-        record = TurnAttemptRecord(
-            turn_id=turn_id,
-            attempt_index=attempt_index,
-            prompt_token_ids=raw_prompt,
-            completion_token_ids=raw_completion,
-            prompt_len=len(raw_prompt),
-            completion_len=len(raw_completion),
-            finish_reason=str(completion.finish_reason),
-            stop_token_id=int(completion.stop_reason)
-            if isinstance(completion.stop_reason, int)
-            else None,
-            accounted_output_tokens=len(raw_completion),
-        )
-        journal.commit_attempt(record)
+    committed_in_run = 0
+    try:
+        for entry in _iter_prompt_records(Path(prompts_jsonl_path)):
+            turn_id = str(entry["turn_id"])
+            if turn_id in journal.accepted_turn_ids():
+                continue
+            status, attempt_index = _reserve_next_attempt(journal, turn_id)
+            if status == "stop":
+                break
+            if status == "skip" or attempt_index is None:
+                continue
+            prompt_token_ids = [int(tok) for tok in entry["prompt_token_ids"]]
+            outputs = llm.generate(
+                prompts=[{"prompt_token_ids": prompt_token_ids}],
+                sampling_params=sampling_params,
+            )
+            completion = outputs[0].outputs[0]
+            raw_prompt = strip_padding_by_length(outputs[0].prompt_token_ids, len(prompt_token_ids))
+            raw_completion = strip_padding_by_length(
+                completion.token_ids,
+                len(completion.token_ids),
+            )
+            record = TurnAttemptRecord(
+                turn_id=turn_id,
+                attempt_index=attempt_index,
+                prompt_token_ids=raw_prompt,
+                completion_token_ids=raw_completion,
+                prompt_len=len(raw_prompt),
+                completion_len=len(raw_completion),
+                finish_reason=str(completion.finish_reason),
+                stop_token_id=int(completion.stop_reason)
+                if isinstance(completion.stop_reason, int)
+                else None,
+                accounted_output_tokens=len(raw_completion),
+            )
+            journal.commit_attempt(record)
+            committed_in_run += 1
+            if commit_interval > 0 and committed_in_run % commit_interval == 0:
+                _commit_volume(_EXPERIMENT_VOLUME)
+    finally:
+        _commit_volume(_EXPERIMENT_VOLUME)
 
     after_gib = _directory_size_gib(journal_file.parent)
     receipt = build_run_receipt(
@@ -335,13 +587,18 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - CLI and Modal worker configuratio
         time.monotonic() - started,
         incremental_volume_gib=max(0.0, after_gib - before_gib),
     )
-    _record_receipt_if_configured(budget_path, "stage_1a", receipt, estimated_usd=estimated_usd)
-    _commit_volume(_EXPERIMENT_VOLUME)
-    return receipt
+    return {
+        "receipt": asdict(receipt),
+        "committed_attempts": committed_in_run,
+        "accepted_turns": len(journal.accepted_turn_ids()),
+        "remaining_output_budget": journal.remaining_output_budget(),
+        "journal_path": journal_path,
+    }
 
 
-def _iter_accepted_journal_records(journal_path: Path) -> Iterator[TurnAttemptRecord]:
-    """Yield accepted ``TurnAttemptRecord`` entries from a regeneration journal."""
+def _load_accepted_journal_records(journal_path: Path) -> list[TurnAttemptRecord]:
+    """Load all accepted ``TurnAttemptRecord`` entries from a regeneration journal."""
+    records: list[TurnAttemptRecord] = []
     with journal_path.open("r", encoding="utf-8") as handle:
         for raw_line in handle:
             line = raw_line.strip()
@@ -349,56 +606,25 @@ def _iter_accepted_journal_records(journal_path: Path) -> Iterator[TurnAttemptRe
                 continue
             record = TurnAttemptRecord.from_dict(json.loads(line))
             if record.finish_reason == "stop":
-                yield record
+                records.append(record)
+    return records
 
 
-def _flush_sample_with_backpressure(
-    queue: ByteBudgetQueue,
-    writer: FeatureCacheWriter,
-    record: TurnAttemptRecord,
-    slot_payloads: dict[str, bytes],
-    teacher_bytes: bytes,
-) -> None:
-    """Enforce ``ByteBudgetQueue`` backpressure before flushing one sample to ``writer``."""
-    sequence_ids = (*record.prompt_token_ids, *record.completion_token_ids)
-    attention_mask = (1,) * len(sequence_ids)
-    loss_mask = build_current_turn_loss_mask(record.prompt_len, record.completion_len)
-    queued_blob = b"".join((*slot_payloads.values(), teacher_bytes))
-    pushed = queue.try_push(queued_blob)
-    while not pushed and queue.queued_bytes > 0:
-        queue.pop()
-        pushed = queue.try_push(queued_blob)
-    writer.write_sample(
-        record_id=record.turn_id,
-        family=record.turn_id.split(":", maxsplit=1)[0],
-        split="train",
-        token_ids=sequence_ids,
-        attention_mask=attention_mask,
-        loss_mask=loss_mask,
-        slot_payloads=slot_payloads,
-        teacher_bytes=teacher_bytes,
-    )
-    if pushed:
-        queue.pop()
-
-
-def _execute_stage1b_capture(  # noqa: PLR0913 - CLI and Modal worker configuration surface
+def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration surface
     *,
     journal_path: str,
     cache_dir: str,
     tier: str = "a",
     smoke: bool = False,
-    candidate_c: bool = False,
+    candidate_c_path: str | None = None,
     run_id: str = "stage1b_capture",
-    model_path: str = WEIGHTS_MOUNT_PATH,
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
     target_revision: str = DEFAULT_MODEL_REVISION,
     max_shard_bytes: int = DEFAULT_SHARD_MAX_BYTES,
     queue_max_bytes: int = DEFAULT_QUEUE_MAX_BYTES,
-    budget_path: str | None = None,
-    gates_path: str | None = None,
-    estimated_usd: float | None = None,
-) -> RunReceipt:
-    """Capture Tier A or Tier B raw decoder hidden states into a v3 sharded feature cache."""
+    split_seed: int = 42,
+) -> dict[str, Any]:
+    """GPU-only Tier A/Tier B capture worker using prompt-family splits and async writer queue."""
     if tier not in {"a", "b"}:
         message = f"tier must be 'a' or 'b', got {tier!r}."
         raise ValueError(message)
@@ -408,39 +634,56 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - CLI and Modal worker configurat
     torch = importlib.import_module("torch")
     model, _tokenizer = _load_target_model(model_path)
     language_model = model.model.language_model
+    input_device = _resolve_input_device(language_model, model)
 
-    plan = build_capture_pool_plan(full_stream_control=candidate_c)
+    plan = (
+        build_capture_pool_plan(full_stream_control=False)
+        if tier == "a"
+        else build_tier_b_capture_pool_plan(
+            Path(candidate_c_path) if candidate_c_path is not None else None
+        )
+    )
     manifest = build_cache_manifest_from_plan(
         plan,
         target_revision=target_revision,
         metadata={
             "tier": tier,
             "smoke": str(smoke).lower(),
-            "candidate_c": str(candidate_c).lower(),
+            "candidate_c_path": candidate_c_path or "",
         },
     )
+    records = _load_accepted_journal_records(Path(journal_path))
+    family_splits = assign_prompt_family_splits(
+        [record.turn_id.split(":", maxsplit=1)[0] for record in records],
+        seed=split_seed,
+    )
+
     cache_root = Path(cache_dir)
     before_gib = _directory_size_gib(cache_root)
-    queue = ByteBudgetQueue(max_bytes=queue_max_bytes)
-    writer = FeatureCacheWriter(cache_root, manifest, max_shard_bytes=max_shard_bytes)
+    raw_writer = FeatureCacheWriter(cache_root, manifest, max_shard_bytes=max_shard_bytes)
+    async_writer = _AsyncCacheWriter(raw_writer, max_bytes=queue_max_bytes)
 
     token_limit = (
         TIER_A_SMOKE_TOKENS if (tier == "a" and smoke) else TIER_A_FULL_TOKENS if tier == "a" else 0
     )
     captured_tokens = 0
+    captured_samples = 0
     try:
-        for record in _iter_accepted_journal_records(Path(journal_path)):
+        for record in records:
             seq_ids = (*record.prompt_token_ids, *record.completion_token_ids)
-            input_ids = torch.tensor([seq_ids], dtype=torch.long, device=model.device)
+            input_ids = torch.tensor([seq_ids], dtype=torch.long, device=input_device)
             with torch.no_grad(), RawBlockCaptureSession(language_model, plan) as session:
                 language_model(input_ids=input_ids, use_cache=False)
                 slot_payloads, teacher_bytes = _extract_slot_payloads(session)
-            _flush_sample_with_backpressure(queue, writer, record, slot_payloads, teacher_bytes)
+            family = record.turn_id.split(":", maxsplit=1)[0]
+            async_writer.enqueue(record, family_splits[family], slot_payloads, teacher_bytes)
             captured_tokens += len(seq_ids)
+            captured_samples += 1
             if token_limit > 0 and captured_tokens >= token_limit:
                 break
     finally:
-        writer.close()
+        async_writer.close()
+        _commit_volume(_EXPERIMENT_VOLUME)
 
     after_gib = _directory_size_gib(cache_root)
     receipt = build_run_receipt(
@@ -449,19 +692,165 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - CLI and Modal worker configurat
         time.monotonic() - started,
         incremental_volume_gib=max(0.0, after_gib - before_gib),
     )
-    _record_receipt_if_configured(budget_path, "stage_1b", receipt, estimated_usd=estimated_usd)
-    if gates_path is not None and tier == "a" and smoke:
+    return {
+        "receipt": asdict(receipt),
+        "tier": tier,
+        "smoke": smoke,
+        "captured_samples": captured_samples,
+        "captured_tokens": captured_tokens,
+        "total_vectors_per_token": plan.total_vectors_per_token,
+        "cache_dir": cache_dir,
+    }
+
+
+def _invoke_remote(
+    remote_handle: object,
+    timeout_s: int,
+    kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    """Dispatch a Modal function with bounded timeout or invoke an injected callable."""
+    with_options = getattr(remote_handle, "with_options", None)
+    if callable(with_options):
+        result = with_options(timeout=timeout_s).remote(**kwargs)
+        return cast("dict[str, Any]", result)
+    callable_handle = cast("Callable[..., dict[str, Any]]", remote_handle)
+    return callable_handle(**kwargs)
+
+
+def _run_gate0_parity_local(  # noqa: PLR0913 - local controller entrypoint parameters
+    *,
+    budget_path: str = "artifacts/budget.json",
+    gates_path: str = "artifacts/gates.json",
+    artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
+    run_id: str = "gate0_parity",
+    estimated_usd: float = 10.0,
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
+    stage: str = "stage_1a",
+    remote_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Local controller: reserve budget, run remote Gate 0 parity, commit ledger & gate."""
+    ledger = BudgetLedger(Path(budget_path), experiment_id=DEFAULT_EXPERIMENT_ID)
+    target = remote_fn if remote_fn is not None else _remote_gate0_parity
+    result_box: dict[str, dict[str, Any]] = {}
+
+    def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
+        payload = _invoke_remote(
+            target,
+            timeout_s,
+            {"run_id": dispatched_id, "model_path": model_path, "stage": stage},
+        )
+        result_box[dispatched_id] = payload
+        return _receipt_from_payload(payload)
+
+    execute_budgeted_wave(ledger, stage, [(run_id, estimated_usd)], _dispatch)
+    result = result_box[run_id]
+    _atomic_write_json(Path(artifacts_dir) / f"{run_id}.json", result)
+    parity = result["parity"]
+    GateLedger(Path(gates_path)).record_pass(
+        "gate_0_stack_parity",
+        evidence=f"max_abs_diff={parity['max_abs_diff']} dtype={parity['dtype_name']}",
+    )
+    return result
+
+
+def _run_stage1a_regen_local(  # noqa: PLR0913 - local controller entrypoint parameters
+    *,
+    prompts_jsonl_path: str,
+    journal_path: str,
+    budget_path: str = "artifacts/budget.json",
+    artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
+    run_id: str = "stage1a_regen",
+    estimated_usd: float = 50.0,
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
+    dataset_revision: str = DEFAULT_DATASET_REVISION,
+    max_attempts: int = 50,
+    max_accounted_output_tokens: int = 500_000,
+    remote_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Local controller: reserve budget, run remote Stage 1a regen, commit ledger & metrics."""
+    ledger = BudgetLedger(Path(budget_path), experiment_id=DEFAULT_EXPERIMENT_ID)
+    target = remote_fn if remote_fn is not None else _remote_stage1a_regen
+    result_box: dict[str, dict[str, Any]] = {}
+
+    def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
+        payload = _invoke_remote(
+            target,
+            timeout_s,
+            {
+                "prompts_jsonl_path": prompts_jsonl_path,
+                "journal_path": journal_path,
+                "run_id": dispatched_id,
+                "model_path": model_path,
+                "dataset_revision": dataset_revision,
+                "max_attempts": max_attempts,
+                "max_accounted_output_tokens": max_accounted_output_tokens,
+            },
+        )
+        result_box[dispatched_id] = payload
+        return _receipt_from_payload(payload)
+
+    execute_budgeted_wave(ledger, "stage_1a", [(run_id, estimated_usd)], _dispatch)
+    result = result_box[run_id]
+    _atomic_write_json(Path(artifacts_dir) / f"{run_id}.json", result)
+    return result
+
+
+def _run_stage1b_capture_local(  # noqa: PLR0913 - local controller entrypoint parameters
+    *,
+    journal_path: str,
+    cache_dir: str,
+    tier: str = "a",
+    smoke: bool = False,
+    candidate_c_path: str | None = None,
+    budget_path: str = "artifacts/budget.json",
+    gates_path: str = "artifacts/gates.json",
+    artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
+    run_id: str = "stage1b_capture",
+    estimated_usd: float = 40.0,
+    model_path: str = DEFAULT_TARGET_MODEL_PATH,
+    target_revision: str = DEFAULT_MODEL_REVISION,
+    remote_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Local controller: reserve budget, run remote Stage 1b capture, commit ledger & gate."""
+    ledger = BudgetLedger(Path(budget_path), experiment_id=DEFAULT_EXPERIMENT_ID)
+    target = remote_fn if remote_fn is not None else _remote_stage1b_capture
+    result_box: dict[str, dict[str, Any]] = {}
+
+    def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
+        payload = _invoke_remote(
+            target,
+            timeout_s,
+            {
+                "journal_path": journal_path,
+                "cache_dir": cache_dir,
+                "tier": tier,
+                "smoke": smoke,
+                "candidate_c_path": candidate_c_path,
+                "run_id": dispatched_id,
+                "model_path": model_path,
+                "target_revision": target_revision,
+            },
+        )
+        result_box[dispatched_id] = payload
+        return _receipt_from_payload(payload)
+
+    execute_budgeted_wave(ledger, "stage_1b", [(run_id, estimated_usd)], _dispatch)
+    result = result_box[run_id]
+    _atomic_write_json(Path(artifacts_dir) / f"{run_id}.json", result)
+    if tier == "a" and smoke:
         GateLedger(Path(gates_path)).record_pass(
             "gate_1_100k_smoke",
-            evidence=f"captured_tokens={captured_tokens} cache_dir={cache_dir}",
+            evidence=f"captured_tokens={result['captured_tokens']} cache_dir={cache_dir}",
         )
-    _commit_volume(_EXPERIMENT_VOLUME)
-    return receipt
+    return result
 
 
 _MODAL = _try_import_modal()
 _EXPERIMENT_VOLUME: Any | None = None
 app: Any | None = None
+_remote_gate0_parity: Any
+_remote_stage1a_regen: Any
+_remote_stage1b_capture: Any
 run_gate0_parity: Any
 run_stage1a_regen: Any
 run_stage1b_capture: Any
@@ -474,32 +863,40 @@ if _MODAL is not None:
         WEIGHTS_MOUNT_PATH: get_weights_volume(),
         EXPERIMENT_MOUNT_PATH: _EXPERIMENT_VOLUME,
     }
-    run_gate0_parity = app.function(
+    _remote_gate0_parity = app.function(
         image=_IMAGE,
         gpu=modal_gpu_spec("stage_1a"),
         volumes=_VOLUMES,
         timeout=3600,
     )(_execute_gate0_parity)
-    run_stage1a_regen = app.function(
+    _remote_stage1a_regen = app.function(
         image=_IMAGE,
         gpu=modal_gpu_spec("stage_1a"),
         volumes=_VOLUMES,
         timeout=7200,
     )(_execute_stage1a_regen)
-    run_stage1b_capture = app.function(
+    _remote_stage1b_capture = app.function(
         image=_IMAGE,
         gpu=modal_gpu_spec("stage_1b"),
         volumes=_VOLUMES,
         timeout=7200,
     )(_execute_stage1b_capture)
+    run_gate0_parity = app.local_entrypoint()(_run_gate0_parity_local)
+    run_stage1a_regen = app.local_entrypoint()(_run_stage1a_regen_local)
+    run_stage1b_capture = app.local_entrypoint()(_run_stage1b_capture_local)
 else:
-    run_gate0_parity = _execute_gate0_parity
-    run_stage1a_regen = _execute_stage1a_regen
-    run_stage1b_capture = _execute_stage1b_capture
+    _remote_gate0_parity = _execute_gate0_parity
+    _remote_stage1a_regen = _execute_stage1a_regen
+    _remote_stage1b_capture = _execute_stage1b_capture
+    run_gate0_parity = _run_gate0_parity_local
+    run_stage1a_regen = _run_stage1a_regen_local
+    run_stage1b_capture = _run_stage1b_capture_local
 
 
 __all__ = [
     "APP_NAME",
+    "DEFAULT_ARTIFACTS_DIR",
+    "DEFAULT_COMMIT_INTERVAL",
     "DEFAULT_DATASET_REVISION",
     "DEFAULT_MODEL_REVISION",
     "DEFAULT_QUEUE_MAX_BYTES",
@@ -508,6 +905,8 @@ __all__ = [
     "TIER_A_SMOKE_TOKENS",
     "app",
     "build_cache_manifest_from_plan",
+    "build_tier_b_capture_pool_plan",
+    "load_candidate_c_slots",
     "run_gate0_parity",
     "run_stage1a_regen",
     "run_stage1b_capture",

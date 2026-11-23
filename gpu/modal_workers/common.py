@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import math
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -22,9 +23,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
 EXPERIMENT_VOLUME_NAME = "glm53-layer-stream-exp1-cache"
-WEIGHTS_VOLUME_NAME = "glm53-flash-weights"
+WEIGHTS_VOLUME_NAME = "glm-serve-weights"
 EXPERIMENT_MOUNT_PATH = "/experiment"
 WEIGHTS_MOUNT_PATH = "/weights"
+DEFAULT_TARGET_MODEL_PATH = f"{WEIGHTS_MOUNT_PATH}/weights/target"
 MODAL_PYTHON_VERSION = "3.12"
 GPU_REQUIREMENTS_PATH = Path(__file__).resolve().parents[1] / "requirements-gpu.in"
 
@@ -154,18 +156,35 @@ def get_weights_volume(volume_name: str = WEIGHTS_VOLUME_NAME) -> object:
     ).read_only()
 
 
+def _existing_run_ids(ledger: BudgetLedger) -> tuple[set[str], set[str]]:
+    """Read currently reserved and completed run IDs from ``ledger.ledger_path``."""
+    if not ledger.ledger_path.is_file():
+        return set(), set()
+    state = json.loads(ledger.ledger_path.read_text(encoding="utf-8"))
+    reserved = {str(key) for key in state.get("reservations", {})}
+    completed = {str(item["run_id"]) for item in state.get("completed_runs", [])}
+    return reserved, completed
+
+
 def _validate_heterogeneous_specs(
     ledger: BudgetLedger,
     stage: str,
     run_specs: Sequence[tuple[str, float]],
 ) -> None:
-    """Pre-validate heterogeneous wave estimates before reserving any individual run."""
+    """Pre-validate heterogeneous wave estimates atomically before any reservation write."""
     topology = MODAL_TOPOLOGIES.get(stage)
     if topology is None:
         message = f"Unknown stage {stage!r}; expected one of {sorted(MODAL_TOPOLOGIES)}."
         raise ValueError(message)
+    reserved_ids, completed_ids = _existing_run_ids(ledger)
     total_estimated = 0.0
-    for _run_id, estimated_usd in run_specs:
+    for run_id, estimated_usd in run_specs:
+        if run_id in reserved_ids:
+            message = f"Run {run_id!r} is already reserved."
+            raise ValueError(message)
+        if run_id in completed_ids:
+            message = f"Run {run_id!r} has already been completed."
+            raise ValueError(message)
         if not math.isfinite(estimated_usd) or estimated_usd <= 0.0:
             message = f"estimated_usd must be a finite positive number; got {estimated_usd}."
             raise ValueError(message)
@@ -284,6 +303,7 @@ def execute_budgeted_wave(
 
 
 __all__ = [
+    "DEFAULT_TARGET_MODEL_PATH",
     "EXPERIMENT_MOUNT_PATH",
     "EXPERIMENT_VOLUME_NAME",
     "GPU_REQUIREMENTS_PATH",
