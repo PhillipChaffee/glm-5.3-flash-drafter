@@ -311,3 +311,86 @@ def test_reader_validation_errors(tmp_path: Path) -> None:
     (bad_mode_dir / "manifest.json").write_text(json.dumps(bad_mode_manifest))
     with pytest.raises(ValueError, match="stream_mode"):
         FeatureCacheReader(bad_mode_dir, FeatureSet("v", (slot,)))
+
+
+def test_reader_derives_raw_mean_across_multiple_bf16_chunks(tmp_path: Path) -> None:
+    stream_slots = (
+        FeatureSlot(44, "stream_0"),
+        FeatureSlot(44, "stream_1"),
+        FeatureSlot(44, "stream_2"),
+        FeatureSlot(44, "stream_3"),
+    )
+    # 9000 elements spans two full 4096-element chunks plus an 808-element tail chunk.
+    hidden_size = 9000
+    manifest = CacheManifestV3(
+        3,
+        "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+        stream_slots,
+        "M45",
+        hidden_size,
+        "bfloat16",
+        {"precision": "bf16"},
+    )
+    s0 = _encode_bf16([1.0] * hidden_size)
+    s1 = _encode_bf16([3.0] * hidden_size)
+    s2 = _encode_bf16([5.0] * hidden_size)
+    s3 = _encode_bf16([7.0] * hidden_size)
+    teacher = _encode_bf16([2.0] * hidden_size)
+
+    writer = FeatureCacheWriter(tmp_path, manifest, max_shard_bytes=1_000_000)
+    writer.write_sample(
+        "r_chunked",
+        "code",
+        "val",
+        (7,),
+        (1,),
+        (1,),
+        {"B45.S0": s0, "B45.S1": s1, "B45.S2": s2, "B45.S3": s3},
+        teacher,
+    )
+    writer.close()
+
+    reader = FeatureCacheReader(
+        tmp_path,
+        FeatureSet("derived_mean_chunked", (FeatureSlot(44, "raw_mean"),)),
+    )
+    sample = reader.read_sample(0)
+    decoded = _decode_bf16(sample.feature_bytes)
+    assert len(decoded) == hidden_size
+    assert decoded[0] == 4.0
+    assert decoded[4095] == 4.0
+    assert decoded[4096] == 4.0
+    assert decoded[-1] == 4.0
+    assert reader.last_read_slot_count == 4
+    reader.close()
+
+
+def test_reader_rejects_truncated_or_corrupt_shard(tmp_path: Path) -> None:
+    slot = FeatureSlot(43, "raw_mean")
+    manifest = CacheManifestV3(3, "rev", (slot,), "M45", 2, "bfloat16", {})
+    writer = FeatureCacheWriter(tmp_path, manifest, max_shard_bytes=1024)
+    writer.write_sample("r0", "f", "s", (1,), (1,), (1,), {"M44": b"1234"}, b"5678")
+    writer.close()
+
+    # Case 1: Truncate the shard file by 1 byte -> sample_end > len(mapping).
+    shard_path = tmp_path / "shard_00000.bin"
+    original_shard = shard_path.read_bytes()
+    shard_path.write_bytes(original_shard[:-1])
+
+    reader = FeatureCacheReader(tmp_path, FeatureSet("v", (slot,)))
+    with pytest.raises(ValueError, match="Truncated shard"):
+        reader.read_sample(0)
+    reader.close()
+
+    # Case 2: Restore shard, but corrupt teacher_offset in samples.idx past shard end
+    # while keeping meta_offset + sample_nbytes within shard size.
+    shard_path.write_bytes(original_shard)
+    idx_path = tmp_path / "samples.idx"
+    fields = list(struct.unpack("<QIIQQQQQ", idx_path.read_bytes()))
+    fields[5] = len(original_shard)  # teacher_offset past shard end
+    idx_path.write_bytes(struct.pack("<QIIQQQQQ", *fields))
+
+    corrupt_reader = FeatureCacheReader(tmp_path, FeatureSet("v", (slot,)))
+    with pytest.raises(ValueError, match="Truncated or corrupt shard"):
+        corrupt_reader.read_sample(0)
+    corrupt_reader.close()

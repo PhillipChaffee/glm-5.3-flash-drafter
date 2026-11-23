@@ -23,6 +23,7 @@ _STREAM_COUNT = 4
 _BF16_SHIFT = 16
 _BF16_EXP_MASK = 0x7F800000
 _BF16_RNE_BIAS = 0x7FFF
+_BF16_MEAN_CHUNK_ELEMENTS = 4096
 _MANIFEST_FILENAME = "manifest.json"
 _INDEX_FILENAME = "samples.idx"
 _META_FILENAME = "samples_meta.jsonl"
@@ -244,7 +245,7 @@ def _deserialize_manifest(raw_text: str) -> CacheManifestV3:
     )
 
 
-def _bf16_bytes_to_floats(data: bytes) -> list[float]:
+def _bf16_bytes_to_floats(data: memoryview) -> list[float]:
     count = len(data) // BF16_ELEMENT_BYTES
     words = struct.unpack(f"<{count}H", data)
     packed_f32 = struct.pack(f"<{count}I", *(word << _BF16_SHIFT for word in words))
@@ -265,11 +266,21 @@ def _floats_to_bf16_bytes(values: Sequence[float]) -> bytes:
     return struct.pack(f"<{count}H", *words)
 
 
-def _derive_bf16_stream_mean(stream_payloads: Sequence[bytes]) -> bytes:
-    decoded = [_bf16_bytes_to_floats(payload) for payload in stream_payloads]
-    inv_count = 1.0 / len(decoded)
-    means = [sum(elements) * inv_count for elements in zip(*decoded, strict=True)]
-    return _floats_to_bf16_bytes(means)
+def _derive_bf16_stream_mean(
+    stream_payloads: Sequence[bytes],
+    chunk_elements: int = _BF16_MEAN_CHUNK_ELEMENTS,
+) -> bytes:
+    views = [memoryview(payload) for payload in stream_payloads]
+    total_bytes = len(views[0])
+    chunk_bytes = chunk_elements * BF16_ELEMENT_BYTES
+    inv_count = 1.0 / len(views)
+    out = bytearray(total_bytes)
+    for offset in range(0, total_bytes, chunk_bytes):
+        end = min(offset + chunk_bytes, total_bytes)
+        decoded = [_bf16_bytes_to_floats(view[offset:end]) for view in views]
+        means = [sum(elements) * inv_count for elements in zip(*decoded, strict=True)]
+        out[offset:end] = _floats_to_bf16_bytes(means)
+    return bytes(out)
 
 
 def _pack_token_metadata(
@@ -533,6 +544,16 @@ def _load_sample_metadata(meta_path: Path) -> tuple[_SampleMeta, ...]:
     return tuple(entries)
 
 
+def _slice_shard(mapping: mmap.mmap, start: int, end: int, label: str) -> bytes:
+    if end > len(mapping):
+        message = (
+            f"Truncated or corrupt shard while reading {label}: "
+            f"range [{start}, {end}) exceeds shard size {len(mapping)}."
+        )
+        raise ValueError(message)
+    return mapping[start:end]
+
+
 class FeatureCacheReader:
     """Reads selected feature views from a v3 sharded cache via a bounded LRU mmap pool."""
 
@@ -602,7 +623,8 @@ class FeatureCacheReader:
         unit_bytes = record.seq_len * self._manifest.hidden_size * BF16_ELEMENT_BYTES
         start = record.slots_offset + self._slot_prefix_units[stored_index] * unit_bytes
         width_units = self._manifest.slots[stored_index].width_units
-        return mapping[start : start + width_units * unit_bytes]
+        slot_id = self._manifest.slots[stored_index].slot_id
+        return _slice_shard(mapping, start, start + width_units * unit_bytes, f"slot {slot_id}")
 
     def read_sample(self, sample_index: int) -> CachedSampleView:
         """Read only the requested feature slot slices and teacher state for one sample.
@@ -620,9 +642,17 @@ class FeatureCacheReader:
         meta = self._metadata[sample_index]
         mapping = self._get_shard_mmap(record.shard_id)
 
+        sample_end = record.meta_offset + record.sample_nbytes
+        if sample_end > len(mapping):
+            message = (
+                f"Truncated shard {record.shard_id} for sample {sample_index}: "
+                f"expected at least {sample_end} bytes, got {len(mapping)}."
+            )
+            raise ValueError(message)
+
         meta_end = record.meta_offset + record.seq_len * TOKEN_META_BYTES_PER_POS
         token_ids, attention_mask, loss_mask = _unpack_token_metadata(
-            mapping[record.meta_offset : meta_end],
+            _slice_shard(mapping, record.meta_offset, meta_end, "token metadata"),
             record.seq_len,
         )
 
@@ -641,7 +671,12 @@ class FeatureCacheReader:
 
         self._last_read_slot_count = slots_read
         teacher_end = record.teacher_offset + record.teacher_nbytes
-        teacher_bytes = mapping[record.teacher_offset : teacher_end]
+        teacher_bytes = _slice_shard(
+            mapping,
+            record.teacher_offset,
+            teacher_end,
+            "teacher_bytes",
+        )
 
         return CachedSampleView(
             sample_index=record.sample_index,
