@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import random
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -235,16 +236,71 @@ def _decode_bf16_matrix(
     )
 
 
-def _read_split_samples(
+def _clone_tensor(tensor: object) -> object:
+    """Clone a tensor slice so full-sequence cache buffers can be freed immediately."""
+    clone_fn = getattr(tensor, "clone", None)
+    if callable(clone_fn):
+        return cast("object", clone_fn())
+    return tensor
+
+
+def _extract_sample_anchors(
+    sample: CachedSampleView,
+    width_units: int,
+    hidden_size: int,
+    horizons: int,
+    torch_mod: object,
+) -> list[_AnchorExample]:
+    """Decode one cached sample, clone only active anchors, and drop full-sequence tensors."""
+    seq_len = len(sample.token_ids)
+    if seq_len < horizons + 1:
+        return []
+    features = cast(
+        "Any",
+        _decode_bf16_matrix(sample.feature_bytes, seq_len, width_units, hidden_size, torch_mod),
+    )
+    teacher = cast(
+        "Any",
+        _decode_bf16_matrix(sample.teacher_bytes, seq_len, 1, hidden_size, torch_mod),
+    )
+    examples: list[_AnchorExample] = []
+    for anchor_pos in range(1, seq_len - horizons + 1):
+        if not sample.loss_mask[anchor_pos]:
+            continue
+        feature_pos, anchor_tok_pos, target_positions = align_anchor_probe_positions(
+            anchor_pos,
+            seq_len,
+            horizons=horizons,
+        )
+        start_t = target_positions[0]
+        end_t = target_positions[-1] + 1
+        examples.append(
+            _AnchorExample(
+                family=sample.family,
+                anchor_pos=anchor_pos,
+                feature_vec=_clone_tensor(features[feature_pos]),
+                anchor_token_id=sample.token_ids[anchor_tok_pos],
+                teacher_targets=_clone_tensor(teacher[start_t:end_t]),
+            )
+        )
+    return examples
+
+
+def _stream_split_anchor_examples(  # noqa: PLR0913 - streaming cache reader parameters
     cache_dir: Path,
     feature_set: FeatureSet,
     *,
+    hidden_size: int,
+    horizons: int,
     max_train_samples: int | None,
     max_eval_samples: int | None,
-) -> tuple[list[CachedSampleView], list[CachedSampleView]]:
-    """Read train and val samples from a read-only Tier A v3 feature cache."""
-    train_samples: list[CachedSampleView] = []
-    val_samples: list[CachedSampleView] = []
+    torch_mod: object,
+) -> tuple[list[_AnchorExample], list[_AnchorExample]]:
+    """Stream train and val samples one at a time, retaining only active anchor slices."""
+    train_examples: list[_AnchorExample] = []
+    eval_examples: list[_AnchorExample] = []
+    train_sample_count = 0
+    val_sample_count = 0
     reader = FeatureCacheReader(cache_dir, feature_set)
     try:
         sample_index = 0
@@ -254,65 +310,59 @@ def _read_split_samples(
             except IndexError:
                 break
             sample_index += 1
-            if sample.split == "train":
-                if max_train_samples is None or len(train_samples) < max_train_samples:
-                    train_samples.append(sample)
-            elif sample.split == "val" and (
-                max_eval_samples is None or len(val_samples) < max_eval_samples
+            if sample.split == "train" and (
+                max_train_samples is None or train_sample_count < max_train_samples
             ):
-                val_samples.append(sample)
+                train_sample_count += 1
+                train_examples.extend(
+                    _extract_sample_anchors(
+                        sample, feature_set.total_width_units, hidden_size, horizons, torch_mod
+                    )
+                )
+            elif sample.split == "val" and (
+                max_eval_samples is None or val_sample_count < max_eval_samples
+            ):
+                val_sample_count += 1
+                eval_examples.extend(
+                    _extract_sample_anchors(
+                        sample, feature_set.total_width_units, hidden_size, horizons, torch_mod
+                    )
+                )
     finally:
         reader.close()
-    if not train_samples:
+    if train_sample_count == 0:
         message = f"No train samples found in cache {cache_dir}."
         raise ValueError(message)
-    if not val_samples:
+    if val_sample_count == 0:
         message = f"No val samples found in cache {cache_dir}."
         raise ValueError(message)
-    return train_samples, val_samples
+    return train_examples, eval_examples
 
 
-def _extract_anchor_examples(
-    samples: Sequence[CachedSampleView],
-    width_units: int,
-    hidden_size: int,
-    horizons: int,
-    torch_mod: object,
-) -> list[_AnchorExample]:
-    """Extract aligned ``(feature_pos, anchor_token_pos, target_positions)`` examples."""
-    examples: list[_AnchorExample] = []
-    for sample in samples:
-        seq_len = len(sample.token_ids)
-        if seq_len < horizons + 1:
-            continue
-        features = cast(
-            "Any",
-            _decode_bf16_matrix(sample.feature_bytes, seq_len, width_units, hidden_size, torch_mod),
-        )
-        teacher = cast(
-            "Any",
-            _decode_bf16_matrix(sample.teacher_bytes, seq_len, 1, hidden_size, torch_mod),
-        )
-        for anchor_pos in range(1, seq_len - horizons + 1):
-            if not sample.loss_mask[anchor_pos]:
-                continue
-            feature_pos, anchor_tok_pos, target_positions = align_anchor_probe_positions(
-                anchor_pos,
-                seq_len,
-                horizons=horizons,
-            )
-            start_t = target_positions[0]
-            end_t = target_positions[-1] + 1
-            examples.append(
-                _AnchorExample(
-                    family=sample.family,
-                    anchor_pos=anchor_pos,
-                    feature_vec=features[feature_pos],
-                    anchor_token_id=sample.token_ids[anchor_tok_pos],
-                    teacher_targets=teacher[start_t:end_t],
-                )
-            )
-    return examples
+def _build_shuffled_step_batches(
+    num_examples: int,
+    chunk_size: int,
+    train_steps: int,
+    seed: int,
+) -> list[tuple[int, ...]]:
+    """Build deterministically shuffled per-step anchor index batches across epochs."""
+    rng = random.Random(seed)  # noqa: S311 - deterministic minibatch shuffling
+    epoch_order = list(range(num_examples))
+    rng.shuffle(epoch_order)
+    cursor = 0
+    batches: list[tuple[int, ...]] = []
+    for _ in range(train_steps):
+        batch: list[int] = []
+        while len(batch) < chunk_size:
+            if cursor >= num_examples:
+                epoch_order = list(range(num_examples))
+                rng.shuffle(epoch_order)
+                cursor = 0
+            take = min(chunk_size - len(batch), num_examples - cursor)
+            batch.extend(epoch_order[cursor : cursor + take])
+            cursor += take
+        batches.append(tuple(batch))
+    return batches
 
 
 def _apply_rmsnorm(tensor: object, weight: object, torch_mod: object) -> object:
@@ -390,26 +440,32 @@ def _train_probe_weights(  # noqa: PLR0913 - explicit GPU training hyperparamete
 
     num_examples = len(train_examples)
     chunk_size = min(config.chunk_size_anchors, num_examples)
-    for step in range(train_steps):
-        start = (step * chunk_size) % num_examples
-        chunk = [train_examples[(start + offset) % num_examples] for offset in range(chunk_size)]
+    vocab_size = int(lm_head_weight.shape[0])
+    step_batches = _build_shuffled_step_batches(num_examples, chunk_size, train_steps, seed)
+    for batch_indices in step_batches:
+        chunk = [train_examples[idx] for idx in batch_indices]
         feats, anchor_embeds, teacher_h = _collate_anchor_chunk(
             chunk, embed_weight, device, torch_mod
         )
         with torch.no_grad():
             teacher_normed = _apply_rmsnorm(teacher_h, norm_weight, torch_mod)
-            teacher_logits = functional.linear(teacher_normed, lm_head_weight)
-            teacher_probs = functional.softmax(teacher_logits.float(), dim=-1)
+            teacher_logits_f32 = functional.linear(teacher_normed, lm_head_weight).float()
+            teacher_probs = functional.softmax(teacher_logits_f32, dim=-1)
+            teacher_argmax = teacher_logits_f32.argmax(dim=-1)
 
         probe_input = torch.cat([feats.float(), anchor_embeds.float()], dim=-1)
         pred_hidden = proj_out(functional.silu(proj_in(probe_input))).reshape(
             len(chunk), config.horizons, hidden_size
         )
-        draft_logits = functional.linear(pred_hidden.to(dtype=lm_head_weight.dtype), lm_head_weight)
-        draft_log_probs = functional.log_softmax(draft_logits.float(), dim=-1)
-        draft_probs = draft_log_probs.exp()
+        pred_normed = _apply_rmsnorm(pred_hidden, norm_weight, torch_mod)
+        draft_logits_f32 = functional.linear(pred_normed, lm_head_weight).float()
+        draft_probs = functional.softmax(draft_logits_f32, dim=-1)
 
-        ce = -(teacher_probs * draft_log_probs).sum(dim=-1)
+        ce = functional.cross_entropy(
+            draft_logits_f32.reshape(-1, vocab_size),
+            teacher_argmax.reshape(-1),
+            reduction="none",
+        ).reshape(len(chunk), config.horizons)
         tv = 0.5 * (teacher_probs - draft_probs).abs().sum(dim=-1)
         loss = (decay * (CE_WEIGHT * ce + TV_WEIGHT * tv)).mean()
 
@@ -478,9 +534,8 @@ def _evaluate_probe_weights(  # noqa: PLR0913 - explicit GPU evaluation inputs
             pred_hidden = proj_out_fn(functional.silu(proj_in_fn(probe_input))).reshape(
                 len(chunk), config.horizons, hidden_size
             )
-            draft_logits = functional.linear(
-                pred_hidden.to(dtype=lm_head_weight.dtype), lm_head_weight
-            )
+            pred_normed = _apply_rmsnorm(pred_hidden, norm_weight, torch_mod)
+            draft_logits = functional.linear(pred_normed, lm_head_weight)
             draft_probs = functional.softmax(draft_logits.float(), dim=-1)
             tv_tensor = 0.5 * (teacher_probs - draft_probs).abs().sum(dim=-1)
             tv_rows = tv_tensor.detach().cpu().tolist()
@@ -565,17 +620,14 @@ def _execute_stage2_probe_fit(  # noqa: PLR0913 - remote GPU worker configuratio
         horizons=config.horizons,
     )
 
-    train_samples, val_samples = _read_split_samples(
+    train_examples, eval_examples = _stream_split_anchor_examples(
         Path(cache_dir),
         feature_set,
+        hidden_size=hidden_size,
+        horizons=config.horizons,
         max_train_samples=max_train_samples,
         max_eval_samples=max_eval_samples,
-    )
-    train_examples = _extract_anchor_examples(
-        train_samples, feature_set.total_width_units, hidden_size, config.horizons, torch_mod
-    )
-    eval_examples = _extract_anchor_examples(
-        val_samples, feature_set.total_width_units, hidden_size, config.horizons, torch_mod
+        torch_mod=torch_mod,
     )
     if not train_examples or not eval_examples:
         message = (
@@ -718,7 +770,7 @@ def _dispatch_probe_wave(
     kwargs_by_run_id: Mapping[str, dict[str, Any]],
     parallel_workers: int,
 ) -> list[dict[str, Any]]:
-    """Reserve and dispatch a wave of Stage 2 probe fits in parallel under ``BudgetLedger``."""
+    """Reserve and dispatch Stage 2 probe fits in bounded sub-waves under ``BudgetLedger``."""
     results_by_id: dict[str, dict[str, Any]] = {}
 
     def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
@@ -730,13 +782,16 @@ def _dispatch_probe_wave(
         results_by_id[dispatched_id] = payload
         return _receipt_from_payload(payload)
 
-    execute_budgeted_wave(
-        ledger,
-        "stage_2",
-        run_specs,
-        _dispatch,
-        max_workers=parallel_workers,
-    )
+    sub_wave_size = max(1, parallel_workers * 2)
+    for start in range(0, len(run_specs), sub_wave_size):
+        sub_specs = run_specs[start : start + sub_wave_size]
+        execute_budgeted_wave(
+            ledger,
+            "stage_2",
+            sub_specs,
+            _dispatch,
+            max_workers=parallel_workers,
+        )
     return [results_by_id[run_id] for run_id, _ in run_specs]
 
 

@@ -89,19 +89,23 @@ def _map_unary(obj: object, fn: Callable[[float], float]) -> object:
 type _FloatBinOp = Callable[[float, float], float]
 
 
+def _map_binary_lists(left: list[object], right: list[object], fn: _FloatBinOp) -> object:
+    left_is_nested = bool(left) and isinstance(left[0], list)
+    right_is_nested = bool(right) and isinstance(right[0], list)
+    if not left_is_nested and right_is_nested:
+        return [_map_binary(left, row, fn) for row in right]
+    if left_is_nested and not right_is_nested:
+        return [_map_binary(row, right, fn) for row in left]
+    if len(right) == 1 and len(left) > 1:
+        return [_map_binary(x, right[0], fn) for x in left]
+    if len(left) == 1 and len(right) > 1:
+        return [_map_binary(left[0], y, fn) for y in right]
+    return [_map_binary(x, y, fn) for x, y in zip(left, right, strict=True)]
+
+
 def _map_binary(left: object, right: object, fn: _FloatBinOp) -> object:
     if isinstance(left, list) and isinstance(right, list):
-        left_is_nested = bool(left) and isinstance(left[0], list)
-        right_is_nested = bool(right) and isinstance(right[0], list)
-        if not left_is_nested and right_is_nested:
-            return [_map_binary(left, row, fn) for row in right]
-        if left_is_nested and not right_is_nested:
-            return [_map_binary(row, right, fn) for row in left]
-        if len(right) == 1 and len(left) > 1:
-            return [_map_binary(x, right[0], fn) for x in left]
-        if len(left) == 1 and len(right) > 1:
-            return [_map_binary(left[0], y, fn) for y in right]
-        return [_map_binary(x, y, fn) for x, y in zip(left, right, strict=True)]
+        return _map_binary_lists(left, right, fn)
     if isinstance(left, list):
         return [_map_binary(x, right, fn) for x in left]
     if isinstance(right, list):
@@ -382,6 +386,9 @@ class _MiniTensor:
     def contiguous(self) -> "_MiniTensor":
         return self
 
+    def clone(self) -> "_MiniTensor":
+        return _MiniTensor(self.data, dtype=self.dtype)
+
     def view(self, dtype: str) -> "_MiniTensor":
         return _MiniTensor(self.data, dtype=dtype)
 
@@ -390,7 +397,24 @@ class _MiniTensor:
 
     def reshape(self, *dims: int) -> "_MiniTensor":
         flat = _flatten_nested(self.data)
-        return _MiniTensor(_unflatten_nested(flat, dims), dtype=self.dtype)
+        known_product = 1
+        for dim in dims:
+            if dim != -1:
+                known_product *= dim
+        resolved = tuple(len(flat) // known_product if dim == -1 else dim for dim in dims)
+        return _MiniTensor(_unflatten_nested(flat, resolved), dtype=self.dtype)
+
+    def argmax(self, *, dim: int = -1) -> "_MiniTensor":
+        assert dim == -1
+
+        def _rec(obj: object) -> object:
+            seq = cast("list[object]", obj)
+            if seq and isinstance(seq[0], list):
+                return [_rec(item) for item in seq]
+            floats = [float(cast("float", v)) for v in seq]
+            return max(range(len(floats)), key=lambda idx: floats[idx])
+
+        return _MiniTensor(_rec(self.data), dtype="long")
 
     def transpose(self, dim0: int, dim1: int) -> "_MiniTensor":
         assert (dim0, dim1) == (0, 1)
@@ -464,31 +488,7 @@ class _MiniTensor:
         return None
 
 
-def _install_fake_probe_torch(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_torch = types.ModuleType("torch")
-    fake_torch.uint16 = "uint16"  # type: ignore[attr-defined]
-    fake_torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
-    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
-    fake_torch.long = "long"  # type: ignore[attr-defined]
-
-    class _NoGrad:
-        def __enter__(self) -> None:
-            return None
-
-        def __exit__(self, *_args: object) -> None:
-            return None
-
-    def _frombuffer(buf: bytearray, *, dtype: str) -> _MiniTensor:
-        count = len(buf) // 2
-        words = struct.unpack(f"<{count}H", buf)
-        floats = [struct.unpack("<f", struct.pack("<I", w << 16))[0] for w in words]
-        return _MiniTensor(floats, dtype=dtype)
-
-    def _rsqrt(tensor: _MiniTensor) -> _MiniTensor:
-        return _MiniTensor(
-            _map_unary(tensor.data, lambda v: 1.0 / math.sqrt(v)), dtype=tensor.dtype
-        )
-
+def _build_fake_functional() -> types.SimpleNamespace:
     def _linear(x: _MiniTensor, weight: _MiniTensor) -> _MiniTensor:
         weight_rows = cast("list[list[float]]", weight.data)
 
@@ -525,6 +525,63 @@ def _install_fake_probe_torch(monkeypatch: pytest.MonkeyPatch) -> None:
     def _silu(x: _MiniTensor) -> _MiniTensor:
         return _MiniTensor(_map_unary(x.data, lambda v: v / (1.0 + math.exp(-v))))
 
+    ce_calls: list[tuple[tuple[int, ...], tuple[int, ...], str]] = []
+
+    def _cross_entropy(
+        logits: _MiniTensor,
+        targets: _MiniTensor,
+        *,
+        reduction: str = "mean",
+    ) -> _MiniTensor:
+        ce_calls.append((logits.shape, targets.shape, reduction))
+        probs = _softmax(logits, dim=-1)
+        prob_rows = cast("list[list[float]]", probs.data)
+        target_indices = cast("list[int]", targets.data)
+        losses = [
+            -math.log(max(row[int(idx)], 1e-12))
+            for row, idx in zip(prob_rows, target_indices, strict=True)
+        ]
+        if reduction == "none":
+            return _MiniTensor(losses, dtype="float32")
+        return _MiniTensor(sum(losses) / len(losses), dtype="float32")
+
+    return types.SimpleNamespace(
+        linear=_linear,
+        softmax=_softmax,
+        log_softmax=_log_softmax,
+        cross_entropy=_cross_entropy,
+        silu=_silu,
+        ce_calls=ce_calls,
+    )
+
+
+def _install_fake_probe_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_torch = types.ModuleType("torch")
+    fake_torch.uint16 = "uint16"  # type: ignore[attr-defined]
+    fake_torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_torch.long = "long"  # type: ignore[attr-defined]
+
+    class _NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def _frombuffer(buf: bytearray, *, dtype: str) -> _MiniTensor:
+        count = len(buf) // 2
+        words = struct.unpack(f"<{count}H", buf)
+        floats = [struct.unpack("<f", struct.pack("<I", w << 16))[0] for w in words]
+        return _MiniTensor(floats, dtype=dtype)
+
+    def _rsqrt(tensor: _MiniTensor) -> _MiniTensor:
+        return _MiniTensor(
+            _map_unary(tensor.data, lambda v: 1.0 / math.sqrt(v)), dtype=tensor.dtype
+        )
+
+    fake_functional = _build_fake_functional()
+
     def _make_tensor(
         data: list[object], *, dtype: str = "float32", device: str = "cpu"
     ) -> _MiniTensor:
@@ -557,7 +614,7 @@ def _install_fake_probe_torch(monkeypatch: pytest.MonkeyPatch) -> None:
             return [self.weight]
 
         def __call__(self, x: _MiniTensor) -> _MiniTensor:
-            return _linear(x, self.weight)
+            return cast("_MiniTensor", fake_functional.linear(x, self.weight))
 
     class _FakeAdamW:
         def __init__(self, params: list[_MiniTensor], *, lr: float) -> None:
@@ -574,12 +631,6 @@ def _install_fake_probe_torch(monkeypatch: pytest.MonkeyPatch) -> None:
         is_available=lambda: True,
         reset_peak_memory_stats=lambda: None,
         max_memory_allocated=lambda: int(4.5 * (1024**3)),
-    )
-    fake_functional = types.SimpleNamespace(
-        linear=_linear,
-        softmax=_softmax,
-        log_softmax=_log_softmax,
-        silu=_silu,
     )
     fake_torch.cuda = fake_cuda  # type: ignore[attr-defined]
     fake_torch.no_grad = _NoGrad  # type: ignore[attr-defined]
@@ -715,3 +766,147 @@ def test_execute_stage2_probe_fit_and_preflight_end_to_end(
     assert preflight_result["preflight"] is True
     assert preflight_result["frozen_tensor_keys"] == list(FROZEN_TARGET_TENSOR_KEYS)
     assert preflight_result["subset_id"] == "M45"
+
+
+def test_build_shuffled_step_batches_covers_full_epoch_and_varies_across_seeds() -> None:
+    batches_seed42 = stage2_mod._build_shuffled_step_batches(
+        num_examples=10, chunk_size=4, train_steps=5, seed=42
+    )
+    batches_seed42_repeat = stage2_mod._build_shuffled_step_batches(
+        num_examples=10, chunk_size=4, train_steps=5, seed=42
+    )
+    batches_seed43 = stage2_mod._build_shuffled_step_batches(
+        num_examples=10, chunk_size=4, train_steps=5, seed=43
+    )
+
+    assert batches_seed42 == batches_seed42_repeat
+    assert batches_seed42 != batches_seed43
+
+    flat_indices = [idx for batch in batches_seed42 for idx in batch]
+    assert len(flat_indices) == 20
+    # First epoch (indices 0..9) must visit every example exactly once.
+    first_epoch = flat_indices[:10]
+    second_epoch = flat_indices[10:20]
+    assert sorted(first_epoch) == list(range(10))
+    assert sorted(second_epoch) == list(range(10))
+    assert first_epoch != list(range(10))
+    assert first_epoch != second_epoch
+
+
+def test_probe_fit_applies_rmsnorm_to_pred_hidden_and_uses_argmax_ce(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_probe_torch(monkeypatch)
+    hidden_size = 4
+    vocab_size = 6
+    horizons = 2
+
+    cache_dir = tmp_path / "rmsnorm_cache"
+    manifest = CacheManifestV3(
+        version=3,
+        target_revision="rev-test",
+        slots=(FeatureSlot(44, "raw_mean"),),
+        teacher_slot_id="M45",
+        hidden_size=hidden_size,
+        dtype="bfloat16",
+        metadata={"tier": "a"},
+    )
+    writer = FeatureCacheWriter(cache_dir, manifest, max_shard_bytes=1024 * 1024)
+    for rec_id, fam, split in (("r0", "f0", "train"), ("r1", "f1", "val")):
+        vec_bytes = _float_to_bf16_bytes([0.25] * (4 * hidden_size))
+        writer.write_sample(
+            record_id=rec_id,
+            family=fam,
+            split=split,
+            token_ids=(0, 1, 2, 3),
+            attention_mask=(1, 1, 1, 1),
+            loss_mask=(0, 1, 1, 1),
+            slot_payloads={"M45": vec_bytes},
+            teacher_bytes=vec_bytes,
+        )
+    writer.close()
+
+    monkeypatch.setattr(
+        stage2_mod,
+        "load_frozen_target_tensors",
+        lambda *_a, **_kw: {
+            "lm_head.weight": _MiniTensor([[0.1] * hidden_size for _ in range(vocab_size)]),
+            "model.language_model.embed_tokens.weight": _MiniTensor(
+                [[0.2] * hidden_size for _ in range(vocab_size)]
+            ),
+            "model.language_model.norm.weight": _MiniTensor([1.0] * hidden_size),
+        },
+    )
+
+    rmsnorm_calls = 0
+    original_rmsnorm = stage2_mod._apply_rmsnorm
+
+    def counting_rmsnorm(tensor: object, weight: object, torch_mod: object) -> object:
+        nonlocal rmsnorm_calls
+        rmsnorm_calls += 1
+        return original_rmsnorm(tensor, weight, torch_mod)
+
+    monkeypatch.setattr(stage2_mod, "_apply_rmsnorm", counting_rmsnorm)
+
+    stage2_mod._execute_stage2_probe_fit(
+        cache_dir=str(cache_dir),
+        slot_specs=[serialize_slot(FeatureSlot(44, "raw_mean"))],
+        seed=42,
+        run_id="rmsnorm_ce_check",
+        model_path=str(tmp_path / "weights"),
+        bottleneck_rank=4,
+        horizons=horizons,
+        chunk_size_anchors=2,
+        train_steps=3,
+    )
+
+    # 3 train steps * 2 calls (teacher + pred_hidden) + 1 eval chunk * 2 calls = 8
+    assert rmsnorm_calls == 8
+    ce_calls = sys.modules["torch"].nn.functional.ce_calls
+    assert len(ce_calls) == 3
+    assert all(reduction == "none" for _, _, reduction in ce_calls)
+    assert all(logits_shape[1] == vocab_size for logits_shape, _, _ in ce_calls)
+
+
+def test_dispatch_probe_wave_chunks_into_bounded_sub_waves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Cap is $50; 10 runs at $10 estimate each ($100 total) would fail as one wave,
+    # but with parallel_workers=2 (sub-wave size 4 -> $40 max reserved) and $1 actuals
+    # per run, bounded sub-waves reconcile cleanly under the $50 cap.
+    budget_path = tmp_path / "budget.json"
+    ledger = BudgetLedger(budget_path, experiment_id=DEFAULT_EXPERIMENT_ID, initial_cap_usd=50.0)
+    run_specs = [(f"swap_{i:02d}", 10.0) for i in range(10)]
+    kwargs_by_id = {run_id: {"run_id": run_id} for run_id, _ in run_specs}
+
+    class FakeHandle:
+        def with_options(self, *, timeout: int) -> "FakeHandle":
+            return self
+
+        def remote(self, **kwargs: object) -> dict[str, Any]:
+            return {
+                "receipt": {
+                    "run_id": str(kwargs["run_id"]),
+                    "elapsed_seconds": 10.0,
+                    "gpu_usd": 1.0,
+                    "cpu_ram_usd": 0.0,
+                    "incremental_volume_gib": 0.0,
+                },
+                "s_tau": 2.0,
+            }
+
+    monkeypatch.setattr(stage2_mod, "_remote_stage2_probe_fit", FakeHandle())
+
+    results = stage2_mod._dispatch_probe_wave(
+        ledger,
+        run_specs=run_specs,
+        kwargs_by_run_id=kwargs_by_id,
+        parallel_workers=2,
+    )
+    assert len(results) == 10
+    summary = ledger.summary()
+    assert summary.completed_runs == 10
+    assert summary.reserved_usd == 0.0
+    assert math.isclose(summary.spent_usd, 10.0)
