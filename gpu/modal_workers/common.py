@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import json
 import math
+import os
+import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -406,6 +408,70 @@ def decode_sample_features(  # noqa: PLR0913 - slot-major bf16 decode & mean red
     return cast("object", torch.cat(chunks, dim=-1))
 
 
+def directory_size_gib(path: Path) -> float:
+    """Return total size in GiB of all regular files under ``path``."""
+    return (
+        sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / float(1024**3)
+        if path.exists()
+        else 0.0
+    )
+
+
+def commit_volume(volume: object | None) -> None:
+    """Commit a Modal Volume handle when present."""
+    if callable(commit := getattr(volume, "commit", None)):
+        commit()
+
+
+def invoke_remote(
+    remote_handle: object,
+    timeout_s: int,
+    kwargs: dict[str, Any],
+    *,
+    gpu_spec: str | None = None,
+) -> dict[str, Any]:
+    """Call a Modal remote function handle with per-run timeout and optional GPU override."""
+    with_options = getattr(remote_handle, "with_options", None)
+    if callable(with_options):
+        opts: dict[str, Any] = {"timeout": timeout_s}
+        if gpu_spec is not None:
+            opts["gpu"] = gpu_spec
+        return cast("dict[str, Any]", with_options(**opts).remote(**kwargs))
+    if callable(remote_handle):
+        return cast("dict[str, Any]", remote_handle(**kwargs))
+    message = f"Remote handle {remote_handle!r} is neither a Modal Function nor callable."
+    raise TypeError(message)
+
+
+def receipt_from_payload(payload: dict[str, Any]) -> RunReceipt:
+    """Extract a validated ``RunReceipt`` from a remote worker JSON payload."""
+    r = payload["receipt"]
+    return RunReceipt(
+        str(r["run_id"]),
+        float(r["elapsed_seconds"]),
+        float(r["gpu_usd"]),
+        float(r["cpu_ram_usd"]),
+        float(r.get("incremental_volume_gib", 0.0)),
+    )
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write ``payload`` as UTF-8 JSON (rejecting NaN/Infinity)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 __all__ = [
     "DEFAULT_TARGET_MODEL_PATH",
     "EXPERIMENT_MOUNT_PATH",
@@ -415,12 +481,17 @@ __all__ = [
     "WEIGHTS_MOUNT_PATH",
     "WEIGHTS_VOLUME_NAME",
     "RunReceipt",
+    "atomic_write_json",
     "build_modal_image",
     "build_run_receipt",
+    "commit_volume",
     "decode_sample_features",
+    "directory_size_gib",
     "execute_budgeted_wave",
     "get_experiment_volume",
     "get_weights_volume",
+    "invoke_remote",
     "modal_gpu_spec",
+    "receipt_from_payload",
     "resolve_fast_read_plan",
 ]

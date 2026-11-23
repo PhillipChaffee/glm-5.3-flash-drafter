@@ -40,7 +40,7 @@ from gpu.modal_workers.common import (
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
 APP_NAME = "glm53-layer-stream-exp1-stage3"
 DEFAULT_ARTIFACTS_DIR = "artifacts/runs"
@@ -63,6 +63,8 @@ class _WorkerRuntime:
     torch_mod: types.ModuleType
     drafter: object
     device: str
+    read_feature_set: FeatureSet | None = None
+    reduce_flags: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,60 +166,13 @@ def _try_import_modal() -> types.ModuleType | None:
         return None
 
 
-def _directory_size_gib(path: Path) -> float:
-    return (
-        sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / _BYTES_PER_GIB
-        if path.exists()
-        else 0.0
-    )
+_directory_size_gib = _common.directory_size_gib
+_commit_volume = _common.commit_volume
+_atomic_write_json = _common.atomic_write_json
+_receipt_from_payload = _common.receipt_from_payload
 
 
-def _commit_volume(volume: object | None) -> None:
-    if callable(commit := getattr(volume, "commit", None)):
-        commit()
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(serialized)
-            handle.flush()
-            os.fsync(handle.fileno())
-        tmp_path.replace(path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def _receipt_from_payload(payload: dict[str, Any]) -> RunReceipt:
-    r = payload["receipt"]
-    return RunReceipt(
-        str(r["run_id"]),
-        float(r["elapsed_seconds"]),
-        float(r["gpu_usd"]),
-        float(r["cpu_ram_usd"]),
-        float(r.get("incremental_volume_gib", 0.0)),
-    )
-
-
-def _invoke_remote(
-    remote_handle: object,
-    timeout_s: int,
-    kwargs: dict[str, Any],
-    *,
-    gpu_spec: str | None = None,
-) -> dict[str, Any]:
-    with_options = getattr(remote_handle, "with_options", None)
-    if callable(with_options):
-        opts: dict[str, Any] = {"timeout": timeout_s}
-        if gpu_spec is not None:
-            opts["gpu"] = gpu_spec
-        return cast("dict[str, Any]", with_options(**opts).remote(**kwargs))
-    return cast("Callable[..., dict[str, Any]]", remote_handle)(**kwargs)
+_invoke_remote = _common.invoke_remote
 
 
 def _select_device(torch_mod: types.ModuleType) -> str:
@@ -307,12 +262,33 @@ def _decode_sample_tensors(
     runtime: _WorkerRuntime, sample: CachedSampleView, width_units: int
 ) -> tuple[object, object]:
     t, seq_len = cast("Any", runtime.torch_mod), len(sample.token_ids)
-    feat = t.frombuffer(bytearray(sample.feature_bytes), dtype=t.uint16).clone().view(t.bfloat16)
-    ctx = feat.reshape((width_units, seq_len, HIDDEN_SIZE)).to(device=runtime.device)
-    ctx = ctx.permute(1, 0, 2).reshape(1, seq_len, -1)
+    if runtime.read_feature_set is not None and any(runtime.reduce_flags):
+        decoded = cast(
+            "Any",
+            _common.decode_sample_features(
+                sample.feature_bytes,
+                seq_len,
+                runtime.read_feature_set,
+                runtime.reduce_flags,
+                HIDDEN_SIZE,
+                t,
+            ),
+        )
+        ctx = decoded.to(device=runtime.device).reshape(1, seq_len, -1)
+    else:
+        feat = (
+            t.frombuffer(bytearray(sample.feature_bytes), dtype=t.uint16).clone().view(t.bfloat16)
+        )
+        ctx = (
+            feat.reshape((width_units, seq_len, HIDDEN_SIZE))
+            .to(device=runtime.device)
+            .permute(1, 0, 2)
+            .reshape(1, seq_len, -1)
+        )
     t_raw = t.frombuffer(bytearray(sample.teacher_bytes), dtype=t.uint16).clone().view(t.bfloat16)
-    teacher = t_raw.reshape((1, seq_len, HIDDEN_SIZE)).to(device=runtime.device)
-    return cast("object", ctx), cast("object", teacher)
+    return cast("object", ctx), cast(
+        "object", t_raw.reshape((1, seq_len, HIDDEN_SIZE)).to(device=runtime.device)
+    )
 
 
 def _build_rng_state_hash(torch_mod: types.ModuleType, step: int, seed: int) -> str:
@@ -669,8 +645,16 @@ def _execute_stage3_train_arm(  # noqa: PLR0913 - GPU worker configuration surfa
 
     checkpoint_dir = Path(checkpoints_root) / arm_name
     before_gib = _directory_size_gib(checkpoint_dir)
+    read_fs, reduce_flags = _common.resolve_fast_read_plan(Path(cache_dir), feature_set)
+    runtime = _WorkerRuntime(
+        torch_mod=torch_mod,
+        drafter=drafter,
+        device=device,
+        read_feature_set=read_fs,
+        reduce_flags=reduce_flags,
+    )
     state = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg)
-    reader = FeatureCacheReader(Path(cache_dir), feature_set)
+    reader = FeatureCacheReader(Path(cache_dir), read_fs)
     resume_verified = False
     try:
         stream = _stream_split_samples(reader, split, start_index=state.cursor_idx)
@@ -766,9 +750,16 @@ def _execute_stage3_offline_eval_arm(  # noqa: PLR0913 - remote GPU worker confi
     drafter.load_state_dict(payload["model_state_dict"])
     _assert_teacher_norm_frozen(drafter)
     drafter.eval()
-    runtime = _WorkerRuntime(torch_mod=torch_mod, drafter=drafter, device=device)
+    read_fs, reduce_flags = _common.resolve_fast_read_plan(Path(cache_dir), feature_set)
+    runtime = _WorkerRuntime(
+        torch_mod=torch_mod,
+        drafter=drafter,
+        device=device,
+        read_feature_set=read_fs,
+        reduce_flags=reduce_flags,
+    )
 
-    reader = FeatureCacheReader(Path(cache_dir), feature_set)
+    reader = FeatureCacheReader(Path(cache_dir), read_fs)
     records: list[_offline.AnchorEvalRecord] = []
     try:
         seen_samples = 0
