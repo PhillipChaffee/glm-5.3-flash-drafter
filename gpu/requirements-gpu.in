@@ -1,0 +1,8 @@
+torch
+transformers @ git+https://github.com/huggingface/transformers.git@50e35cc0ca18ec19b80653690de553e6decf74f5
+safetensors
+vllm>=0.29.0
+flashinfer-python>=0.6.18
+flash-linear-attention
+causal-conv1d
+modal

@@ -13,6 +13,18 @@ name = "glm_flash_drafter"
 version = "0.1.0"                   # REPLACE: whatever holds until real versioning arrives
 requires-python = ">=3.12"          # the floor every gate must hold on; ruff also infers its target-version from this line
 
+[project.optional-dependencies]
+gpu = [
+    "torch",
+    "transformers @ git+https://github.com/huggingface/transformers.git@50e35cc0ca18ec19b80653690de553e6decf74f5",
+    "safetensors",
+    "vllm>=0.29.0",
+    "flashinfer-python>=0.6.18",
+    "flash-linear-attention",
+    "causal-conv1d",
+    "modal",
+]
+
 [tool.ruff]
 extend-exclude = ["reference", "upstream"] # Pinned third-party sources keep upstream formatting.
 line-length = 100                   # 88 is ruff's default; 100 is a deliberate widening — the formatter wraps code to it and E501 flags what wrapping cannot touch (long strings, comments)
@@ -119,6 +131,21 @@ warn_unreachable = true
 python_version = "3.12"
 # Default is the running interpreter's version; pinned to the
 # requires-python floor so the type scale does not drift with each dev's env.
+
+[[tool.mypy.overrides]]
+module = [
+    "torch",
+    "torch.*",
+    "transformers",
+    "transformers.*",
+    "safetensors",
+    "safetensors.*",
+    "vllm",
+    "vllm.*",
+    "modal",
+    "modal.*",
+]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 # The pytest-cov documented idiom (config docs): --cov=<package> measures

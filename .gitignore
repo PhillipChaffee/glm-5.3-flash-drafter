@@ -27,6 +27,7 @@ htmlcov/
 *.pt
 *.pth
 artifacts/
+artifacts/runs/
 checkpoints/
 data/
 runs/
