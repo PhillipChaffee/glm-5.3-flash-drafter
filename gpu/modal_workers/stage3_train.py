@@ -52,13 +52,8 @@ RANKINGS_FILENAME = "stage3_arm_rankings.json"
 FINALISTS_FILENAME = "top2_finalists.json"
 
 _BYTES_PER_GIB = 1024.0**3
-_VALID_STREAM_MODES: tuple[StreamMode, ...] = (
-    "raw_mean",
-    "stream_0",
-    "stream_1",
-    "stream_2",
-    "stream_3",
-    "concat4",
+_VALID_STREAM_MODES = frozenset(
+    {"raw_mean", "stream_0", "stream_1", "stream_2", "stream_3", "concat4"}
 )
 _VALID_PRE_FC_NORMS: dict[str, PreFcSlotNorm] = {"none": "none", "per_slot_rms": "per_slot_rms"}
 
@@ -117,7 +112,7 @@ def deserialize_feature_set(
         slots.append(
             FeatureSlot(
                 int(entry["decoder_index"]),
-                mode_key,
+                cast("StreamMode", mode_key),
                 str(entry.get("normalization", "none")),
             )
         )
@@ -170,9 +165,11 @@ def _try_import_modal() -> types.ModuleType | None:
 
 
 def _directory_size_gib(path: Path) -> float:
-    if not path.exists():
-        return 0.0
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / _BYTES_PER_GIB
+    return (
+        sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / _BYTES_PER_GIB
+        if path.exists()
+        else 0.0
+    )
 
 
 def _commit_volume(volume: object | None) -> None:
@@ -512,14 +509,17 @@ def _maybe_resume_checkpoint(
     cast("Any", runtime.drafter).load_state_dict(payload["model_state_dict"])
     cast("Any", optimizer).load_state_dict(payload["optimizer_state_dict"])
     set_rng = getattr(runtime.torch_mod, "set_rng_state", None)
-    if payload.get("rng_state") is not None and callable(set_rng):
-        set_rng(payload["rng_state"])
+    rng_state = payload.get("rng_state")
+    if rng_state is not None and callable(set_rng):
+        set_rng(
+            rng_state.to(device="cpu") if callable(getattr(rng_state, "to", None)) else rng_state
+        )
     _assert_teacher_norm_frozen(runtime.drafter)
     return _TrainLoopState(
-        step=metadata.step,
-        tokens_seen=metadata.tokens_seen,
-        cursor_idx=int(payload.get("sample_index", 0)),
-        block_idx=int(payload.get("block_index", 0)),
+        metadata.step,
+        metadata.tokens_seen,
+        int(payload.get("sample_index", 0)),
+        int(payload.get("block_index", 0)),
     )
 
 

@@ -481,17 +481,23 @@ class _MiniTensor:
         data: object = None,
         slice_bounds: tuple[int, int] | None = None,
         dtype: str = "float32",
+        device: str = "cpu",
     ) -> None:
         self.shape = shape
         self.value = value
         self.requires_grad = requires_grad
-        self.device = "cpu"
+        self.device = device
         self.dtype = dtype
         self.data = data
         self.slice_bounds = slice_bounds
 
-    def to(self, *_args: object, **kwargs: object) -> "_MiniTensor":
+    def to(self, *args: object, **kwargs: object) -> "_MiniTensor":
         new_dtype = str(kwargs["dtype"]) if "dtype" in kwargs else self.dtype
+        new_device = (
+            str(kwargs["device"])
+            if "device" in kwargs
+            else (str(args[0]) if args and isinstance(args[0], str) else self.device)
+        )
         return _MiniTensor(
             self.shape,
             value=self.value,
@@ -499,6 +505,7 @@ class _MiniTensor:
             data=self.data,
             slice_bounds=self.slice_bounds,
             dtype=new_dtype,
+            device=new_device,
         )
 
     def detach(self) -> "_MiniTensor":
@@ -625,25 +632,27 @@ class _MiniTensor:
         return _MiniTensor(self.shape, value=self.value / self._scalar(other))
 
 
+class _FakeNoGrad:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+class _FakeGenerator:
+    def __init__(self, device: str = "cpu") -> None:
+        self.device = device
+        self.seed = 0
+
+    def manual_seed(self, seed: int) -> None:
+        self.seed = seed
+
+
 def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     saved_payloads: dict[Path, dict[str, Any]] = {}
     counters = {"opt_steps": 0, "opt_loads": 0, "rng_restores": 0}
     rng_state_holder = {"val": _MiniTensor((4,), value=0.777)}
-
-    class _NoGrad:
-        def __enter__(self) -> None:
-            return None
-
-        def __exit__(self, *_args: object) -> None:
-            return None
-
-    class _Generator:
-        def __init__(self, device: str = "cpu") -> None:
-            self.device = device
-            self.seed = 0
-
-        def manual_seed(self, seed: int) -> None:
-            self.seed = seed
 
     class _FakeOptimizer:
         def __init__(self, params: list[Any], **_kwargs: object) -> None:
@@ -667,17 +676,18 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
     fake_torch.uint16 = "uint16"  # type: ignore[attr-defined]
     fake_torch.long = "long"  # type: ignore[attr-defined]
     fake_torch.bool = "bool"  # type: ignore[attr-defined]
-    fake_torch.no_grad = _NoGrad  # type: ignore[attr-defined]
-    fake_torch.Generator = _Generator  # type: ignore[attr-defined]
+    fake_torch.no_grad = _FakeNoGrad  # type: ignore[attr-defined]
+    fake_torch.Generator = _FakeGenerator  # type: ignore[attr-defined]
     fake_torch.manual_seed = lambda _seed: None  # type: ignore[attr-defined]
     fake_torch.get_rng_state = lambda: rng_state_holder["val"]  # type: ignore[attr-defined]
 
     def _set_rng_state(state: _MiniTensor) -> None:
+        assert state.device == "cpu"
         counters["rng_restores"] += 1
         rng_state_holder["val"] = state
 
     fake_torch.set_rng_state = _set_rng_state  # type: ignore[attr-defined]
-    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: True)  # type: ignore[attr-defined]
     fake_torch.empty = lambda shape, **_kw: _MiniTensor(tuple(shape))  # type: ignore[attr-defined]
     fake_torch.frombuffer = lambda buf, **_kw: _MiniTensor((len(buf) // 2,))  # type: ignore[attr-defined]
 
@@ -705,11 +715,17 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
         raw_path.write_bytes(b"ckpt")
         saved_payloads[raw_path.parent / CHECKPOINT_WEIGHTS_FILENAME] = obj
 
+    def _fake_load(path: Path, map_location: str = "cpu", **_kw: object) -> dict[str, Any]:
+        loaded = dict(saved_payloads[Path(path)])
+        if isinstance(loaded.get("rng_state"), _MiniTensor):
+            loaded["rng_state"] = loaded["rng_state"].to(device=map_location)
+        return loaded
+
     fake_torch.arange = _fake_arange  # type: ignore[attr-defined]
     fake_torch.cat = _fake_cat  # type: ignore[attr-defined]
     fake_torch.tensor = _make_tensor  # type: ignore[attr-defined]
     fake_torch.save = _fake_save  # type: ignore[attr-defined]
-    fake_torch.load = lambda path, **_kw: saved_payloads[Path(path)]  # type: ignore[attr-defined]
+    fake_torch.load = _fake_load  # type: ignore[attr-defined]
 
     fake_functional = types.SimpleNamespace(
         softmax=lambda x, **_kw: _MiniTensor(x.shape, value=0.2),
@@ -728,15 +744,22 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
 class _FakeDrafter:
     def __init__(self, config: GlmDrafterConfig) -> None:
         self.config = config
+        # Simulate stateful construction RNG whose draw count depends on fc width_units.
+        init_rng = random.Random(12345)  # noqa: S311
+        width_units = config.feature_set.total_width_units
+        fc_val = [init_rng.uniform(-0.02, 0.02) for _ in range(width_units)][-1]
+        trunk_val = init_rng.uniform(-0.02, 0.02)
+        self.initial_trunk_value = trunk_val
         self.fc = types.SimpleNamespace(
             weight=_MiniTensor(
-                (config.hidden_size, config.feature_set.total_width_units * config.hidden_size),
+                (config.hidden_size, width_units * config.hidden_size),
+                value=fc_val,
                 requires_grad=True,
                 dtype="bfloat16",
             )
         )
         self.trunk_param = _MiniTensor(
-            (config.hidden_size, 4), requires_grad=True, dtype="bfloat16"
+            (config.hidden_size, 4), value=trunk_val, requires_grad=True, dtype="bfloat16"
         )
         self.teacher_norm = types.SimpleNamespace(
             parameters=lambda: [_MiniTensor((config.hidden_size,), requires_grad=False)]
@@ -894,7 +917,7 @@ def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
     assert torch_state["counters"]["opt_loads"] == 1
     assert torch_state["counters"]["rng_restores"] == 1
     assert created_drafters[0].model_loads == 1
-    assert created_drafters[0].to_calls == [("cpu", "bfloat16")]
+    assert created_drafters[0].to_calls == [("cuda", "bfloat16")]
 
     # Verify exact 1-token anchor/target/teacher/RoPE alignment for first block (pos=2 -> a=1):
     first_fwd = created_drafters[0].forward_calls[0]
@@ -904,7 +927,8 @@ def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
     assert created_drafters[0].teacher_slices[0] == (1, 9)  # teacher_m45[a : a+8]
     assert first_fwd["attention_mask"][0][:4] == (True, False, False, False)  # t < a=1 visible
 
-    # Cross-width shared init check: width-3 Arm G vs width-6 Arm H must share bit-identical trunk!
+    # Cross-width shared init check: width-3 Arm G vs width-6 Arm H diverge at construction
+    # but converge to bit-identical trunk hashes under _apply_matched_shared_init!
     train_h = stage3_mod._execute_stage3_train_arm(
         arm_name="H",
         serialized_slots=serialize_feature_set(arm_h),
@@ -917,6 +941,7 @@ def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
         total_tokens=8,
         verify_resume=False,
     )
+    assert created_drafters[0].initial_trunk_value != created_drafters[1].initial_trunk_value
     assert_matched_shared_init(
         train_g["trunk_hashes"],
         train_h["trunk_hashes"],
@@ -934,7 +959,7 @@ def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
         run_id="stage3_eval_G",
         split="val",
     )
-    assert created_drafters[-1].to_calls == [("cpu", "bfloat16")]
+    assert created_drafters[-1].to_calls == [("cuda", "bfloat16")]
     assert eval_result["report"]["eligible_anchor_count"] == 1
     assert eval_result["report"]["s_tau"] > 1.0
     assert commits == 3
