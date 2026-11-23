@@ -23,7 +23,7 @@ STAGE4_CONCURRENCIES: tuple[int, ...] = (1, 4, 16, 32)
 STAGE4_CAPTURE_ATTRIBUTION_STEPS: tuple[str, ...] = (
     "target_only",
     "target_plus_capture_hook",
-    "target_plus_drafter_overhead",
+    "target_plus_feature_projection_transport",
     "full_speculative_decode",
 )
 

@@ -155,7 +155,12 @@ def test_stage4_benchmark_plan_fields_and_validation() -> None:
     assert plan.min_prompts_per_bucket == 100
     assert plan.interleaved_rounds == 5
     assert plan.concurrencies == (1, 4, 16, 32)
-    assert len(plan.capture_attribution_steps) == 4
+    assert plan.capture_attribution_steps == (
+        "target_only",
+        "target_plus_capture_hook",
+        "target_plus_feature_projection_transport",
+        "full_speculative_decode",
+    )
     assert plan.use_forced_acceptance is False
 
     with pytest.raises(ValueError, match="finalists"):
