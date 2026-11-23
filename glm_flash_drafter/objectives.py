@@ -36,7 +36,7 @@ class LossSummary:
 
     Attributes:
         token_loss: Decay-weighted CE + TV loss divided by the number of valid positions.
-        conf_loss: Mean confidence-head binary cross-entropy over valid positions.
+        conf_loss: Decay-weighted confidence-head binary cross-entropy divided by valid count.
         total_loss: Combined objective ``token_loss + CONF_WEIGHT * conf_loss``.
         valid_count: Number of unmasked positions contributing to the loss.
     """
@@ -167,8 +167,9 @@ def compute_weighted_loss_components(
 ) -> LossSummary:
     """Compute the Issue #3 weighted CE + TV token loss and confidence BCE loss.
 
-    The token loss divides the decay-weighted sum over valid positions by the count of valid
-    positions (not the sum of decay weights).
+    Both ``token_loss`` and ``conf_loss`` apply ``exp(-j / 4.0)`` position decay weights and
+    divide the weighted sum over valid positions by the count of valid positions (not the sum of
+    decay weights).
 
     Args:
         ce_per_pos: Per-position cross-entropy values.
@@ -201,7 +202,7 @@ def compute_weighted_loss_components(
     ):
         if is_valid:
             token_numerator += weight * (CE_WEIGHT * ce_val + TV_WEIGHT * tv_val)
-            conf_numerator += conf_val
+            conf_numerator += weight * conf_val
             valid_count += 1
 
     if valid_count == 0:

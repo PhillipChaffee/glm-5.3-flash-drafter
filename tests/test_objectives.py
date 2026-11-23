@@ -37,6 +37,10 @@ def test_true_tv_s_tau_valid_count_loss_and_family_bootstrap() -> None:
     assert math.isclose(weights[4], math.exp(-1.0))
     summary = compute_weighted_loss_components([1.0, 1.0], [0.5, 0.5], [0.2, 0.2], [1, 1])
     assert math.isclose(summary.token_loss, (0.55 * (weights[0] + weights[1])) / 2.0, rel_tol=1e-9)
+    assert math.isclose(summary.conf_loss, (0.2 * (weights[0] + weights[1])) / 2.0, rel_tol=1e-9)
+    assert math.isclose(
+        summary.total_loss, summary.token_loss + CONF_WEIGHT * summary.conf_loss, rel_tol=1e-9
+    )
     ci = paired_family_bootstrap(
         {f"fam_{i}": 0.05 + 0.001 * i for i in range(40)}, num_resamples=1000, seed=42
     )
@@ -96,7 +100,9 @@ def test_compute_weighted_loss_components_masking_and_validation() -> None:
         CE_WEIGHT * 1.0 + TV_WEIGHT * 0.25
     )
     assert math.isclose(summary.token_loss, expected_token_num / 2.0, rel_tol=1e-9)
-    assert math.isclose(summary.conf_loss, (0.4 + 0.2) / 2.0, rel_tol=1e-9)
+    assert math.isclose(
+        summary.conf_loss, (weights[0] * 0.4 + weights[2] * 0.2) / 2.0, rel_tol=1e-9
+    )
     assert math.isclose(
         summary.total_loss, summary.token_loss + CONF_WEIGHT * summary.conf_loss, rel_tol=1e-9
     )
