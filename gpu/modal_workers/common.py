@@ -112,6 +112,7 @@ def _import_modal() -> types.ModuleType:
 
 
 MODAL_CUDA_DEVEL_IMAGE = "nvidia/cuda:13.2.0-devel-ubuntu24.04"
+MODAL_MAX_TIMEOUT_SECONDS = 86_400
 PINNED_TRANSFORMERS_SPEC = (
     "git+https://github.com/huggingface/transformers.git@50e35cc0ca18ec19b80653690de553e6decf74f5"
 )
@@ -236,19 +237,26 @@ def _reserve_wave_specs(
         raise ValueError(message)
     estimates = [estimated_usd for _, estimated_usd in run_specs]
     if len(set(estimates)) == 1:
-        return ledger.reserve_wave(
+        raw_timeouts = ledger.reserve_wave(
             run_ids,
             stage,
             estimates[0],
             experiment_id=ledger.experiment_id,
         )
+        return {
+            run_id: min(timeout_s, MODAL_MAX_TIMEOUT_SECONDS)
+            for run_id, timeout_s in raw_timeouts.items()
+        }
     _validate_heterogeneous_specs(ledger, stage, run_specs)
     return {
-        run_id: ledger.reserve_run(
-            run_id,
-            stage,
-            estimated_usd,
-            experiment_id=ledger.experiment_id,
+        run_id: min(
+            ledger.reserve_run(
+                run_id,
+                stage,
+                estimated_usd,
+                experiment_id=ledger.experiment_id,
+            ),
+            MODAL_MAX_TIMEOUT_SECONDS,
         )
         for run_id, estimated_usd in run_specs
     }
