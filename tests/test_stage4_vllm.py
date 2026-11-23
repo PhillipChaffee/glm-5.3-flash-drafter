@@ -331,7 +331,10 @@ def test_execute_stage4_speedup_runs_4step_attribution_and_exact_acceptance(
             prompts: list[dict[str, list[int]]],
             sampling_params: dict[str, Any],
         ) -> list[Any]:
-            is_spec = self.spec is not None and self.spec.get("method") == "dspark_glm53"
+            is_spec = self.spec is not None and self.spec.get("method") in {
+                "dspark",
+                "glm5_next_mtp",
+            }
             cycles = (
                 [
                     {
@@ -381,8 +384,8 @@ def test_execute_stage4_speedup_runs_4step_attribution_and_exact_acceptance(
     assert result["use_forced_acceptance"] is False
     assert tuple(result["capture_attribution"].keys()) == STAGE4_CAPTURE_ATTRIBUTION_STEPS
     assert result["capture_attribution"]["target_only"]["overhead_vs_target_pct"] == 0.0
-    # 2 rounds * 3 engines * 2 buckets * 2 concurrencies = 24 round records
-    assert len(result["interleaved_rounds"]) == 24
+    # 2 rounds * 4 engines (target_only, native_mtp, A, G) * 2 buckets * 2 concurrencies = 32
+    assert len(result["interleaved_rounds"]) == 32
     for arm_name in ("A", "G"):
         acc = result["arms"][arm_name]["acceptance"]
         assert math.isclose(acc["mean_accepted_draft"], 2.0, rel_tol=1e-9)
@@ -556,7 +559,10 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
             stop_ids = sampling_params.get("stop_token_ids")
             stop_id = stop_ids[0] if stop_ids else None
             tokens = [101, 102, stop_id] if stop_id is not None else [101, 102, 103]
-            is_spec = self.spec is not None and self.spec.get("method") == "dspark_glm53"
+            is_spec = self.spec is not None and self.spec.get("method") in {
+                "dspark",
+                "glm5_next_mtp",
+            }
             cycles = (
                 [
                     {
@@ -600,7 +606,7 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
     # Gate 4a per-arm hook check: G gets False, D gets True.
     gate4a_specs = [cfg for cfg in spec_configs_seen if cfg is not None]
     assert gate4a_specs[0]["model"].endswith("/G")
-    assert gate4a_specs[0]["separate_stream_hook"] is False
+    assert gate4a_specs[0].get("separate_stream_hook", False) is False
     assert gate4a_specs[1]["model"].endswith("/D")
     assert gate4a_specs[1]["separate_stream_hook"] is True
     # Gate 4a exercises post-rollback continuation (2 * verify_rows) and accepted_draft_tokens.
@@ -624,14 +630,22 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
     assert live_engines == 0
     assert prev_engine_ref is not None
     assert prev_engine_ref() is None
-    assert total_shutdowns == 3 + 4 + 6  # gate4a(3) + attribution(4) + 2 rounds * 3 engines
+    assert total_shutdowns == 3 + 4 + 8  # gate4a(3) + attribution(4) + 2 rounds * 4 engines
     # Even though G was listed first, D is selected for attribution when hook is required.
     assert stage4_out["attributed_arm"] == "D"
     dspark_specs = [
-        cfg for cfg in spec_configs_seen if cfg is not None and cfg.get("method") == "dspark_glm53"
+        cfg for cfg in spec_configs_seen if cfg is not None and cfg.get("method") == "dspark"
     ]
-    g_hooks = {cfg["separate_stream_hook"] for cfg in dspark_specs if cfg["model"].endswith("/G")}
-    d_hooks = {cfg["separate_stream_hook"] for cfg in dspark_specs if cfg["model"].endswith("/D")}
+    g_hooks = {
+        cfg.get("separate_stream_hook", False)
+        for cfg in dspark_specs
+        if cfg["model"].endswith("/G")
+    }
+    d_hooks = {
+        cfg.get("separate_stream_hook", False)
+        for cfg in dspark_specs
+        if cfg["model"].endswith("/D")
+    }
     assert g_hooks == {False}
     assert d_hooks == {True}
 

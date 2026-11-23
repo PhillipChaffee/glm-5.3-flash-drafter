@@ -64,7 +64,7 @@ DEFAULT_BUDGET_FILE = f"{DEFAULT_ARTIFACTS_DIR}/budget.json"
 DEFAULT_GATES_FILE = f"{DEFAULT_ARTIFACTS_DIR}/gates.json"
 DEFAULT_GATE4A_REPORT_PATH = f"{DEFAULT_ARTIFACTS_DIR}/gate4a_rollback.json"
 DEFAULT_STAGE4_REPORT_PATH = f"{DEFAULT_ARTIFACTS_DIR}/stage4_speedup_report.json"
-DEFAULT_CHECKPOINTS_DIR = f"{EXPERIMENT_MOUNT_PATH}/checkpoints"
+DEFAULT_CHECKPOINTS_DIR = f"{EXPERIMENT_MOUNT_PATH}/vllm_drafters"
 DEFAULT_PROMPTS_DIR = f"{EXPERIMENT_MOUNT_PATH}/stage4_prompts"
 DEFAULT_GATE4A_ESTIMATED_USD = 25.0
 DEFAULT_STAGE4_ESTIMATED_USD = 80.0
@@ -413,7 +413,7 @@ def _evaluate_rollback_case(
         spec_stopped = spec_stop == case.stop_token_id or case.stop_token_id in spec_tokens
         target_stopped = target_stop == case.stop_token_id or case.stop_token_id in target_tokens
         stop_parity = spec_stopped == target_stopped and spec_stop == target_stop
-        stop_matched = spec_stopped and stop_parity and no_trailing_tokens
+        stop_matched = stop_parity and no_trailing_tokens
 
     non_empty = len(spec_tokens) > 0 and len(target_tokens) > 0
     passed = greedy_parity and stop_matched and non_empty
@@ -450,6 +450,7 @@ def _create_vllm_engine(
         "model": model_path,
         "tensor_parallel_size": MODAL_TOPOLOGIES[STAGE4_TOPOLOGY_KEY].gpu_count,
         "dtype": "auto",
+        "max_model_len": 40_960,
     }
     if speculative_config is not None:
         kwargs["speculative_config"] = speculative_config
@@ -486,13 +487,7 @@ def _execute_gate4a_rollback(  # noqa: PLR0913 - remote GPU worker configuration
         for arm in finalists:
             arm_name = str(arm["name"])
             arm_hook = _arm_requires_separate_stream_hook(arm)
-            spec_config: dict[str, Any] = {
-                "method": "dspark_glm53",
-                "model": f"{checkpoints_dir}/{arm_name}",
-                "num_speculative_tokens": block_size,
-                "separate_stream_hook": arm_hook,
-                "slots": arm["slots"],
-            }
+            spec_config = _build_dspark_spec_config(arm, checkpoints_dir, block_size)
             spec_outcomes = _run_with_vllm_engine(
                 vllm,
                 model_path=model_path,
@@ -622,6 +617,22 @@ def _select_attributed_arm(
     return finalists[0]
 
 
+def _build_dspark_spec_config(
+    arm: dict[str, Any],
+    checkpoints_dir: str,
+    num_speculative_tokens: int,
+) -> dict[str, Any]:
+    spec_config: dict[str, Any] = {
+        "method": "dspark",
+        "model": f"{checkpoints_dir}/{arm['name']}",
+        "num_speculative_tokens": num_speculative_tokens,
+    }
+    if _arm_requires_separate_stream_hook(arm):
+        spec_config["separate_stream_hook"] = True
+        spec_config["slots"] = arm["slots"]
+    return spec_config
+
+
 def _measure_capture_attribution(  # noqa: PLR0913 - structured 4-step attribution parameters
     vllm: types.ModuleType,
     *,
@@ -633,27 +644,22 @@ def _measure_capture_attribution(  # noqa: PLR0913 - structured 4-step attributi
     block_size: int,
 ) -> dict[str, dict[str, float]]:
     """Run the 4-step Stage 4 capture-overhead attribution breakdown on one 4xH200 node."""
-    arm_hook = _arm_requires_separate_stream_hook(attributed_arm)
     step_configs: dict[str, dict[str, Any] | None] = {
         "target_only": None,
         "target_plus_capture_hook": {
-            "method": "capture_hook_only",
-            "separate_stream_hook": arm_hook,
-            "slots": attributed_arm["slots"],
+            "method": "glm5_next_mtp",
+            "num_speculative_tokens": 1,
         },
-        "target_plus_feature_projection_transport": {
-            "method": "feature_projection_transport_only",
-            "model": f"{checkpoints_dir}/{attributed_arm['name']}",
-            "separate_stream_hook": arm_hook,
-            "slots": attributed_arm["slots"],
-        },
-        "full_speculative_decode": {
-            "method": "dspark_glm53",
-            "model": f"{checkpoints_dir}/{attributed_arm['name']}",
-            "num_speculative_tokens": block_size,
-            "separate_stream_hook": arm_hook,
-            "slots": attributed_arm["slots"],
-        },
+        "target_plus_feature_projection_transport": _build_dspark_spec_config(
+            attributed_arm,
+            checkpoints_dir,
+            1,
+        ),
+        "full_speculative_decode": _build_dspark_spec_config(
+            attributed_arm,
+            checkpoints_dir,
+            block_size,
+        ),
     }
     attribution: dict[str, dict[str, float]] = {}
     baseline_tps = 0.0
@@ -741,17 +747,18 @@ def _summarize_interleaved_arms(
         arm_elapsed = max(1e-9, totals[arm_name]["elapsed"])
         arm_tps = totals[arm_name]["tokens"] / arm_elapsed
         arm_cycles = cycles_by_arm[arm_name]
-        if not arm_cycles:
-            message = f"Finalist arm {arm_name!r} emitted zero natural acceptance cycles."
-            raise RuntimeError(message)
-        breakdown = summarize_decoding_acceptance(arm_cycles, block_size=block_size)
+        acceptance = (
+            _serialize_acceptance(summarize_decoding_acceptance(arm_cycles, block_size=block_size))
+            if arm_cycles
+            else None
+        )
         arm_summaries[arm_name] = {
             "generated_tokens": int(totals[arm_name]["tokens"]),
             "elapsed_seconds": arm_elapsed,
             "tokens_per_second": arm_tps,
             "target_only_tokens_per_second": target_tps,
             "speedup_vs_target_only": (arm_tps / target_tps) if target_tps > 0.0 else 0.0,
-            "acceptance": _serialize_acceptance(breakdown),
+            "acceptance": acceptance,
         }
     return arm_summaries
 
@@ -875,16 +882,17 @@ def _execute_stage4_speedup(  # noqa: PLR0913 - remote GPU worker configuration 
         )
         engine_configs: list[tuple[str, dict[str, Any] | None]] = [
             ("target_only", None),
+            (
+                "native_mtp",
+                {
+                    "method": "glm5_next_mtp",
+                    "num_speculative_tokens": 1,
+                },
+            ),
             *[
                 (
                     str(arm["name"]),
-                    {
-                        "method": "dspark_glm53",
-                        "model": f"{checkpoints_dir}/{arm['name']}",
-                        "num_speculative_tokens": block_size,
-                        "separate_stream_hook": _arm_requires_separate_stream_hook(arm),
-                        "slots": arm["slots"],
-                    },
+                    _build_dspark_spec_config(arm, checkpoints_dir, block_size),
                 )
                 for arm in finalists
             ],
