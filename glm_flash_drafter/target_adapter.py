@@ -234,13 +234,20 @@ class RawBlockCaptureSession:
             self._handles.pop().remove()
 
     def __enter__(self) -> Self:
-        """Register forward hooks for every decoder required by the capture plan."""
+        """Clear prior captures and register forward hooks for every planned decoder."""
         self._remove_hooks()
-        for decoder_index in self._hook_decoder_indices:
-            handle = self._language_model.layers[decoder_index].register_forward_hook(
-                self._make_hook(decoder_index)
-            )
-            self._handles.append(handle)
+        self.captured_full_streams.clear()
+        self.captured_mean_streams.clear()
+        self.teacher_m45 = None
+        try:
+            for decoder_index in self._hook_decoder_indices:
+                handle = self._language_model.layers[decoder_index].register_forward_hook(
+                    self._make_hook(decoder_index)
+                )
+                self._handles.append(handle)
+        except BaseException:
+            self._remove_hooks()
+            raise
         return self
 
     def __exit__(
@@ -275,6 +282,15 @@ def verify_final_boundary_parity[T: ParityTensor](
         raise ValueError(message)
     _validate_four_stream_tensor(raw_b45, label="raw_b45", expected_hidden_size=None)
     reconstructed = final_norm_fn(_reduce_stream_mean(raw_b45))
+    raw_dtype = _dtype_name(raw_b45)
+    reconstructed_dtype = _dtype_name(reconstructed)
+    target_dtype = _dtype_name(last_hidden_state)
+    if reconstructed_dtype != raw_dtype or reconstructed_dtype != target_dtype:
+        message = (
+            f"Final boundary dtype mismatch: raw_b45={raw_dtype}, "
+            f"reconstructed={reconstructed_dtype}, last_hidden_state={target_dtype}."
+        )
+        raise ValueError(message)
     if tuple(reconstructed.shape) != tuple(last_hidden_state.shape):
         message = (
             f"Final boundary shape mismatch: reconstructed {tuple(reconstructed.shape)} "
@@ -285,7 +301,7 @@ def verify_final_boundary_parity[T: ParityTensor](
     return ParityReport(
         matched=max_abs_diff <= atol,
         max_abs_diff=max_abs_diff,
-        dtype_name=_dtype_name(reconstructed),
+        dtype_name=reconstructed_dtype,
     )
 
 

@@ -350,6 +350,61 @@ def test_verify_final_boundary_parity_edge_cases(
         verify_final_boundary_parity(raw_b45, wrong_shape_hidden, lambda t: t)
 
 
+def test_verify_final_boundary_parity_rejects_dtype_mismatch(
+    make_tiny_tensor: Callable[[Sequence[float], tuple[int, ...], str], TinyTensor],
+) -> None:
+    raw_b45 = make_tiny_tensor([2.0, 4.0] * 4, (1, 1, 4, 2), "bfloat16")
+    last_hidden_bf16 = make_tiny_tensor([2.0, 4.0], (1, 1, 2), "bfloat16")
+    last_hidden_fp32 = make_tiny_tensor([2.0, 4.0], (1, 1, 2), "float32")
+
+    def _promote_to_fp32(tensor: TinyTensor) -> TinyTensor:
+        return TinyTensor(tensor._values, shape=tensor.shape, dtype="float32")
+
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        verify_final_boundary_parity(raw_b45, last_hidden_bf16, _promote_to_fp32)
+
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        verify_final_boundary_parity(raw_b45, last_hidden_fp32, lambda t: t)
+
+
+def test_capture_session_clears_stale_state_on_reentry_and_rolls_back_partial_enter(
+    fake_language_model_45: FakeLanguageModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = CapturePoolPlan(
+        full_stream_decoders=(2,),
+        mean_only_decoders=(19,),
+        teacher_decoder=44,
+    )
+    session = RawBlockCaptureSession(fake_language_model_45, plan)
+
+    with session:
+        fake_language_model_45.emit(2, shape=(1, 2, HC_MULT, HIDDEN_SIZE))
+        fake_language_model_45.emit(19, shape=(1, 2, HC_MULT, HIDDEN_SIZE))
+        fake_language_model_45.emit(44, shape=(1, 2, HC_MULT, HIDDEN_SIZE))
+        assert 2 in session.captured_full_streams
+        assert 19 in session.captured_mean_streams
+        assert session.teacher_m45 is not None
+
+    with session as reentered:
+        assert reentered.captured_full_streams == {}
+        assert reentered.captured_mean_streams == {}
+        assert reentered.teacher_m45 is None
+
+    def _fail_register(_hook: HookFn) -> FakeHookHandle:
+        raise RuntimeError("hook registration failed")
+
+    monkeypatch.setattr(fake_language_model_45.layers[19], "register_forward_hook", _fail_register)
+
+    def _enter_failing_session() -> None:
+        with RawBlockCaptureSession(fake_language_model_45, plan):
+            pass
+
+    with pytest.raises(RuntimeError, match="hook registration failed"):
+        _enter_failing_session()
+    assert fake_language_model_45.total_active_hooks() == 0
+
+
 def test_load_frozen_target_tensors_reads_only_resolved_shards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
