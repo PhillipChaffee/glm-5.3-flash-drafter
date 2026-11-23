@@ -206,8 +206,9 @@ def test_modal_image_and_volume_helpers_use_v2_and_glm_serve_weights(
 
     class FakeImageNamespace:
         @staticmethod
-        def debian_slim(*, python_version: str) -> FakeImage:
-            calls["python_version"] = python_version
+        def from_registry(tag: str, *, add_python: str) -> FakeImage:
+            calls["registry_tag"] = tag
+            calls["python_version"] = add_python
             return FakeImage()
 
     class FakeVolumeHandle:

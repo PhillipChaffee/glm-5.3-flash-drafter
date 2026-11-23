@@ -111,16 +111,25 @@ def _import_modal() -> types.ModuleType:
     return importlib.import_module("modal")
 
 
+MODAL_CUDA_DEVEL_IMAGE = "nvidia/cuda:13.2.0-devel-ubuntu24.04"
+
+
 def build_modal_image() -> object:
     """Build the Modal container image from ``gpu/requirements-gpu.in``.
+
+    Uses an NVIDIA CUDA ``devel`` base image so ``nvcc`` is available when
+    source-only CUDA extensions such as ``causal-conv1d`` build wheels.
 
     Returns:
         A configured ``modal.Image`` containing the GPU dependencies and local packages.
     """
     modal = _import_modal()
     return (
-        modal.Image.debian_slim(python_version=MODAL_PYTHON_VERSION)
-        .apt_install("git")
+        modal.Image.from_registry(
+            MODAL_CUDA_DEVEL_IMAGE,
+            add_python=MODAL_PYTHON_VERSION,
+        )
+        .apt_install("git", "build-essential", "ninja-build")
         .pip_install_from_requirements(str(GPU_REQUIREMENTS_PATH))
         .add_local_python_source("glm_flash_drafter", "gpu")
     )
