@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -187,26 +188,123 @@ def test_prompt_family_splits_deterministic_and_leak_free() -> None:
     assert assign_prompt_family_splits([], seed=42) == {}
 
 
-def test_journal_direct_commit_and_malformed_record_error(tmp_path: Path) -> None:
+def test_from_dict_rejects_invalid_json_types() -> None:
+    valid: dict[str, object] = {
+        "turn_id": "c9:t0",
+        "attempt_index": 0,
+        "prompt_token_ids": [10],
+        "completion_token_ids": [11, 154820],
+        "prompt_len": 1,
+        "completion_len": 2,
+        "finish_reason": "length",
+        "stop_token_id": None,
+        "accounted_output_tokens": 2,
+    }
+    parsed = TurnAttemptRecord.from_dict(valid)
+    assert parsed.stop_token_id is None
+
+    bad_payloads: list[tuple[str, object]] = [
+        ("turn_id", 123),
+        ("attempt_index", True),
+        ("attempt_index", "0"),
+        ("prompt_token_ids", "not-a-list"),
+        ("prompt_token_ids", [True]),
+        ("completion_token_ids", ["11"]),
+        ("stop_token_id", False),
+    ]
+    for field, bad_value in bad_payloads:
+        broken = dict(valid)
+        broken[field] = bad_value
+        with pytest.raises(TypeError, match=field):
+            TurnAttemptRecord.from_dict(broken)
+
+
+def test_journal_reload_rejects_corrupted_jsonl(tmp_path: Path) -> None:
     recipe = GenerationRecipe(dataset_revision="af60f3c", max_attempts=5)
+
+    non_object = tmp_path / "non_object.jsonl"
+    non_object.write_text("[1, 2, 3]\n", encoding="utf-8")
+    with pytest.raises(TypeError, match="JSON object"):
+        RegenerationJournal(non_object, recipe)
+
+    invalid_record = tmp_path / "invalid_record.jsonl"
+    bad = TurnAttemptRecord("c1:t0", 0, (), (1,), 0, 1, "stop", 154820, 1)
+    invalid_record.write_text(json.dumps(bad.to_dict()) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="exact engine prompt"):
+        RegenerationJournal(invalid_record, recipe)
+
+    dup_accept = tmp_path / "dup_accept.jsonl"
+    r0 = TurnAttemptRecord("c1:t0", 0, (1,), (2, 154820), 1, 2, "stop", 154820, 2)
+    r1 = TurnAttemptRecord("c1:t0", 1, (1,), (3, 154820), 1, 2, "stop", 154820, 2)
+    dup_accept.write_text(
+        json.dumps(r0.to_dict()) + "\n" + json.dumps(r1.to_dict()) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="already accepted"):
+        RegenerationJournal(dup_accept, recipe)
+
+    dup_attempt = tmp_path / "dup_attempt.jsonl"
+    f0 = TurnAttemptRecord("c1:t0", 0, (1,), (2, 3), 1, 2, "length", None, 2)
+    dup_attempt.write_text(
+        json.dumps(f0.to_dict()) + "\n" + json.dumps(f0.to_dict()) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate attempt"):
+        RegenerationJournal(dup_attempt, recipe)
+
+
+def test_commit_attempt_enforces_invariants_and_caps(tmp_path: Path) -> None:
+    recipe = GenerationRecipe(
+        dataset_revision="af60f3c",
+        max_attempts=2,
+        max_retries_per_turn=0,
+        max_accounted_output_tokens=100,
+    )
     path = tmp_path / "direct.jsonl"
     journal = RegenerationJournal(path, recipe)
-    journal.commit_attempt(
-        TurnAttemptRecord("c9:t0", 0, (10,), (11, 154820), 1, 2, "stop", 154820, 2)
-    )
-    assert "c9:t0" in journal.accepted_turn_ids()
 
-    with pytest.raises(TypeError, match="must be lists"):
-        TurnAttemptRecord.from_dict(
-            {
-                "turn_id": "c9:t0",
-                "attempt_index": 0,
-                "prompt_token_ids": "not-a-list",
-                "completion_token_ids": [1, 2],
-                "prompt_len": 1,
-                "completion_len": 2,
-                "finish_reason": "stop",
-                "stop_token_id": 154820,
-                "accounted_output_tokens": 2,
-            }
-        )
+    with pytest.raises(ValueError, match="turn_id"):
+        journal.commit_attempt(TurnAttemptRecord("", 0, (1,), (2,), 1, 1, "length", None, 1))
+    with pytest.raises(ValueError, match="attempt_index"):
+        journal.commit_attempt(TurnAttemptRecord("c1:t0", -1, (1,), (2,), 1, 1, "length", None, 1))
+
+    # Direct commit without prior reserve_attempt works and decrements nothing when in_flight == 0.
+    journal.commit_attempt(TurnAttemptRecord("c1:t0", 0, (1,), (2,), 1, 1, "length", None, 1))
+
+    # Duplicate (turn_id, attempt_index) is rejected even before acceptance.
+    with pytest.raises(ValueError, match="Duplicate attempt"):
+        journal.commit_attempt(TurnAttemptRecord("c1:t0", 0, (1,), (2,), 1, 1, "length", None, 1))
+
+    # Per-turn retry cap enforced on direct commit (max_retries_per_turn=0 => max 1 attempt).
+    with pytest.raises(ValueError, match="retry limit"):
+        journal.commit_attempt(TurnAttemptRecord("c1:t0", 1, (1,), (2,), 1, 1, "length", None, 1))
+
+    # Second distinct turn uses the 2nd and final total attempt.
+    journal.commit_attempt(
+        TurnAttemptRecord("c2:t0", 0, (3,), (4, 154820), 1, 2, "stop", 154820, 2)
+    )
+    assert "c2:t0" in journal.accepted_turn_ids()
+
+    # Global max_attempts cap enforced on direct commit.
+    with pytest.raises(ValueError, match="max_attempts"):
+        journal.commit_attempt(TurnAttemptRecord("c3:t0", 0, (5,), (6,), 1, 1, "length", None, 1))
+
+
+def test_accepting_turn_clears_remaining_in_flight_reservations(tmp_path: Path) -> None:
+    recipe = GenerationRecipe(
+        dataset_revision="af60f3c",
+        max_attempts=2,
+        max_retries_per_turn=1,
+        max_accounted_output_tokens=100,
+    )
+    path = tmp_path / "inflight.jsonl"
+    journal = RegenerationJournal(path, recipe)
+
+    assert journal.reserve_attempt("c1:t0") == 0
+    assert journal.reserve_attempt("c1:t0") == 1
+    journal.commit_attempt(
+        TurnAttemptRecord("c1:t0", 0, (1,), (2, 154820), 1, 2, "stop", 154820, 2)
+    )
+
+    # Clearing both in-flight reservations for c1:t0 frees capacity for c2:t0.
+    assert journal.reserve_attempt("c2:t0") == 0

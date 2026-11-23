@@ -19,6 +19,42 @@ def _require_positive(value: int, name: str) -> None:
         raise ValueError(message)
 
 
+def _require_str(payload: Mapping[str, object], field: str) -> str:
+    value = payload[field]
+    if not isinstance(value, str):
+        message = f"Field {field!r} in journal record must be a str."
+        raise TypeError(message)
+    return value
+
+
+def _require_int(payload: Mapping[str, object], field: str) -> int:
+    value = payload[field]
+    if not isinstance(value, int) or isinstance(value, bool):
+        message = f"Field {field!r} in journal record must be an int."
+        raise TypeError(message)
+    return value
+
+
+def _require_optional_int(payload: Mapping[str, object], field: str) -> int | None:
+    if payload[field] is None:
+        return None
+    return _require_int(payload, field)
+
+
+def _require_int_tuple(payload: Mapping[str, object], field: str) -> tuple[int, ...]:
+    value = payload[field]
+    if not isinstance(value, list):
+        message = f"Field {field!r} in journal record must be a list of ints."
+        raise TypeError(message)
+    tokens: list[int] = []
+    for token in value:
+        if not isinstance(token, int) or isinstance(token, bool):
+            message = f"Field {field!r} in journal record must contain only ints."
+            raise TypeError(message)
+        tokens.append(token)
+    return tuple(tokens)
+
+
 @dataclass(frozen=True)
 class GenerationRecipe:
     """Sampling and budget settings for target-model turn regeneration.
@@ -110,22 +146,16 @@ class TurnAttemptRecord:
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> "TurnAttemptRecord":
         """Reconstruct a record from a parsed JSONL dictionary."""
-        raw_prompt = payload["prompt_token_ids"]
-        raw_completion = payload["completion_token_ids"]
-        if not isinstance(raw_prompt, list) or not isinstance(raw_completion, list):
-            message = "Token ID fields in journal record must be lists."
-            raise TypeError(message)
-        stop_token = payload["stop_token_id"]
         return cls(
-            turn_id=str(payload["turn_id"]),
-            attempt_index=int(str(payload["attempt_index"])),
-            prompt_token_ids=tuple(int(token) for token in raw_prompt),
-            completion_token_ids=tuple(int(token) for token in raw_completion),
-            prompt_len=int(str(payload["prompt_len"])),
-            completion_len=int(str(payload["completion_len"])),
-            finish_reason=str(payload["finish_reason"]),
-            stop_token_id=None if stop_token is None else int(str(stop_token)),
-            accounted_output_tokens=int(str(payload["accounted_output_tokens"])),
+            turn_id=_require_str(payload, "turn_id"),
+            attempt_index=_require_int(payload, "attempt_index"),
+            prompt_token_ids=_require_int_tuple(payload, "prompt_token_ids"),
+            completion_token_ids=_require_int_tuple(payload, "completion_token_ids"),
+            prompt_len=_require_int(payload, "prompt_len"),
+            completion_len=_require_int(payload, "completion_len"),
+            finish_reason=_require_str(payload, "finish_reason"),
+            stop_token_id=_require_optional_int(payload, "stop_token_id"),
+            accounted_output_tokens=_require_int(payload, "accounted_output_tokens"),
         )
 
 
@@ -168,6 +198,12 @@ def build_current_turn_loss_mask(prompt_len: int, completion_len: int) -> tuple[
 
 
 def _validate_record_for_commit(record: TurnAttemptRecord) -> None:
+    if not record.turn_id:
+        message = "turn_id must be a non-empty string."
+        raise ValueError(message)
+    if record.attempt_index < 0:
+        message = f"attempt_index must be non-negative, got {record.attempt_index}."
+        raise ValueError(message)
     if not record.prompt_token_ids or len(record.prompt_token_ids) != record.prompt_len:
         message = "Record must include exact engine prompt token IDs matching prompt_len."
         raise ValueError(message)
@@ -190,10 +226,20 @@ class RegenerationJournal:
         self.recipe = recipe
         self._committed_attempts = 0
         self._attempts_per_turn: dict[str, int] = {}
+        self._committed_attempt_keys: set[tuple[str, int]] = set()
         self._in_flight_per_turn: dict[str, int] = {}
         self._accepted_turns: set[str] = set()
         self._accounted_output_tokens = 0
         self._load_existing()
+
+    def _validate_unique_commit(self, record: TurnAttemptRecord) -> None:
+        if record.turn_id in self._accepted_turns:
+            message = f"Turn {record.turn_id!r} is already accepted."
+            raise ValueError(message)
+        attempt_key = (record.turn_id, record.attempt_index)
+        if attempt_key in self._committed_attempt_keys:
+            message = f"Duplicate attempt {attempt_key!r} already committed."
+            raise ValueError(message)
 
     def _load_existing(self) -> None:
         if not self.journal_path.exists():
@@ -204,12 +250,18 @@ class RegenerationJournal:
                 if not line:
                     continue
                 payload = json.loads(line)
+                if not isinstance(payload, Mapping):
+                    message = "Journal record must be a JSON object."
+                    raise TypeError(message)
                 record = TurnAttemptRecord.from_dict(payload)
+                _validate_record_for_commit(record)
+                self._validate_unique_commit(record)
                 self._apply_committed_record(record)
 
     def _apply_committed_record(self, record: TurnAttemptRecord) -> None:
         self._committed_attempts += 1
         self._attempts_per_turn[record.turn_id] = self._attempts_per_turn.get(record.turn_id, 0) + 1
+        self._committed_attempt_keys.add((record.turn_id, record.attempt_index))
         self._accounted_output_tokens += record.accounted_output_tokens
         if record.finish_reason == "stop":
             self._accepted_turns.add(record.turn_id)
@@ -253,8 +305,13 @@ class RegenerationJournal:
             record: Completed turn attempt carrying exact engine prompt and completion IDs.
         """
         _validate_record_for_commit(record)
-        if record.turn_id in self._accepted_turns:
-            message = f"Turn {record.turn_id!r} is already accepted."
+        self._validate_unique_commit(record)
+        if self._committed_attempts >= self.recipe.max_attempts:
+            message = f"Total attempt limit reached (max_attempts={self.recipe.max_attempts})."
+            raise ValueError(message)
+        max_per_turn = 1 + self.recipe.max_retries_per_turn
+        if self._attempts_per_turn.get(record.turn_id, 0) >= max_per_turn:
+            message = f"Per-turn retry limit reached for {record.turn_id!r} (max={max_per_turn})."
             raise ValueError(message)
         self.journal_path.parent.mkdir(parents=True, exist_ok=True)
         serialized = json.dumps(record.to_dict(), sort_keys=True) + "\n"
@@ -263,9 +320,12 @@ class RegenerationJournal:
             handle.flush()
             os.fsync(handle.fileno())
         self._apply_committed_record(record)
-        in_flight = self._in_flight_per_turn.get(record.turn_id, 0)
-        if in_flight > 0:
-            self._in_flight_per_turn[record.turn_id] = in_flight - 1
+        if record.finish_reason == "stop":
+            self._in_flight_per_turn.pop(record.turn_id, None)
+        else:
+            in_flight = self._in_flight_per_turn.get(record.turn_id, 0)
+            if in_flight > 0:
+                self._in_flight_per_turn[record.turn_id] = in_flight - 1
 
     def accepted_turn_ids(self) -> frozenset[str]:
         """Return the set of turn IDs that have an accepted completion."""
