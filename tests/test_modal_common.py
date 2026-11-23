@@ -544,12 +544,12 @@ def test_execute_stage1a_regen_handles_attempt_cap_and_commits_volume_in_finally
             self, *, prompts: list[dict[str, list[int]]], sampling_params: object
         ) -> list[Any]:
             self.calls += 1
-            prompt_ids = prompts[0]["prompt_token_ids"]
             return [
                 types.SimpleNamespace(
-                    prompt_token_ids=prompt_ids,
+                    prompt_token_ids=item["prompt_token_ids"],
                     outputs=[FakeCompletion(token_ids=[10, 11, 154820])],
                 )
+                for item in prompts
             ]
 
     fake_vllm = types.ModuleType("vllm")
@@ -567,7 +567,7 @@ def test_execute_stage1a_regen_handles_attempt_cap_and_commits_volume_in_finally
     )
     assert result["committed_attempts"] == 2
     assert result["accepted_turns"] == 2
-    assert commits >= 3  # periodic commits + finally commit
+    assert commits >= 2  # periodic batch commit + finally commit
 
     # Verify finally commit still fires when vLLM raises mid-run.
     commits_before_crash = commits

@@ -554,38 +554,41 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - remote GPU worker configuration s
         model=model_path,
         tensor_parallel_size=MODAL_TOPOLOGIES["stage_1a"].gpu_count,
         dtype="auto",
+        max_model_len=65_536,
     )
     sampling_params = vllm.SamplingParams(
         temperature=recipe.temperature,
         top_p=recipe.top_p,
         max_tokens=recipe.max_output_tokens,
+        stop_token_ids=[154820, 154827, 154829],
     )
 
     committed_in_run = 0
-    try:
-        for entry in _iter_prompt_records(Path(prompts_jsonl_path)):
-            turn_id = str(entry["turn_id"])
-            if turn_id in journal.accepted_turn_ids():
-                continue
-            status, attempt_index = _reserve_next_attempt(journal, turn_id)
-            if status == "stop":
-                break
-            if status == "skip" or attempt_index is None:
-                continue
-            prompt_token_ids = [int(tok) for tok in entry["prompt_token_ids"]]
-            outputs = llm.generate(
-                prompts=[{"prompt_token_ids": prompt_token_ids}],
-                sampling_params=sampling_params,
-            )
-            completion = outputs[0].outputs[0]
-            raw_prompt = strip_padding_by_length(outputs[0].prompt_token_ids, len(prompt_token_ids))
+    batch_size = 16
+    pending_batch: list[tuple[str, int, list[int]]] = []
+
+    def _flush_regen_batch() -> None:
+        nonlocal committed_in_run
+        if not pending_batch:
+            return
+        outputs = llm.generate(
+            prompts=[{"prompt_token_ids": p_ids} for _, _, p_ids in pending_batch],
+            sampling_params=sampling_params,
+        )
+        for (b_turn_id, b_attempt, b_prompt_ids), out in zip(
+            pending_batch,
+            outputs,
+            strict=True,
+        ):
+            completion = out.outputs[0]
+            raw_prompt = strip_padding_by_length(out.prompt_token_ids, len(b_prompt_ids))
             raw_completion = strip_padding_by_length(
                 completion.token_ids,
                 len(completion.token_ids),
             )
             record = TurnAttemptRecord(
-                turn_id=turn_id,
-                attempt_index=attempt_index,
+                turn_id=b_turn_id,
+                attempt_index=b_attempt,
                 prompt_token_ids=raw_prompt,
                 completion_token_ids=raw_completion,
                 prompt_len=len(raw_prompt),
@@ -598,8 +601,27 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - remote GPU worker configuration s
             )
             journal.commit_attempt(record)
             committed_in_run += 1
-            if commit_interval > 0 and committed_in_run % commit_interval == 0:
-                _commit_volume(_EXPERIMENT_VOLUME)
+        pending_batch.clear()
+        if commit_interval > 0 and committed_in_run % commit_interval == 0:
+            _commit_volume(_EXPERIMENT_VOLUME)
+
+    try:
+        for entry in _iter_prompt_records(Path(prompts_jsonl_path)):
+            turn_id = str(entry["turn_id"])
+            if turn_id in journal.accepted_turn_ids():
+                continue
+            status, attempt_index = _reserve_next_attempt(journal, turn_id)
+            if status == "stop":
+                break
+            if status == "skip" or attempt_index is None:
+                continue
+            prompt_token_ids = [int(tok) for tok in entry["prompt_token_ids"]]
+            pending_batch.append((turn_id, attempt_index, prompt_token_ids))
+            if len(pending_batch) >= batch_size:
+                _flush_regen_batch()
+                if journal.remaining_output_budget() <= 0:
+                    break
+        _flush_regen_batch()
     finally:
         _commit_volume(_EXPERIMENT_VOLUME)
 
