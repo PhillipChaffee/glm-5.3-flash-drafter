@@ -990,6 +990,9 @@ def test_modal_registration_uses_stage3_gpu_and_read_only_weights_volume(
         def pip_install_from_requirements(self, _path: str) -> "FakeImage":
             return self
 
+        def run_commands(self, *_cmds: str) -> "FakeImage":
+            return self
+
         def add_local_python_source(self, *_mods: str) -> "FakeImage":
             return self
 
@@ -1005,7 +1008,7 @@ def test_modal_registration_uses_stage3_gpu_and_read_only_weights_volume(
 
     fake_modal = types.ModuleType("modal")
     fake_modal.App = FakeApp  # type: ignore[attr-defined]
-    fake_modal.Image = types.SimpleNamespace(debian_slim=lambda **_kw: FakeImage())  # type: ignore[attr-defined]
+    fake_modal.Image = types.SimpleNamespace(from_registry=lambda *_a, **_kw: FakeImage())  # type: ignore[attr-defined]
     fake_modal.Volume = types.SimpleNamespace(from_name=lambda n, **kw: FakeVolume(n, kw))  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
 
