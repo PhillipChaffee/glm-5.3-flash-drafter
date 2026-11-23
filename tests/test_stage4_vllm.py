@@ -504,3 +504,262 @@ def test_run_stage4_speedup_benchmark_enforces_gate4a_and_writes_report(
     assert summary.completed_runs == 1
     assert summary.reserved_usd == 0.0
     assert math.isclose(summary.spent_usd, 3.2)
+
+
+def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompts_dir = tmp_path / "prompts"
+    _write_bucket_prompts(prompts_dir, ("code",), count=2)
+    finalists_path = _write_finalists_file(
+        tmp_path / "top2.json",
+        {"finalists": ["G", "D"]},
+    )
+    serialized = [serialize_feature_set(arm) for arm in load_finalist_feature_sets(finalists_path)]
+
+    live_engines = 0
+    max_live_engines = 0
+    total_shutdowns = 0
+    spec_configs_seen: list[dict[str, Any] | None] = []
+    seen_sampling_params: list[dict[str, Any]] = []
+
+    @dataclass
+    class FakeCompletion:
+        token_ids: list[int]
+        finish_reason: str = "stop"
+        stop_reason: int | None = None
+
+    class TrackingFakeLLM:
+        def __init__(self, **kwargs: object) -> None:
+            nonlocal live_engines, max_live_engines
+            live_engines += 1
+            max_live_engines = max(max_live_engines, live_engines)
+            spec = kwargs.get("speculative_config")
+            self.spec: dict[str, Any] | None = spec if isinstance(spec, dict) else None
+            spec_configs_seen.append(self.spec)
+
+        def generate(
+            self,
+            *,
+            prompts: list[dict[str, list[int]]],
+            sampling_params: dict[str, Any],
+        ) -> list[Any]:
+            seen_sampling_params.append(sampling_params)
+            stop_ids = sampling_params.get("stop_token_ids")
+            stop_id = stop_ids[0] if stop_ids else None
+            tokens = [101, 102, stop_id] if stop_id is not None else [101, 102, 103]
+            is_spec = self.spec is not None and self.spec.get("method") == "dspark_glm53"
+            cycles = (
+                [
+                    {
+                        "proposed_draft_tokens": 8,
+                        "accepted_draft_tokens": 3,
+                        "stopped_on_accepted_token": False,
+                    }
+                ]
+                if is_spec
+                else []
+            )
+            return [
+                types.SimpleNamespace(
+                    prompt_token_ids=prompt["prompt_token_ids"],
+                    outputs=[FakeCompletion(token_ids=tokens, stop_reason=stop_id)],
+                    spec_decode_cycles=cycles,
+                )
+                for prompt in prompts
+            ]
+
+        def shutdown(self) -> None:
+            nonlocal live_engines, total_shutdowns
+            live_engines -= 1
+            total_shutdowns += 1
+
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.LLM = TrackingFakeLLM  # type: ignore[attr-defined]
+    fake_vllm.SamplingParams = lambda **kwargs: kwargs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+
+    gate4a_out = stage4_mod._execute_gate4a_rollback(
+        finalists=serialized,
+        requires_custom_separate_stream_hook=True,
+        run_id="gate4a_concurrency",
+    )
+    assert gate4a_out["all_passed"] is True
+    assert max_live_engines == 1
+    assert live_engines == 0
+    # Gate 4a per-arm hook check: G gets False, D gets True.
+    gate4a_specs = [cfg for cfg in spec_configs_seen if cfg is not None]
+    assert gate4a_specs[0]["model"].endswith("/G")
+    assert gate4a_specs[0]["separate_stream_hook"] is False
+    assert gate4a_specs[1]["model"].endswith("/D")
+    assert gate4a_specs[1]["separate_stream_hook"] is True
+    # Gate 4a exercises post-rollback continuation (2 * verify_rows) and accepted_draft_tokens.
+    spec_params = [p for p in seen_sampling_params if "extra_args" in p]
+    assert spec_params
+    assert all(p["max_tokens"] == 18 for p in spec_params)
+    assert {p["extra_args"]["target_accepted_draft_tokens"] for p in spec_params} == set(range(9))
+
+    spec_configs_seen.clear()
+    stage4_out = stage4_mod._execute_stage4_speedup(
+        finalists=serialized,
+        requires_custom_separate_stream_hook=True,
+        prompts_dir=str(prompts_dir),
+        run_id="stage4_concurrency",
+        interleaved_rounds=2,
+        min_prompts_per_bucket=2,
+        buckets=["code"],
+        concurrencies=[1],
+    )
+    assert max_live_engines == 1
+    assert live_engines == 0
+    assert total_shutdowns == 3 + 4 + 6  # gate4a(3) + attribution(4) + 2 rounds * 3 engines
+    # Even though G was listed first, D is selected for attribution when hook is required.
+    assert stage4_out["attributed_arm"] == "D"
+    dspark_specs = [
+        cfg for cfg in spec_configs_seen if cfg is not None and cfg.get("method") == "dspark_glm53"
+    ]
+    g_hooks = {cfg["separate_stream_hook"] for cfg in dspark_specs if cfg["model"].endswith("/G")}
+    d_hooks = {cfg["separate_stream_hook"] for cfg in dspark_specs if cfg["model"].endswith("/D")}
+    assert g_hooks == {False}
+    assert d_hooks == {True}
+
+
+def test_gate4a_stop_token_semantics_rejects_trailing_tokens_and_stop_mismatch() -> None:
+    cases = build_gate4a_qualification_matrix()
+    stop_case = next(c for c in cases if c.stop_token_id is not None)
+    assert stop_case.stop_token_id is not None
+
+    # Trailing token emitted after stop_token_id must fail even if stop_token_id is present.
+    trailing_outcome = stage4_mod._evaluate_rollback_case(
+        stop_case,
+        target_result=((10, 11, stop_case.stop_token_id), "stop", stop_case.stop_token_id),
+        spec_result=((10, 11, stop_case.stop_token_id, 99), "stop", stop_case.stop_token_id),
+    )
+    assert trailing_outcome["no_trailing_tokens_after_stop"] is False
+    assert trailing_outcome["stop_matched"] is False
+    assert trailing_outcome["passed"] is False
+
+    # Stop token mismatch with target must fail.
+    mismatch_outcome = stage4_mod._evaluate_rollback_case(
+        stop_case,
+        target_result=((10, 11, stop_case.stop_token_id), "stop", stop_case.stop_token_id),
+        spec_result=((10, 11, stop_case.stop_token_id), "length", None),
+    )
+    assert mismatch_outcome["stop_matched"] is False
+    assert mismatch_outcome["passed"] is False
+
+
+def test_preflight_validation_persisted_plan_overrides_and_duplicate_finalist_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dup_path = _write_finalists_file(tmp_path / "dup.json", {"finalists": ["A", {"name": "A"}]})
+    with pytest.raises(ValueError, match="Duplicate finalist arm name"):
+        load_finalist_feature_sets(dup_path)
+
+    with pytest.raises(ValueError, match="finalists must be non-empty"):
+        stage4_mod._execute_stage4_speedup(
+            finalists=[],
+            requires_custom_separate_stream_hook=False,
+        )
+
+    valid_finalists = _write_finalists_file(tmp_path / "top2.json", {"finalists": ["A"]})
+    serialized = [serialize_feature_set(arm) for arm in load_finalist_feature_sets(valid_finalists)]
+    with pytest.raises(ValueError, match="buckets must be non-empty"):
+        stage4_mod._execute_stage4_speedup(
+            finalists=serialized,
+            requires_custom_separate_stream_hook=False,
+            buckets=[],
+        )
+
+    budget_path = tmp_path / "budget.json"
+    gates_path = tmp_path / "gates.json"
+    out_path = tmp_path / "stage4_override.json"
+    BudgetLedger(budget_path, experiment_id=DEFAULT_EXPERIMENT_ID, initial_cap_usd=300.0)
+    _pass_gates_through(gates_path, "gate_4a_vllm_rollback")
+
+    # Invalid positive integer parameters must fail locally BEFORE budget reservation.
+    with pytest.raises(ValueError, match="block_size"):
+        run_gate4a_rollback_qualification(
+            finalists=str(valid_finalists),
+            budget_file=str(budget_path),
+            gates_file=str(gates_path),
+            block_size=0,
+        )
+    with pytest.raises(ValueError, match="block_size"):
+        run_stage4_speedup_benchmark(
+            finalists=str(valid_finalists),
+            budget_file=str(budget_path),
+            gates_file=str(gates_path),
+            out=str(out_path),
+            block_size=0,
+        )
+    with pytest.raises(ValueError, match="max_new_tokens"):
+        run_stage4_speedup_benchmark(
+            finalists=str(valid_finalists),
+            budget_file=str(budget_path),
+            gates_file=str(gates_path),
+            out=str(out_path),
+            max_new_tokens=0,
+        )
+    with pytest.raises(ValueError, match="interleaved_rounds"):
+        run_stage4_speedup_benchmark(
+            finalists=str(valid_finalists),
+            budget_file=str(budget_path),
+            gates_file=str(gates_path),
+            out=str(out_path),
+            interleaved_rounds=0,
+        )
+    with pytest.raises(ValueError, match="min_prompts_per_bucket"):
+        run_stage4_speedup_benchmark(
+            finalists=str(valid_finalists),
+            budget_file=str(budget_path),
+            gates_file=str(gates_path),
+            out=str(out_path),
+            min_prompts_per_bucket=-1,
+        )
+    assert (
+        BudgetLedger(budget_path, experiment_id=DEFAULT_EXPERIMENT_ID).summary().reserved_usd == 0
+    )
+
+    class StubHandle:
+        def with_options(self, *, timeout: int) -> "StubHandle":
+            return self
+
+        def remote(self, **kwargs: object) -> dict[str, Any]:
+            return {
+                "receipt": {
+                    "run_id": kwargs["run_id"],
+                    "elapsed_seconds": 60.0,
+                    "gpu_usd": 0.3,
+                    "cpu_ram_usd": 0.05,
+                    "incremental_volume_gib": 0.0,
+                },
+                "capture_attribution": {
+                    step: {
+                        "generated_tokens": 100.0,
+                        "elapsed_seconds": 1.0,
+                        "tokens_per_second": 100.0,
+                        "overhead_vs_target_pct": 0.0,
+                    }
+                    for step in STAGE4_CAPTURE_ATTRIBUTION_STEPS
+                },
+                "interleaved_rounds": [],
+                "arms": {},
+            }
+
+    monkeypatch.setattr(stage4_mod, "_remote_stage4_speedup", StubHandle())
+    run_stage4_speedup_benchmark(
+        finalists=str(valid_finalists),
+        budget_file=str(budget_path),
+        gates_file=str(gates_path),
+        out=str(out_path),
+        run_id="stage4_override",
+        estimated_usd=40.0,
+        interleaved_rounds=2,
+        min_prompts_per_bucket=10,
+    )
+    persisted = json.loads(out_path.read_text(encoding="utf-8"))
+    assert persisted["plan"]["interleaved_rounds"] == 2
+    assert persisted["plan"]["min_prompts_per_bucket"] == 10

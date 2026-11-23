@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import importlib
 import json
 import os
 import tempfile
 import time
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -53,7 +55,7 @@ from gpu.modal_workers.common import (
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 APP_NAME = "glm53-layer-stream-exp1-stage4"
 STAGE4_TOPOLOGY_KEY = "stage_4"
@@ -171,6 +173,34 @@ def _parse_finalist_entry(entry: object, source_path: Path) -> FeatureSet:
     return FeatureSet(name=name, slots=slots)
 
 
+def _require_positive_int(value: int, name: str) -> None:
+    if isinstance(value, bool) or value < 1:
+        message = f"{name} must be a positive integer, got {value!r}."
+        raise ValueError(message)
+
+
+def _arm_requires_separate_stream_hook(arm: dict[str, Any]) -> bool:
+    """Return True when any slot in ``arm`` consumes a non-mean mHC stream."""
+    return any(str(slot["stream_mode"]) != "raw_mean" for slot in arm["slots"])
+
+
+def _validate_serialized_finalists(finalists: Sequence[dict[str, Any]]) -> None:
+    """Validate that serialized finalists are non-empty and have unique arm names."""
+    if not finalists:
+        message = "finalists must be non-empty."
+        raise ValueError(message)
+    seen_names: set[str] = set()
+    for arm in finalists:
+        arm_name = str(arm.get("name", ""))
+        if not arm_name:
+            message = "Each finalist must specify a non-empty name."
+            raise ValueError(message)
+        if arm_name in seen_names:
+            message = f"Duplicate finalist arm name {arm_name!r}."
+            raise ValueError(message)
+        seen_names.add(arm_name)
+
+
 def load_finalist_feature_sets(finalists_path: Path) -> tuple[FeatureSet, ...]:
     """Load Stage 4 finalist feature sets from ``top2_finalists.json``.
 
@@ -182,14 +212,23 @@ def load_finalist_feature_sets(finalists_path: Path) -> tuple[FeatureSet, ...]:
         finalists_path: Path to the finalists JSON file.
 
     Returns:
-        Non-empty tuple of validated ``FeatureSet`` definitions.
+        Non-empty tuple of validated ``FeatureSet`` definitions with unique names.
     """
     raw = json.loads(finalists_path.read_text(encoding="utf-8"))
     entries = raw["finalists"] if isinstance(raw, dict) else raw
     if not isinstance(entries, list) or not entries:
         message = f"Expected non-empty finalists list in {finalists_path}."
         raise ValueError(message)
-    return tuple(_parse_finalist_entry(entry, finalists_path) for entry in entries)
+    parsed: list[FeatureSet] = []
+    seen_names: set[str] = set()
+    for entry in entries:
+        arm = _parse_finalist_entry(entry, finalists_path)
+        if arm.name in seen_names:
+            message = f"Duplicate finalist arm name {arm.name!r} in {finalists_path}."
+            raise ValueError(message)
+        seen_names.add(arm.name)
+        parsed.append(arm)
+    return tuple(parsed)
 
 
 def serialize_feature_set(feature_set: FeatureSet) -> dict[str, Any]:
@@ -262,41 +301,123 @@ class _VllmEngine(Protocol):
     ) -> list[object]: ...
 
 
-def _run_single_rollback_case(
-    target_llm: _VllmEngine,
-    spec_llm: _VllmEngine,
+def _teardown_vllm_engine(engine: object) -> None:
+    """Explicitly shut down a vLLM engine and release distributed and CUDA memory."""
+    shutdown = getattr(engine, "shutdown", None)
+    if callable(shutdown):
+        shutdown()
+    else:
+        llm_engine = getattr(engine, "llm_engine", None)
+        engine_core = getattr(llm_engine, "engine_core", None)
+        core_shutdown = getattr(engine_core, "shutdown", None)
+        if callable(core_shutdown):
+            core_shutdown()
+
+    try:
+        parallel_state = importlib.import_module("vllm.distributed.parallel_state")
+    except ImportError:
+        parallel_state = None
+    if parallel_state is not None:
+        for fn_name in ("destroy_model_parallel", "destroy_distributed_environment"):
+            fn = getattr(parallel_state, fn_name, None)
+            if callable(fn):
+                fn()
+
+    gc.collect()
+    try:
+        torch = importlib.import_module("torch")
+    except ImportError:
+        return
+    cuda = getattr(torch, "cuda", None)
+    is_available = getattr(cuda, "is_available", None)
+    empty_cache = getattr(cuda, "empty_cache", None)
+    if callable(is_available) and is_available() and callable(empty_cache):
+        empty_cache()
+
+
+@contextmanager
+def _managed_vllm_engine(
+    vllm: types.ModuleType,
+    *,
+    model_path: str,
+    speculative_config: dict[str, Any] | None = None,
+) -> Iterator[_VllmEngine]:
+    """Create one vLLM engine and guarantee teardown before another can start."""
+    engine = _create_vllm_engine(
+        vllm,
+        model_path=model_path,
+        speculative_config=speculative_config,
+    )
+    try:
+        yield engine
+    finally:
+        _teardown_vllm_engine(engine)
+        del engine
+
+
+def _has_tokens_after_stop(tokens: tuple[int, ...], stop_token_id: int) -> bool:
+    """Return True if ``stop_token_id`` appears before the final generated token."""
+    if stop_token_id not in tokens:
+        return False
+    return tokens.index(stop_token_id) != len(tokens) - 1
+
+
+def _run_case_on_engine(
+    engine: _VllmEngine,
     vllm: types.ModuleType,
     case: RollbackQualificationCase,
-) -> dict[str, Any]:
-    """Execute one Gate 4a rollback qualification case against target and speculative vLLM."""
+    *,
+    is_speculative: bool,
+) -> tuple[tuple[int, ...], str, int | None]:
+    """Run one Gate 4a case past a single verification block on one engine."""
     prompt_token_ids = _build_qualification_prompt_tokens(case)
     stop_token_ids = [case.stop_token_id] if case.stop_token_id is not None else None
-    sampling_params = vllm.SamplingParams(
-        temperature=case.temperature,
-        top_p=case.top_p,
-        max_tokens=case.verify_rows,
-        stop_token_ids=stop_token_ids,
-    )
-    target_out = target_llm.generate(
+    post_rollback_max_tokens = 2 * case.verify_rows
+    params_kwargs: dict[str, Any] = {
+        "temperature": case.temperature,
+        "top_p": case.top_p,
+        "max_tokens": post_rollback_max_tokens,
+        "stop_token_ids": stop_token_ids,
+    }
+    if is_speculative:
+        params_kwargs["extra_args"] = {
+            "target_accepted_draft_tokens": case.accepted_draft_tokens,
+            "dsa_pool_slot": case.dsa_pool_slot,
+        }
+    sampling_params = vllm.SamplingParams(**params_kwargs)
+    output = engine.generate(
         prompts=[{"prompt_token_ids": prompt_token_ids}],
         sampling_params=sampling_params,
     )[0]
-    spec_out = spec_llm.generate(
-        prompts=[{"prompt_token_ids": prompt_token_ids}],
-        sampling_params=sampling_params,
-    )[0]
-    target_tokens, target_finish, target_stop = _extract_generated_tokens(target_out)
-    spec_tokens, spec_finish, spec_stop = _extract_generated_tokens(spec_out)
+    return _extract_generated_tokens(output)
+
+
+def _evaluate_rollback_case(
+    case: RollbackQualificationCase,
+    target_result: tuple[tuple[int, ...], str, int | None],
+    spec_result: tuple[tuple[int, ...], str, int | None],
+) -> dict[str, Any]:
+    """Compare target and speculative rollback outputs for one Gate 4a case."""
+    target_tokens, target_finish, target_stop = target_result
+    spec_tokens, spec_finish, spec_stop = spec_result
 
     greedy_parity = case.temperature > 0.0 or target_tokens == spec_tokens
-    stop_matched = case.stop_token_id is None or (
-        spec_stop == case.stop_token_id or case.stop_token_id in spec_tokens
-    )
+    if case.stop_token_id is None:
+        no_trailing_tokens = True
+        stop_matched = True
+    else:
+        no_trailing_tokens = not _has_tokens_after_stop(spec_tokens, case.stop_token_id)
+        spec_stopped = spec_stop == case.stop_token_id or case.stop_token_id in spec_tokens
+        target_stopped = target_stop == case.stop_token_id or case.stop_token_id in target_tokens
+        stop_parity = spec_stopped == target_stopped and spec_stop == target_stop
+        stop_matched = spec_stopped and stop_parity and no_trailing_tokens
+
     non_empty = len(spec_tokens) > 0 and len(target_tokens) > 0
     passed = greedy_parity and stop_matched and non_empty
     return {
         "case_id": case.case_id,
         "verify_rows": case.verify_rows,
+        "post_rollback_max_tokens": 2 * case.verify_rows,
         "accepted_draft_tokens": case.accepted_draft_tokens,
         "prefix_mod_4": case.prefix_mod_4,
         "context_len": case.context_len,
@@ -309,6 +430,7 @@ def _run_single_rollback_case(
         "target_stop_token_id": target_stop,
         "spec_stop_token_id": spec_stop,
         "greedy_token_parity": greedy_parity,
+        "no_trailing_tokens_after_stop": no_trailing_tokens,
         "stop_matched": stop_matched,
         "passed": passed,
     }
@@ -341,6 +463,8 @@ def _execute_gate4a_rollback(  # noqa: PLR0913 - remote GPU worker configuration
     block_size: int = DEFAULT_BLOCK_SIZE,
 ) -> dict[str, Any]:
     """GPU-only single-node 4xH200 Gate 4a vLLM rollback qualification worker."""
+    _validate_serialized_finalists(finalists)
+    _require_positive_int(block_size, "block_size")
     started = time.monotonic()
     cases = build_gate4a_qualification_matrix()
     vllm = importlib.import_module("vllm")
@@ -348,27 +472,38 @@ def _execute_gate4a_rollback(  # noqa: PLR0913 - remote GPU worker configuration
     case_results: list[dict[str, Any]] = []
     failed_cases: list[str] = []
     try:
-        target_llm = _create_vllm_engine(vllm, model_path=model_path)
+        with _managed_vllm_engine(vllm, model_path=model_path) as target_llm:
+            target_outcomes = {
+                case.case_id: _run_case_on_engine(target_llm, vllm, case, is_speculative=False)
+                for case in cases
+            }
         for arm in finalists:
             arm_name = str(arm["name"])
+            arm_hook = _arm_requires_separate_stream_hook(arm)
             spec_config: dict[str, Any] = {
                 "method": "dspark_glm53",
                 "model": f"{checkpoints_dir}/{arm_name}",
                 "num_speculative_tokens": block_size,
-                "separate_stream_hook": requires_custom_separate_stream_hook,
+                "separate_stream_hook": arm_hook,
                 "slots": arm["slots"],
             }
-            spec_llm = _create_vllm_engine(
+            with _managed_vllm_engine(
                 vllm,
                 model_path=model_path,
                 speculative_config=spec_config,
-            )
-            for case in cases:
-                outcome = _run_single_rollback_case(target_llm, spec_llm, vllm, case)
-                outcome["arm"] = arm_name
-                case_results.append(outcome)
-                if not outcome["passed"]:
-                    failed_cases.append(f"{arm_name}:{case.case_id}")
+            ) as spec_llm:
+                for case in cases:
+                    spec_outcome = _run_case_on_engine(spec_llm, vllm, case, is_speculative=True)
+                    outcome = _evaluate_rollback_case(
+                        case,
+                        target_outcomes[case.case_id],
+                        spec_outcome,
+                    )
+                    outcome["arm"] = arm_name
+                    outcome["separate_stream_hook"] = arm_hook
+                    case_results.append(outcome)
+                    if not outcome["passed"]:
+                        failed_cases.append(f"{arm_name}:{case.case_id}")
     finally:
         _commit_volume(_EXPERIMENT_VOLUME)
 
@@ -465,55 +600,68 @@ def _measure_engine_batch(  # noqa: PLR0913 - structured batch measurement param
     return total_tokens, elapsed, cycles
 
 
+def _select_attributed_arm(
+    finalists: Sequence[dict[str, Any]],
+    *,
+    requires_custom_separate_stream_hook: bool,
+) -> dict[str, Any]:
+    """Select the finalist arm used for 4-step capture-overhead attribution."""
+    if requires_custom_separate_stream_hook:
+        for arm in finalists:
+            if _arm_requires_separate_stream_hook(arm):
+                return arm
+    return finalists[0]
+
+
 def _measure_capture_attribution(  # noqa: PLR0913 - structured 4-step attribution parameters
     vllm: types.ModuleType,
     *,
     model_path: str,
-    lead_arm: dict[str, Any],
+    attributed_arm: dict[str, Any],
     checkpoints_dir: str,
-    requires_custom_separate_stream_hook: bool,
     sample_prompts: Sequence[list[int]],
     max_new_tokens: int,
     block_size: int,
 ) -> dict[str, dict[str, float]]:
     """Run the 4-step Stage 4 capture-overhead attribution breakdown on one 4xH200 node."""
+    arm_hook = _arm_requires_separate_stream_hook(attributed_arm)
     step_configs: dict[str, dict[str, Any] | None] = {
         "target_only": None,
         "target_plus_capture_hook": {
             "method": "capture_hook_only",
-            "separate_stream_hook": requires_custom_separate_stream_hook,
-            "slots": lead_arm["slots"],
+            "separate_stream_hook": arm_hook,
+            "slots": attributed_arm["slots"],
         },
         "target_plus_feature_projection_transport": {
             "method": "feature_projection_transport_only",
-            "model": f"{checkpoints_dir}/{lead_arm['name']}",
-            "separate_stream_hook": requires_custom_separate_stream_hook,
-            "slots": lead_arm["slots"],
+            "model": f"{checkpoints_dir}/{attributed_arm['name']}",
+            "separate_stream_hook": arm_hook,
+            "slots": attributed_arm["slots"],
         },
         "full_speculative_decode": {
             "method": "dspark_glm53",
-            "model": f"{checkpoints_dir}/{lead_arm['name']}",
+            "model": f"{checkpoints_dir}/{attributed_arm['name']}",
             "num_speculative_tokens": block_size,
-            "separate_stream_hook": requires_custom_separate_stream_hook,
-            "slots": lead_arm["slots"],
+            "separate_stream_hook": arm_hook,
+            "slots": attributed_arm["slots"],
         },
     }
     attribution: dict[str, dict[str, float]] = {}
     baseline_tps = 0.0
     for step_name in STAGE4_CAPTURE_ATTRIBUTION_STEPS:
-        engine = _create_vllm_engine(
+        with _managed_vllm_engine(
             vllm,
             model_path=model_path,
             speculative_config=step_configs[step_name],
-        )
-        tokens, elapsed, _ = _measure_engine_batch(
-            engine,
-            vllm,
-            sample_prompts,
-            concurrency=1,
-            max_new_tokens=max_new_tokens,
-            block_size=block_size,
-        )
+        ) as engine:
+            tokens, elapsed, _ = _measure_engine_batch(
+                engine,
+                vllm,
+                sample_prompts,
+                concurrency=1,
+                max_new_tokens=max_new_tokens,
+                block_size=block_size,
+            )
         tps = tokens / elapsed
         if step_name == "target_only":
             baseline_tps = tps
@@ -602,45 +750,48 @@ def _summarize_interleaved_arms(
 def _run_interleaved_rounds(  # noqa: PLR0913 - benchmark loop configuration
     vllm: types.ModuleType,
     *,
-    target_engine: _VllmEngine,
-    arm_engines: dict[str, _VllmEngine],
+    model_path: str,
+    engine_configs: Sequence[tuple[str, dict[str, Any] | None]],
     bucket_prompts: dict[str, list[list[int]]],
     concurrencies: Sequence[int],
     interleaved_rounds: int,
     max_new_tokens: int,
     block_size: int,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Run interleaved single-node rounds for target_only and every finalist arm."""
+    """Run interleaved single-node rounds sequentially with at most one live engine."""
+    arm_names = tuple(name for name, cfg in engine_configs if cfg is not None)
     round_records: list[dict[str, Any]] = []
     totals: dict[str, dict[str, float]] = {
-        name: {"tokens": 0.0, "elapsed": 0.0} for name in ("target_only", *arm_engines)
+        name: {"tokens": 0.0, "elapsed": 0.0} for name, _ in engine_configs
     }
-    cycles_by_arm: dict[str, list[CycleAcceptanceRecord]] = {name: [] for name in arm_engines}
+    cycles_by_arm: dict[str, list[CycleAcceptanceRecord]] = {name: [] for name in arm_names}
 
-    engine_items: list[tuple[str, _VllmEngine]] = [
-        ("target_only", target_engine),
-        *arm_engines.items(),
-    ]
+    engine_items = list(engine_configs)
     for round_index in range(interleaved_rounds):
         order = engine_items if round_index % 2 == 0 else list(reversed(engine_items))
-        for engine_name, engine in order:
-            round_records.extend(
-                _record_engine_bucket_pass(
-                    vllm,
-                    round_index=round_index,
-                    engine_name=engine_name,
-                    engine=engine,
-                    bucket_prompts=bucket_prompts,
-                    concurrencies=concurrencies,
-                    max_new_tokens=max_new_tokens,
-                    block_size=block_size,
-                    totals=totals,
-                    cycles_by_arm=cycles_by_arm,
+        for engine_name, spec_config in order:
+            with _managed_vllm_engine(
+                vllm,
+                model_path=model_path,
+                speculative_config=spec_config,
+            ) as engine:
+                round_records.extend(
+                    _record_engine_bucket_pass(
+                        vllm,
+                        round_index=round_index,
+                        engine_name=engine_name,
+                        engine=engine,
+                        bucket_prompts=bucket_prompts,
+                        concurrencies=concurrencies,
+                        max_new_tokens=max_new_tokens,
+                        block_size=block_size,
+                        totals=totals,
+                        cycles_by_arm=cycles_by_arm,
+                    )
                 )
-            )
 
     arm_summaries = _summarize_interleaved_arms(
-        tuple(arm_engines),
+        arm_names,
         totals,
         cycles_by_arm,
         block_size,
@@ -664,11 +815,24 @@ def _execute_stage4_speedup(  # noqa: PLR0913 - remote GPU worker configuration 
     concurrencies: list[int] | None = None,
 ) -> dict[str, Any]:
     """GPU-only single-node 4xH200 Stage 4 interleaved speedup & 4-step attribution worker."""
-    started = time.monotonic()
+    _validate_serialized_finalists(finalists)
+    _require_positive_int(block_size, "block_size")
+    _require_positive_int(max_new_tokens, "max_new_tokens")
+    _require_positive_int(interleaved_rounds, "interleaved_rounds")
+    _require_positive_int(min_prompts_per_bucket, "min_prompts_per_bucket")
+
     active_buckets = tuple(buckets) if buckets is not None else STAGE4_BENCHMARK_BUCKETS
     active_concurrencies = (
         tuple(concurrencies) if concurrencies is not None else STAGE4_CONCURRENCIES
     )
+    if not active_buckets:
+        message = "buckets must be non-empty."
+        raise ValueError(message)
+    if not active_concurrencies:
+        message = "concurrencies must be non-empty."
+        raise ValueError(message)
+
+    started = time.monotonic()
     vllm = importlib.import_module("vllm")
 
     try:
@@ -678,35 +842,39 @@ def _execute_stage4_speedup(  # noqa: PLR0913 - remote GPU worker configuration 
             min_prompts_per_bucket,
         )
         attribution_prompts = bucket_prompts[active_buckets[0]][: max(1, min_prompts_per_bucket)]
+        attributed_arm = _select_attributed_arm(
+            finalists,
+            requires_custom_separate_stream_hook=requires_custom_separate_stream_hook,
+        )
         capture_attribution = _measure_capture_attribution(
             vllm,
             model_path=model_path,
-            lead_arm=finalists[0],
+            attributed_arm=attributed_arm,
             checkpoints_dir=checkpoints_dir,
-            requires_custom_separate_stream_hook=requires_custom_separate_stream_hook,
             sample_prompts=attribution_prompts,
             max_new_tokens=max_new_tokens,
             block_size=block_size,
         )
-        target_engine = _create_vllm_engine(vllm, model_path=model_path)
-        arm_engines = {
-            str(arm["name"]): _create_vllm_engine(
-                vllm,
-                model_path=model_path,
-                speculative_config={
-                    "method": "dspark_glm53",
-                    "model": f"{checkpoints_dir}/{arm['name']}",
-                    "num_speculative_tokens": block_size,
-                    "separate_stream_hook": requires_custom_separate_stream_hook,
-                    "slots": arm["slots"],
-                },
-            )
-            for arm in finalists
-        }
+        engine_configs: list[tuple[str, dict[str, Any] | None]] = [
+            ("target_only", None),
+            *[
+                (
+                    str(arm["name"]),
+                    {
+                        "method": "dspark_glm53",
+                        "model": f"{checkpoints_dir}/{arm['name']}",
+                        "num_speculative_tokens": block_size,
+                        "separate_stream_hook": _arm_requires_separate_stream_hook(arm),
+                        "slots": arm["slots"],
+                    },
+                )
+                for arm in finalists
+            ],
+        ]
         round_records, arm_summaries = _run_interleaved_rounds(
             vllm,
-            target_engine=target_engine,
-            arm_engines=arm_engines,
+            model_path=model_path,
+            engine_configs=engine_configs,
             bucket_prompts=bucket_prompts,
             concurrencies=active_concurrencies,
             interleaved_rounds=interleaved_rounds,
@@ -723,6 +891,7 @@ def _execute_stage4_speedup(  # noqa: PLR0913 - remote GPU worker configuration 
         "model_path": model_path,
         "use_forced_acceptance": False,
         "requires_custom_separate_stream_hook": requires_custom_separate_stream_hook,
+        "attributed_arm": str(attributed_arm["name"]),
         "capture_attribution": capture_attribution,
         "interleaved_rounds": round_records,
         "arms": arm_summaries,
@@ -742,6 +911,7 @@ def run_gate4a_rollback_qualification(  # noqa: PLR0913 - Modal CLI local entryp
     block_size: int = DEFAULT_BLOCK_SIZE,
 ) -> dict[str, Any]:
     """Local controller: validate finalists, run Gate 4a rollback on 4xH200, commit ledgers."""
+    _require_positive_int(block_size, "block_size")
     finalist_sets = load_finalist_feature_sets(Path(finalists))
     plan = build_stage4_benchmark_plan(finalist_sets)
     gate_ledger = GateLedger(Path(gates_file))
@@ -806,8 +976,18 @@ def run_stage4_speedup_benchmark(  # noqa: PLR0913 - Modal CLI local entrypoint 
     min_prompts_per_bucket: int = STAGE4_MIN_PROMPTS_PER_BUCKET,
 ) -> dict[str, Any]:
     """Local controller: validate plan, run Stage 4 speedup benchmark on 4xH200, commit ledgers."""
+    _require_positive_int(block_size, "block_size")
+    _require_positive_int(max_new_tokens, "max_new_tokens")
+    _require_positive_int(interleaved_rounds, "interleaved_rounds")
+    _require_positive_int(min_prompts_per_bucket, "min_prompts_per_bucket")
+
     finalist_sets = load_finalist_feature_sets(Path(finalists))
-    plan = build_stage4_benchmark_plan(finalist_sets)
+    base_plan = build_stage4_benchmark_plan(finalist_sets)
+    plan = replace(
+        base_plan,
+        interleaved_rounds=interleaved_rounds,
+        min_prompts_per_bucket=min_prompts_per_bucket,
+    )
     if plan.use_forced_acceptance:
         message = "Stage 4 speedup benchmark must not enable forced acceptance."
         raise ValueError(message)
