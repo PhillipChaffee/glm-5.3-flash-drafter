@@ -4,6 +4,7 @@ import math
 import sys
 import types
 import typing
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -521,6 +522,7 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
     live_engines = 0
     max_live_engines = 0
     total_shutdowns = 0
+    prev_engine_ref: weakref.ref[object] | None = None
     spec_configs_seen: list[dict[str, Any] | None] = []
     seen_sampling_params: list[dict[str, Any]] = []
 
@@ -532,12 +534,17 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
 
     class TrackingFakeLLM:
         def __init__(self, **kwargs: object) -> None:
-            nonlocal live_engines, max_live_engines
+            nonlocal live_engines, max_live_engines, prev_engine_ref
+            if prev_engine_ref is not None:
+                assert prev_engine_ref() is None, (
+                    "Previous vllm.LLM instance was still alive when next engine was created."
+                )
             live_engines += 1
             max_live_engines = max(max_live_engines, live_engines)
             spec = kwargs.get("speculative_config")
             self.spec: dict[str, Any] | None = spec if isinstance(spec, dict) else None
             spec_configs_seen.append(self.spec)
+            prev_engine_ref = weakref.ref(self)
 
         def generate(
             self,
@@ -588,6 +595,8 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
     assert gate4a_out["all_passed"] is True
     assert max_live_engines == 1
     assert live_engines == 0
+    assert prev_engine_ref is not None
+    assert prev_engine_ref() is None
     # Gate 4a per-arm hook check: G gets False, D gets True.
     gate4a_specs = [cfg for cfg in spec_configs_seen if cfg is not None]
     assert gate4a_specs[0]["model"].endswith("/G")
@@ -613,6 +622,8 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
     )
     assert max_live_engines == 1
     assert live_engines == 0
+    assert prev_engine_ref is not None
+    assert prev_engine_ref() is None
     assert total_shutdowns == 3 + 4 + 6  # gate4a(3) + attribution(4) + 2 rounds * 3 engines
     # Even though G was listed first, D is selected for attribution when hook is required.
     assert stage4_out["attributed_arm"] == "D"

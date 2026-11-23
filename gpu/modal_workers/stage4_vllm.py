@@ -8,7 +8,6 @@ import json
 import os
 import tempfile
 import time
-from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -55,7 +54,7 @@ from gpu.modal_workers.common import (
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Sequence
 
 APP_NAME = "glm53-layer-stream-exp1-stage4"
 STAGE4_TOPOLOGY_KEY = "stage_4"
@@ -301,8 +300,8 @@ class _VllmEngine(Protocol):
     ) -> list[object]: ...
 
 
-def _teardown_vllm_engine(engine: object) -> None:
-    """Explicitly shut down a vLLM engine and release distributed and CUDA memory."""
+def _shutdown_vllm_engine(engine: object) -> None:
+    """Explicitly shut down a vLLM engine and destroy distributed model-parallel state."""
     shutdown = getattr(engine, "shutdown", None)
     if callable(shutdown):
         shutdown()
@@ -323,6 +322,9 @@ def _teardown_vllm_engine(engine: object) -> None:
             if callable(fn):
                 fn()
 
+
+def _release_gpu_memory() -> None:
+    """Run garbage collection and clear the CUDA cache after all engine refs are dropped."""
     gc.collect()
     try:
         torch = importlib.import_module("torch")
@@ -335,24 +337,25 @@ def _teardown_vllm_engine(engine: object) -> None:
         empty_cache()
 
 
-@contextmanager
-def _managed_vllm_engine(
+def _run_with_vllm_engine[T](
     vllm: types.ModuleType,
     *,
     model_path: str,
+    fn: Callable[[_VllmEngine], T],
     speculative_config: dict[str, Any] | None = None,
-) -> Iterator[_VllmEngine]:
-    """Create one vLLM engine and guarantee teardown before another can start."""
+) -> T:
+    """Create one vLLM engine, run ``fn``, drop all strong refs, then collect and flush CUDA."""
     engine = _create_vllm_engine(
         vllm,
         model_path=model_path,
         speculative_config=speculative_config,
     )
     try:
-        yield engine
+        return fn(engine)
     finally:
-        _teardown_vllm_engine(engine)
+        _shutdown_vllm_engine(engine)
         del engine
+        _release_gpu_memory()
 
 
 def _has_tokens_after_stop(tokens: tuple[int, ...], stop_token_id: int) -> bool:
@@ -472,11 +475,14 @@ def _execute_gate4a_rollback(  # noqa: PLR0913 - remote GPU worker configuration
     case_results: list[dict[str, Any]] = []
     failed_cases: list[str] = []
     try:
-        with _managed_vllm_engine(vllm, model_path=model_path) as target_llm:
-            target_outcomes = {
+        target_outcomes = _run_with_vllm_engine(
+            vllm,
+            model_path=model_path,
+            fn=lambda target_llm: {
                 case.case_id: _run_case_on_engine(target_llm, vllm, case, is_speculative=False)
                 for case in cases
-            }
+            },
+        )
         for arm in finalists:
             arm_name = str(arm["name"])
             arm_hook = _arm_requires_separate_stream_hook(arm)
@@ -487,23 +493,26 @@ def _execute_gate4a_rollback(  # noqa: PLR0913 - remote GPU worker configuration
                 "separate_stream_hook": arm_hook,
                 "slots": arm["slots"],
             }
-            with _managed_vllm_engine(
+            spec_outcomes = _run_with_vllm_engine(
                 vllm,
                 model_path=model_path,
                 speculative_config=spec_config,
-            ) as spec_llm:
-                for case in cases:
-                    spec_outcome = _run_case_on_engine(spec_llm, vllm, case, is_speculative=True)
-                    outcome = _evaluate_rollback_case(
-                        case,
-                        target_outcomes[case.case_id],
-                        spec_outcome,
-                    )
-                    outcome["arm"] = arm_name
-                    outcome["separate_stream_hook"] = arm_hook
-                    case_results.append(outcome)
-                    if not outcome["passed"]:
-                        failed_cases.append(f"{arm_name}:{case.case_id}")
+                fn=lambda spec_llm: {
+                    case.case_id: _run_case_on_engine(spec_llm, vllm, case, is_speculative=True)
+                    for case in cases
+                },
+            )
+            for case in cases:
+                outcome = _evaluate_rollback_case(
+                    case,
+                    target_outcomes[case.case_id],
+                    spec_outcomes[case.case_id],
+                )
+                outcome["arm"] = arm_name
+                outcome["separate_stream_hook"] = arm_hook
+                case_results.append(outcome)
+                if not outcome["passed"]:
+                    failed_cases.append(f"{arm_name}:{case.case_id}")
     finally:
         _commit_volume(_EXPERIMENT_VOLUME)
 
@@ -649,19 +658,19 @@ def _measure_capture_attribution(  # noqa: PLR0913 - structured 4-step attributi
     attribution: dict[str, dict[str, float]] = {}
     baseline_tps = 0.0
     for step_name in STAGE4_CAPTURE_ATTRIBUTION_STEPS:
-        with _managed_vllm_engine(
+        tokens, elapsed, _ = _run_with_vllm_engine(
             vllm,
             model_path=model_path,
             speculative_config=step_configs[step_name],
-        ) as engine:
-            tokens, elapsed, _ = _measure_engine_batch(
+            fn=lambda engine: _measure_engine_batch(
                 engine,
                 vllm,
                 sample_prompts,
                 concurrency=1,
                 max_new_tokens=max_new_tokens,
                 block_size=block_size,
-            )
+            ),
+        )
         tps = tokens / elapsed
         if step_name == "target_only":
             baseline_tps = tps
@@ -770,25 +779,34 @@ def _run_interleaved_rounds(  # noqa: PLR0913 - benchmark loop configuration
     for round_index in range(interleaved_rounds):
         order = engine_items if round_index % 2 == 0 else list(reversed(engine_items))
         for engine_name, spec_config in order:
-            with _managed_vllm_engine(
-                vllm,
-                model_path=model_path,
-                speculative_config=spec_config,
-            ) as engine:
-                round_records.extend(
-                    _record_engine_bucket_pass(
-                        vllm,
-                        round_index=round_index,
-                        engine_name=engine_name,
-                        engine=engine,
-                        bucket_prompts=bucket_prompts,
-                        concurrencies=concurrencies,
-                        max_new_tokens=max_new_tokens,
-                        block_size=block_size,
-                        totals=totals,
-                        cycles_by_arm=cycles_by_arm,
-                    )
+
+            def _run_pass(
+                engine: _VllmEngine,
+                *,
+                r_idx: int = round_index,
+                e_name: str = engine_name,
+            ) -> list[dict[str, Any]]:
+                return _record_engine_bucket_pass(
+                    vllm,
+                    round_index=r_idx,
+                    engine_name=e_name,
+                    engine=engine,
+                    bucket_prompts=bucket_prompts,
+                    concurrencies=concurrencies,
+                    max_new_tokens=max_new_tokens,
+                    block_size=block_size,
+                    totals=totals,
+                    cycles_by_arm=cycles_by_arm,
                 )
+
+            round_records.extend(
+                _run_with_vllm_engine(
+                    vllm,
+                    model_path=model_path,
+                    speculative_config=spec_config,
+                    fn=_run_pass,
+                )
+            )
 
     arm_summaries = _summarize_interleaved_arms(
         arm_names,
