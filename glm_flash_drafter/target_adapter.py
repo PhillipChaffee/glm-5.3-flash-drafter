@@ -183,6 +183,7 @@ class RawBlockCaptureSession:
         plan: CapturePoolPlan,
         *,
         expected_hidden_size: int | None = HIDDEN_SIZE,
+        offload_to_cpu: bool = False,
     ) -> None:
         """Initialize capture buffers and validate target layer count.
 
@@ -190,6 +191,7 @@ class RawBlockCaptureSession:
             language_model: Target language model exposing `.layers`.
             plan: Capture pool plan naming full-stream, mean-only, and teacher decoders.
             expected_hidden_size: Required trailing hidden dimension, or None to skip width checks.
+            offload_to_cpu: When True, detach and copy captured tensors to CPU inside hooks.
         """
         if len(language_model.layers) < NUM_DECODER_LAYERS:
             message = (
@@ -200,6 +202,7 @@ class RawBlockCaptureSession:
         self._language_model = language_model
         self.plan = plan
         self._expected_hidden_size = expected_hidden_size
+        self._offload_to_cpu = offload_to_cpu
         self._full_set = frozenset(plan.full_stream_decoders)
         self._mean_set = frozenset(plan.mean_only_decoders)
         self._hook_decoder_indices = tuple(
@@ -212,6 +215,14 @@ class RawBlockCaptureSession:
         self.captured_mean_streams: dict[int, TensorLike] = {}
         self.teacher_m45: TensorLike | None = None
 
+    def _maybe_offload(self, tensor: TensorLike) -> TensorLike:
+        if not self._offload_to_cpu:
+            return tensor
+        detach_fn = getattr(tensor, "detach", None)
+        detached = detach_fn() if callable(detach_fn) else tensor
+        cpu_fn = getattr(detached, "cpu", None)
+        return cast("TensorLike", cpu_fn()) if callable(cpu_fn) else cast("TensorLike", detached)
+
     def _make_hook(self, decoder_index: int) -> Callable[[object, object, object], None]:
         def _hook(_module: object, _inputs: object, output: object) -> None:
             raw_tensor = _unpack_layer_output(output)
@@ -221,11 +232,13 @@ class RawBlockCaptureSession:
                 expected_hidden_size=self._expected_hidden_size,
             )
             if decoder_index in self._full_set:
-                self.captured_full_streams[decoder_index] = raw_tensor
+                self.captured_full_streams[decoder_index] = self._maybe_offload(raw_tensor)
             if decoder_index in self._mean_set:
-                self.captured_mean_streams[decoder_index] = _reduce_stream_mean(raw_tensor)
+                self.captured_mean_streams[decoder_index] = self._maybe_offload(
+                    _reduce_stream_mean(raw_tensor)
+                )
             if decoder_index == self.plan.teacher_decoder:
-                self.teacher_m45 = _reduce_stream_mean(raw_tensor)
+                self.teacher_m45 = self._maybe_offload(_reduce_stream_mean(raw_tensor))
 
         return _hook
 

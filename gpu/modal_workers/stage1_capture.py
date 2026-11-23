@@ -656,6 +656,40 @@ def _load_accepted_journal_records(journal_path: Path) -> list[TurnAttemptRecord
     return records
 
 
+_EMPTY_CACHE_MIN_SEQ_LEN = 4096
+
+
+def _maybe_empty_cuda_cache(torch_mod: object) -> None:
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    if cuda_mod is not None and callable(getattr(cuda_mod, "empty_cache", None)):
+        cuda_mod.empty_cache()
+
+
+def _capture_single_sample(
+    torch_mod: object,
+    language_model: object,
+    plan: CapturePoolPlan,
+    input_device: object,
+    seq_ids: tuple[int, ...],
+) -> tuple[dict[str, bytes], bytes] | None:
+    """Run one forward pass with CPU hook offload, returning None on CUDA OOM."""
+    torch_any = cast("Any", torch_mod)
+    lm_any = cast("Any", language_model)
+    input_ids = torch_any.tensor([seq_ids], dtype=torch_any.long, device=input_device)
+    try:
+        with (
+            torch_any.no_grad(),
+            RawBlockCaptureSession(lm_any, plan, offload_to_cpu=True) as session,
+        ):
+            lm_any(input_ids=input_ids, use_cache=False)
+            return _extract_slot_payloads(session)
+    except RuntimeError as exc:
+        if "out of memory" not in str(exc).lower():
+            raise
+        _maybe_empty_cuda_cache(torch_mod)
+        return None
+
+
 def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration surface
     *,
     journal_path: str,
@@ -677,6 +711,7 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
         raise ValueError(message)
 
     started = time.monotonic()
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     _verify_linear_attention_kernels()
     torch = importlib.import_module("torch")
     model, _tokenizer = _load_target_model(model_path)
@@ -714,17 +749,21 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
     token_limit = target_positions if target_positions is not None else default_limit
     captured_tokens = 0
     captured_samples = 0
+    skipped_oom_samples = 0
     try:
         for record in records:
             seq_ids = (*record.prompt_token_ids, *record.completion_token_ids)
-            input_ids = torch.tensor([seq_ids], dtype=torch.long, device=input_device)
-            with torch.no_grad(), RawBlockCaptureSession(language_model, plan) as session:
-                language_model(input_ids=input_ids, use_cache=False)
-                slot_payloads, teacher_bytes = _extract_slot_payloads(session)
+            captured = _capture_single_sample(torch, language_model, plan, input_device, seq_ids)
+            if captured is None:
+                skipped_oom_samples += 1
+                continue
+            slot_payloads, teacher_bytes = captured
             family = record.turn_id.split(":", maxsplit=1)[0]
             async_writer.enqueue(record, family_splits[family], slot_payloads, teacher_bytes)
             captured_tokens += len(seq_ids)
             captured_samples += 1
+            if len(seq_ids) > _EMPTY_CACHE_MIN_SEQ_LEN:
+                _maybe_empty_cuda_cache(torch)
             if token_limit > 0 and captured_tokens >= token_limit:
                 break
     finally:
@@ -744,6 +783,7 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
         "smoke": smoke,
         "captured_samples": captured_samples,
         "captured_tokens": captured_tokens,
+        "skipped_oom_samples": skipped_oom_samples,
         "total_vectors_per_token": plan.total_vectors_per_token,
         "cache_dir": cache_dir,
     }
