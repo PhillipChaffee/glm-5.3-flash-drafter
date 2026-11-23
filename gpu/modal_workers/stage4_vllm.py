@@ -157,7 +157,7 @@ def _parse_finalist_entry(entry: object, source_path: Path) -> FeatureSet:
     if not isinstance(entry, dict):
         message = f"Unsupported finalist entry {entry!r} in {source_path}."
         raise TypeError(message)
-    name = str(entry.get("name") or entry.get("arm") or "")
+    name = str(entry.get("name") or entry.get("arm_name") or entry.get("arm") or "")
     raw_slots = entry.get("slots")
     if raw_slots is None:
         arm = CANONICAL_ARMS.get(name)
