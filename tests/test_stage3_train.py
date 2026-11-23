@@ -2,6 +2,7 @@ import importlib
 import inspect
 import json
 import math
+import random
 import sys
 import types
 import typing
@@ -22,11 +23,12 @@ from glm_flash_drafter.drafter import GlmDrafterConfig
 from glm_flash_drafter.feature_cache import (
     BF16_ELEMENT_BYTES,
     CacheManifestV3,
+    FeatureCacheReader,
     FeatureCacheWriter,
 )
 from glm_flash_drafter.features import CANONICAL_ARMS, HIDDEN_SIZE, FeatureSlot
 from glm_flash_drafter.offline_eval import AnchorEvalRecord, summarize_offline_arm
-from glm_flash_drafter.trainer import RESUME_METADATA_FILENAME
+from glm_flash_drafter.trainer import RESUME_METADATA_FILENAME, assert_matched_shared_init
 from gpu.modal_workers.stage3_train import (
     CHECKPOINT_WEIGHTS_FILENAME,
     FINALISTS_FILENAME,
@@ -60,10 +62,12 @@ class _FakeModalHandle:
     def __init__(self, responder: Callable[..., dict[str, Any]]) -> None:
         self._responder = responder
         self.timeouts: list[int] = []
+        self.gpus: list[str | None] = []
         self.calls: list[dict[str, Any]] = []
 
-    def with_options(self, *, timeout: int) -> "_FakeModalHandle":
+    def with_options(self, *, timeout: int, gpu: str | None = None) -> "_FakeModalHandle":
         self.timeouts.append(timeout)
+        self.gpus.append(gpu)
         return self
 
     def remote(self, **kwargs: object) -> dict[str, Any]:
@@ -294,6 +298,76 @@ def test_run_stage3_parallel_arms_requires_gate3a_prereq(tmp_path: Path) -> None
             budget_file=str(budget_path),
             gates_file=str(gates_path),
         )
+    # Prerequisite check must also block offline eval and Gate 3a before reserving budget.
+    with pytest.raises(RuntimeError, match="gate_3a_single_arm_resume"):
+        run_stage3_parallel_offline_eval(
+            budget_file=str(budget_path),
+            gates_file=str(gates_path),
+        )
+    empty_gates = tmp_path / "empty_gates.json"
+    with pytest.raises(RuntimeError, match="gate_0_stack_parity"):
+        run_stage3_arm(
+            arm="H",
+            verify_resume=True,
+            budget_file=str(budget_path),
+            gates_file=str(empty_gates),
+        )
+    assert (
+        BudgetLedger(budget_path, experiment_id=DEFAULT_EXPERIMENT_ID).summary().reserved_usd == 0.0
+    )
+
+
+def test_stage3_h200_forwards_gpu_spec_and_verifies_against_gate3a_arm_h(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budget_path = tmp_path / "budget.json"
+    gates_path = tmp_path / "gates.json"
+    artifacts_dir = tmp_path / "runs"
+    BudgetLedger(budget_path, experiment_id=DEFAULT_EXPERIMENT_ID, initial_cap_usd=1000.0)
+    _seed_prerequisite_gates(gates_path, up_to="gate_3a_single_arm_resume")
+
+    # Seed a Gate 3a Arm H artifact with a specific trunk hash.
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    (artifacts_dir / "stage3_train_H.json").write_text(
+        json.dumps(
+            {
+                "arm_name": "H",
+                "trunk_hashes": {"layers.0.weight": "arm-h-trunk-sha"},
+                "fc_block_hashes": {"M44": "slot-43-raw_mean"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    handle = _FakeModalHandle(
+        lambda **kw: {
+            "receipt": {
+                "run_id": kw["run_id"],
+                "elapsed_seconds": 60.0,
+                "gpu_usd": 0.5,
+                "cpu_ram_usd": 0.0,
+                "incremental_volume_gib": 0.0,
+            },
+            "arm_name": kw["arm_name"],
+            "step": 1,
+            "tokens_seen": 16,
+            "checkpoint_dir": f"/experiment/checkpoints/{kw['arm_name']}",
+            "trunk_hashes": {"layers.0.weight": "diverged-trunk-sha"},
+            "fc_block_hashes": {"M44": "slot-43-raw_mean"},
+        }
+    )
+    monkeypatch.setattr(stage3_mod, "_remote_stage3_train_arm", handle)
+
+    with pytest.raises(ValueError, match="shared trunk hash mismatch"):
+        run_stage3_parallel_arms(
+            stage="stage_3_h200",
+            budget_file=str(budget_path),
+            gates_file=str(gates_path),
+            artifacts_dir=str(artifacts_dir),
+            estimated_usd_per_arm=20.0,
+        )
+    assert handle.gpus == ["H200:1"] * 6
 
 
 def test_run_stage3_parallel_offline_eval_ranks_all_arms_and_writes_top2_finalists(
@@ -394,23 +468,38 @@ def test_run_stage3_parallel_offline_eval_ranks_all_arms_and_writes_top2_finalis
 
 
 class _MiniTensor:
-    """Minimal mock tensor supporting the Stage 3 train & offline-eval tensor ops."""
+    """Minimal mock tensor supporting Stage 3 train & eval ops with data/slice/backward tracking."""
 
-    def __init__(
+    backward_calls: int = 0
+
+    def __init__(  # noqa: PLR0913 - test mock tensor attributes
         self,
         shape: tuple[int, ...],
         *,
         value: float = 0.25,
         requires_grad: bool = False,
+        data: object = None,
+        slice_bounds: tuple[int, int] | None = None,
+        dtype: str = "float32",
     ) -> None:
         self.shape = shape
         self.value = value
         self.requires_grad = requires_grad
         self.device = "cpu"
-        self.dtype = "float32"
+        self.dtype = dtype
+        self.data = data
+        self.slice_bounds = slice_bounds
 
-    def to(self, *_args: object, **_kwargs: object) -> "_MiniTensor":
-        return self
+    def to(self, *_args: object, **kwargs: object) -> "_MiniTensor":
+        new_dtype = str(kwargs["dtype"]) if "dtype" in kwargs else self.dtype
+        return _MiniTensor(
+            self.shape,
+            value=self.value,
+            requires_grad=self.requires_grad,
+            data=self.data,
+            slice_bounds=self.slice_bounds,
+            dtype=new_dtype,
+        )
 
     def detach(self) -> "_MiniTensor":
         return self
@@ -419,44 +508,58 @@ class _MiniTensor:
         return self
 
     def clone(self) -> "_MiniTensor":
-        return _MiniTensor(self.shape, value=self.value, requires_grad=self.requires_grad)
+        return _MiniTensor(
+            self.shape, value=self.value, requires_grad=self.requires_grad, data=self.data
+        )
 
-    def view(self, *_args: object) -> "_MiniTensor":
-        return self
+    def view(self, dtype: object = "bfloat16") -> "_MiniTensor":
+        return _MiniTensor(self.shape, value=self.value, dtype=str(dtype))
 
     def reshape(self, *shape: object) -> "_MiniTensor":
         raw = shape[0] if len(shape) == 1 and isinstance(shape[0], tuple) else shape
-        return _MiniTensor(tuple(int(str(d)) for d in raw), value=self.value)
+        return _MiniTensor(tuple(int(str(d)) for d in raw), value=self.value, dtype=self.dtype)
 
     def permute(self, *dims: int) -> "_MiniTensor":
-        return _MiniTensor(tuple(self.shape[d] for d in dims), value=self.value)
+        return _MiniTensor(tuple(self.shape[d] for d in dims), value=self.value, dtype=self.dtype)
 
     def unsqueeze(self, dim: int) -> "_MiniTensor":
         dims = list(self.shape)
         dims.insert(dim if dim >= 0 else len(dims) + dim + 1, 1)
-        return _MiniTensor(tuple(dims), value=self.value)
+        return _MiniTensor(tuple(dims), value=self.value, data=self.data, dtype=self.dtype)
 
     def squeeze(self, dim: int) -> "_MiniTensor":
         dims = list(self.shape)
         if dims and dims[dim] == 1:
             dims.pop(dim)
-        return _MiniTensor(tuple(dims), value=self.value)
+        return _MiniTensor(tuple(dims), value=self.value, data=self.data, dtype=self.dtype)
 
     def expand(self, *sizes: int) -> "_MiniTensor":
         out = tuple(orig if sz == -1 else sz for orig, sz in zip(self.shape, sizes, strict=True))
-        return _MiniTensor(out, value=self.value)
+        return _MiniTensor(out, value=self.value, dtype=self.dtype)
 
-    def normal_(self, **_kwargs: object) -> "_MiniTensor":
+    def normal_(self, *, generator: object = None, **_kwargs: object) -> "_MiniTensor":
+        seed = int(getattr(generator, "seed", 0)) if generator is not None else 0
+        self.value = random.Random(seed).uniform(-0.02, 0.02)  # noqa: S311
         return self
 
-    def copy_(self, _other: object) -> "_MiniTensor":
+    def fill_(self, val: float) -> "_MiniTensor":
+        self.value = float(val)
+        return self
+
+    def zero_(self) -> "_MiniTensor":
+        self.value = 0.0
+        return self
+
+    def copy_(self, other: object) -> "_MiniTensor":
+        if isinstance(other, _MiniTensor):
+            self.value = other.value
         return self
 
     def numpy(self) -> "_MiniTensor":
         return self
 
     def tobytes(self) -> bytes:
-        return f"{self.shape}:{self.value}".encode()
+        return f"{self.shape}:{self.value:.12f}".encode()
 
     def item(self) -> float:
         return float(self.value)
@@ -479,17 +582,22 @@ class _MiniTensor:
         return _MiniTensor(tuple(dims), value=self.value)
 
     def backward(self) -> None:
-        return None
+        _MiniTensor.backward_calls += 1
 
     def __getitem__(self, idx: object) -> "_MiniTensor":
         if isinstance(idx, tuple) and len(idx) == 2 and isinstance(idx[1], slice):
-            start = idx[1].start or 0
-            stop = idx[1].stop or self.shape[1]
-            return _MiniTensor((self.shape[0], stop - start), value=self.value)
+            start, stop = idx[1].start or 0, idx[1].stop or self.shape[1]
+            return _MiniTensor(
+                (self.shape[0], stop - start), value=self.value, slice_bounds=(start, stop)
+            )
         if isinstance(idx, tuple) and len(idx) == 3 and isinstance(idx[1], slice):
-            start = idx[1].start or 0
-            stop = idx[1].stop or self.shape[1]
-            return _MiniTensor((self.shape[0], stop - start, self.shape[2]), value=self.value)
+            start, stop = idx[1].start or 0, idx[1].stop or self.shape[1]
+            return _MiniTensor(
+                (self.shape[0], stop - start, self.shape[2]),
+                value=self.value,
+                slice_bounds=(start, stop),
+                dtype=self.dtype,
+            )
         return self
 
     def _scalar(self, other: object) -> float:
@@ -519,7 +627,8 @@ class _MiniTensor:
 
 def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     saved_payloads: dict[Path, dict[str, Any]] = {}
-    optimizer_steps = 0
+    counters = {"opt_steps": 0, "opt_loads": 0, "rng_restores": 0}
+    rng_state_holder = {"val": _MiniTensor((4,), value=0.777)}
 
     class _NoGrad:
         def __enter__(self) -> None:
@@ -541,17 +650,16 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
             self.params = params
 
         def step(self) -> None:
-            nonlocal optimizer_steps
-            optimizer_steps += 1
+            counters["opt_steps"] += 1
 
         def zero_grad(self) -> None:
             return None
 
         def state_dict(self) -> dict[str, Any]:
-            return {"steps": optimizer_steps}
+            return {"steps": counters["opt_steps"]}
 
         def load_state_dict(self, _state: dict[str, Any]) -> None:
-            return None
+            counters["opt_loads"] += 1
 
     fake_torch = types.ModuleType("torch")
     fake_torch.float32 = "float32"  # type: ignore[attr-defined]
@@ -562,55 +670,59 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
     fake_torch.no_grad = _NoGrad  # type: ignore[attr-defined]
     fake_torch.Generator = _Generator  # type: ignore[attr-defined]
     fake_torch.manual_seed = lambda _seed: None  # type: ignore[attr-defined]
+    fake_torch.get_rng_state = lambda: rng_state_holder["val"]  # type: ignore[attr-defined]
+
+    def _set_rng_state(state: _MiniTensor) -> None:
+        counters["rng_restores"] += 1
+        rng_state_holder["val"] = state
+
+    fake_torch.set_rng_state = _set_rng_state  # type: ignore[attr-defined]
     fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
     fake_torch.empty = lambda shape, **_kw: _MiniTensor(tuple(shape))  # type: ignore[attr-defined]
     fake_torch.frombuffer = lambda buf, **_kw: _MiniTensor((len(buf) // 2,))  # type: ignore[attr-defined]
-    fake_torch.arange = lambda n, **_kw: _MiniTensor((int(n),))  # type: ignore[attr-defined]
+
+    def _fake_arange(*args: int, **_kw: object) -> _MiniTensor:
+        vals = list(range(*args))
+        return _MiniTensor((len(vals),), data=vals)
 
     def _fake_cat(tensors: list[_MiniTensor], dim: int = 0) -> _MiniTensor:
-        return tensors[0]
-
-    fake_torch.cat = _fake_cat  # type: ignore[attr-defined]
+        lists = [t.data for t in tensors if isinstance(t.data, list)]
+        if len(lists) == len(tensors):
+            merged = [item for lst in lists for item in lst]
+            return _MiniTensor((len(merged),), data=merged)
+        return _MiniTensor(tensors[0].shape, value=tensors[0].value, dtype=tensors[0].dtype)
 
     def _make_tensor(data: object, **_kw: object) -> _MiniTensor:
         if isinstance(data, (int, float)):
-            return _MiniTensor((), value=float(data))
+            return _MiniTensor((), value=float(data), data=data)
         if isinstance(data, (list, tuple)) and data and isinstance(data[0], (list, tuple)):
-            return _MiniTensor((len(data), len(data[0])), value=1.0)
+            return _MiniTensor((len(data), len(data[0])), value=1.0, data=data)
         assert isinstance(data, (list, tuple))
-        return _MiniTensor((len(data),), value=1.0)
+        return _MiniTensor((len(data),), value=1.0, data=data)
 
     def _fake_save(obj: dict[str, Any], path: Path) -> None:
-        saved_payloads[Path(path)] = obj
-        Path(path).write_bytes(b"ckpt")
+        raw_path = Path(path)
+        raw_path.write_bytes(b"ckpt")
+        saved_payloads[raw_path.parent / CHECKPOINT_WEIGHTS_FILENAME] = obj
 
+    fake_torch.arange = _fake_arange  # type: ignore[attr-defined]
+    fake_torch.cat = _fake_cat  # type: ignore[attr-defined]
     fake_torch.tensor = _make_tensor  # type: ignore[attr-defined]
     fake_torch.save = _fake_save  # type: ignore[attr-defined]
     fake_torch.load = lambda path, **_kw: saved_payloads[Path(path)]  # type: ignore[attr-defined]
 
-    def _fake_softmax(x: _MiniTensor, dim: int = -1) -> _MiniTensor:
-        return _MiniTensor(x.shape, value=0.2)
-
-    def _fake_ce(
-        logits: _MiniTensor, _targets: _MiniTensor, reduction: str = "none"
-    ) -> _MiniTensor:
-        return _MiniTensor((logits.shape[0],), value=0.5)
-
-    def _fake_bce(
-        logits: _MiniTensor, _targets: _MiniTensor, reduction: str = "none"
-    ) -> _MiniTensor:
-        return _MiniTensor(logits.shape, value=0.1)
-
     fake_functional = types.SimpleNamespace(
-        softmax=_fake_softmax,
-        cross_entropy=_fake_ce,
-        binary_cross_entropy_with_logits=_fake_bce,
+        softmax=lambda x, **_kw: _MiniTensor(x.shape, value=0.2),
+        cross_entropy=lambda logits, _targets, **_kw: _MiniTensor((logits.shape[0],), value=0.5),
+        binary_cross_entropy_with_logits=lambda logits, _targets, **_kw: _MiniTensor(
+            logits.shape, value=0.1
+        ),
     )
     fake_utils = types.SimpleNamespace(clip_grad_norm_=lambda _params, _max_norm: 1.0)
     fake_torch.nn = types.SimpleNamespace(functional=fake_functional, utils=fake_utils)  # type: ignore[attr-defined]
     fake_torch.optim = types.SimpleNamespace(AdamW=_FakeOptimizer)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    return {"saved": saved_payloads, "steps": lambda: optimizer_steps}
+    return {"saved": saved_payloads, "counters": counters}
 
 
 class _FakeDrafter:
@@ -618,19 +730,24 @@ class _FakeDrafter:
         self.config = config
         self.fc = types.SimpleNamespace(
             weight=_MiniTensor(
-                (
-                    config.hidden_size,
-                    config.feature_set.total_width_units * config.hidden_size,
-                ),
+                (config.hidden_size, config.feature_set.total_width_units * config.hidden_size),
                 requires_grad=True,
+                dtype="bfloat16",
             )
         )
-        self.trunk_param = _MiniTensor((config.hidden_size,), requires_grad=True)
+        self.trunk_param = _MiniTensor(
+            (config.hidden_size, 4), requires_grad=True, dtype="bfloat16"
+        )
         self.teacher_norm = types.SimpleNamespace(
             parameters=lambda: [_MiniTensor((config.hidden_size,), requires_grad=False)]
         )
+        self.to_calls: list[tuple[object, object]] = []
+        self.forward_calls: list[dict[str, Any]] = []
+        self.teacher_slices: list[tuple[int, int] | None] = []
+        self.model_loads = 0
 
-    def to(self, _device: str) -> "_FakeDrafter":
+    def to(self, device: object = None, dtype: object = None) -> "_FakeDrafter":
+        self.to_calls.append((device, dtype))
         return self
 
     def train(self) -> None:
@@ -643,23 +760,37 @@ class _FakeDrafter:
         return [self.fc.weight, self.trunk_param]
 
     def named_parameters(self) -> list[tuple[str, _MiniTensor]]:
-        return [
-            ("fc.weight", self.fc.weight),
-            ("layers.0.weight", self.trunk_param),
-        ]
+        return [("fc.weight", self.fc.weight), ("layers.0.weight", self.trunk_param)]
 
     def state_dict(self) -> dict[str, str]:
         return {"ok": "1"}
 
     def load_state_dict(self, _state: dict[str, Any]) -> None:
-        return None
+        self.model_loads += 1
 
     def compute_teacher_logits(self, raw_m45: _MiniTensor) -> _MiniTensor:
+        assert raw_m45.dtype == "bfloat16"
+        self.teacher_slices.append(raw_m45.slice_bounds)
         return _MiniTensor((raw_m45.shape[0], raw_m45.shape[1], 16), value=0.3)
 
     def __call__(
-        self, *, draft_token_ids: _MiniTensor, **_kwargs: object
+        self,
+        *,
+        draft_token_ids: _MiniTensor,
+        context_features: _MiniTensor,
+        position_ids: _MiniTensor,
+        attention_mask: _MiniTensor,
+        prev_token_ids: _MiniTensor,
     ) -> dict[str, _MiniTensor]:
+        assert context_features.dtype == "bfloat16"
+        self.forward_calls.append(
+            {
+                "draft_token_ids": draft_token_ids.data,
+                "position_ids": position_ids.data,
+                "attention_mask": attention_mask.data,
+                "prev_token_ids": prev_token_ids.data,
+            }
+        )
         bsz, block_size = draft_token_ids.shape
         return {
             "logits": _MiniTensor((bsz, block_size, 16), value=0.2),
@@ -667,43 +798,48 @@ class _FakeDrafter:
         }
 
 
-def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    torch_state = _install_fake_torch_for_stage3(monkeypatch)
-    arm_g = CANONICAL_ARMS["G"]
-    cache_dir = tmp_path / "cache"
+def _build_stage3_test_cache(cache_dir: Path, seq_len: int) -> None:
+    all_decoders = sorted(
+        set(CANONICAL_ARMS["G"].decoder_indices) | set(CANONICAL_ARMS["H"].decoder_indices)
+    )
     manifest = CacheManifestV3(
         version=3,
         target_revision="46a050be",
-        slots=tuple(FeatureSlot(idx, "raw_mean") for idx in (41, 42, 43)),
+        slots=tuple(FeatureSlot(idx, "raw_mean") for idx in all_decoders),
         teacher_slot_id="M45",
         hidden_size=HIDDEN_SIZE,
         dtype="bfloat16",
         metadata={"tier": "b"},
     )
-    seq_len = 12
     vec_bytes = b"\x00\x3f" * (seq_len * HIDDEN_SIZE * (BF16_ELEMENT_BYTES // 2))
     slot_payloads = {slot.slot_id: vec_bytes for slot in manifest.slots}
     writer = FeatureCacheWriter(cache_dir, manifest, max_shard_bytes=1024 * 1024 * 64)
-    for split in ("train", "val"):
-        writer.write_sample(
-            record_id=f"code_fam0:{split}",
-            family="code_fam0",
-            split=split,
-            token_ids=tuple(range(10, 10 + seq_len)),
-            attention_mask=(1,) * seq_len,
-            loss_mask=(0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
-            slot_payloads=slot_payloads,
-            teacher_bytes=vec_bytes,
-        )
+    for split, count in (("train", 3), ("val", 1)):
+        for idx in range(count):
+            writer.write_sample(
+                record_id=f"code_fam{idx}:{split}",
+                family=f"code_fam{idx}",
+                split=split,
+                token_ids=tuple(range(10, 10 + seq_len)),
+                attention_mask=(1,) * seq_len,
+                loss_mask=(0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
+                slot_payloads=slot_payloads,
+                teacher_bytes=vec_bytes,
+            )
     writer.close()
 
-    frozen_calls: list[Path] = []
 
-    def _fake_load_frozen(model_dir: Path, shard_index_path: Path, **_kw: object) -> dict[str, Any]:
-        frozen_calls.append(shard_index_path)
+def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _MiniTensor.backward_calls = 0
+    torch_state = _install_fake_torch_for_stage3(monkeypatch)
+    arm_g, arm_h, seq_len = CANONICAL_ARMS["G"], CANONICAL_ARMS["H"], 12
+    cache_dir = tmp_path / "cache"
+    _build_stage3_test_cache(cache_dir, seq_len)
+
+    def _fake_load_frozen(_dir: Path, _idx: Path, **_kw: object) -> dict[str, Any]:
         return {
             "model.language_model.embed_tokens.weight": _MiniTensor((16, HIDDEN_SIZE)),
             "lm_head.weight": _MiniTensor((16, HIDDEN_SIZE)),
@@ -717,34 +853,78 @@ def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
             nonlocal commits
             commits += 1
 
+    created_drafters: list[_FakeDrafter] = []
+
+    def _make_drafter(cfg: GlmDrafterConfig, _frozen: object) -> _FakeDrafter:
+        d = _FakeDrafter(cfg)
+        created_drafters.append(d)
+        return d
+
+    read_indices: list[int] = []
+    orig_read = FeatureCacheReader.read_sample
+
+    def _spy_read(self: FeatureCacheReader, sample_index: int) -> object:
+        read_indices.append(sample_index)
+        return orig_read(self, sample_index)
+
     monkeypatch.setattr(stage3_mod, "load_frozen_target_tensors", _fake_load_frozen)
-    monkeypatch.setattr(
-        stage3_mod, "build_glm_dspark_drafter", lambda cfg, _frozen: _FakeDrafter(cfg)
-    )
+    monkeypatch.setattr(stage3_mod, "build_glm_dspark_drafter", _make_drafter)
     monkeypatch.setattr(stage3_mod, "_EXPERIMENT_VOLUME", FakeVol())
+    monkeypatch.setattr(FeatureCacheReader, "read_sample", _spy_read)
 
     checkpoints_root = tmp_path / "checkpoints"
-    train_result = stage3_mod._execute_stage3_train_arm(
+    # total_tokens=10 consumes the 2 blocks of sample 0 (8 + 2 valid tokens); samples 1..2 unread!
+    train_g = stage3_mod._execute_stage3_train_arm(
         arm_name="G",
         serialized_slots=serialize_feature_set(arm_g),
         cache_dir=str(cache_dir),
         checkpoints_root=str(checkpoints_root),
         model_path=str(tmp_path / "target_model"),
         run_id="stage3_train_G",
-        total_tokens=16,
-        grad_accum_steps=1,
+        batch_size=1,
+        grad_accum_steps=2,
+        total_tokens=10,
         verify_resume=True,
     )
-    assert train_result["arm_name"] == "G"
-    assert train_result["resume_verified"] is True
-    assert train_result["teacher_norm_frozen"] is True
-    assert train_result["step"] >= 1
-    assert torch_state["steps"]() >= 1
+    assert read_indices == [0]  # Lazy streaming: never materialized samples 1..3!
+    assert train_g["resume_verified"] is True
     assert (checkpoints_root / "G" / RESUME_METADATA_FILENAME).is_file()
-    assert (checkpoints_root / "G" / CHECKPOINT_WEIGHTS_FILENAME).is_file()
-    assert commits == 1
-    assert frozen_calls[0].name == "model.safetensors.index.json"
+    assert torch_state["counters"]["opt_steps"] == 1
+    assert _MiniTensor.backward_calls == 2  # O(1) VRAM: backward called once per block!
+    assert torch_state["counters"]["opt_loads"] == 1
+    assert torch_state["counters"]["rng_restores"] == 1
+    assert created_drafters[0].model_loads == 1
+    assert created_drafters[0].to_calls == [("cpu", "bfloat16")]
 
+    # Verify exact 1-token anchor/target/teacher/RoPE alignment for first block (pos=2 -> a=1):
+    first_fwd = created_drafters[0].forward_calls[0]
+    assert first_fwd["draft_token_ids"][0][0] == 11  # token_ids[a=1] == 11
+    assert first_fwd["prev_token_ids"][0] == (11, 12, 13, 14, 15, 16, 17, 18)
+    assert first_fwd["position_ids"] == [*range(seq_len), *range(1, 9)]  # RoPE [0..11, 1..8]
+    assert created_drafters[0].teacher_slices[0] == (1, 9)  # teacher_m45[a : a+8]
+    assert first_fwd["attention_mask"][0][:4] == (True, False, False, False)  # t < a=1 visible
+
+    # Cross-width shared init check: width-3 Arm G vs width-6 Arm H must share bit-identical trunk!
+    train_h = stage3_mod._execute_stage3_train_arm(
+        arm_name="H",
+        serialized_slots=serialize_feature_set(arm_h),
+        cache_dir=str(cache_dir),
+        checkpoints_root=str(checkpoints_root),
+        model_path=str(tmp_path / "target_model"),
+        run_id="stage3_train_H",
+        batch_size=1,
+        grad_accum_steps=1,
+        total_tokens=8,
+        verify_resume=False,
+    )
+    assert_matched_shared_init(
+        train_g["trunk_hashes"],
+        train_h["trunk_hashes"],
+        train_g["fc_block_hashes"],
+        train_h["fc_block_hashes"],
+    )
+
+    # Offline eval on val split also casts drafter to bfloat16 and aligns anchor/teacher.
     eval_result = stage3_mod._execute_stage3_offline_eval_arm(
         arm_name="G",
         serialized_slots=serialize_feature_set(arm_g),
@@ -754,10 +934,10 @@ def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
         run_id="stage3_eval_G",
         split="val",
     )
-    assert eval_result["arm_name"] == "G"
+    assert created_drafters[-1].to_calls == [("cpu", "bfloat16")]
     assert eval_result["report"]["eligible_anchor_count"] == 1
     assert eval_result["report"]["s_tau"] > 1.0
-    assert commits == 2
+    assert commits == 3
 
 
 def test_modal_registration_uses_stage3_gpu_and_read_only_weights_volume(
