@@ -1,7 +1,11 @@
+import inspect
 import json
 import math
 import sys
+import threading
+import time
 import types
+import typing
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -635,7 +639,7 @@ def test_execute_stage1b_capture_assigns_family_splits_and_compact_tier_b_union(
         journal_path=str(journal_path),
         cache_dir=str(cache_dir),
         tier="b",
-        candidate_c_path=str(candidate_c_path),
+        candidate_c=str(candidate_c_path),
         run_id="tier_b_test",
     )
     assert result["captured_samples"] == 10
@@ -652,13 +656,17 @@ def test_execute_stage1b_capture_assigns_family_splits_and_compact_tier_b_union(
     assert set(observed_splits.values()) == {"train", "val", "test"}
 
 
-def test_local_controller_entrypoints_reserve_dispatch_and_commit_ledgers(tmp_path: Path) -> None:
+def test_local_controller_entrypoints_reserve_dispatch_and_commit_ledgers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     budget_path = tmp_path / "budget.json"
     gates_path = tmp_path / "gates.json"
     artifacts_dir = tmp_path / "runs"
     BudgetLedger(budget_path, experiment_id=DEFAULT_EXPERIMENT_ID, initial_cap_usd=200.0)
 
     seen_timeouts: list[int] = []
+    seen_kwargs: list[dict[str, object]] = []
 
     class FakeModalHandle:
         def __init__(self, responder: Callable[..., dict[str, Any]]) -> None:
@@ -669,6 +677,7 @@ def test_local_controller_entrypoints_reserve_dispatch_and_commit_ledgers(tmp_pa
             return self
 
         def remote(self, **kwargs: object) -> dict[str, Any]:
+            seen_kwargs.append(kwargs)
             return self._responder(**kwargs)
 
     gate0_handle = FakeModalHandle(
@@ -683,17 +692,6 @@ def test_local_controller_entrypoints_reserve_dispatch_and_commit_ledgers(tmp_pa
             "parity": {"matched": True, "max_abs_diff": 0.0, "dtype_name": "bfloat16"},
         }
     )
-    run_gate0_parity(
-        budget_path=str(budget_path),
-        gates_path=str(gates_path),
-        artifacts_dir=str(artifacts_dir),
-        run_id="gate0_run",
-        estimated_usd=10.0,
-        remote_fn=gate0_handle,
-    )
-    assert GateLedger(gates_path).status()["gate_0_stack_parity"] is True
-    assert (artifacts_dir / "gate0_run.json").is_file()
-
     regen_handle = FakeModalHandle(
         lambda **kw: {
             "receipt": {
@@ -707,17 +705,6 @@ def test_local_controller_entrypoints_reserve_dispatch_and_commit_ledgers(tmp_pa
             "accepted_turns": 5,
         }
     )
-    run_stage1a_regen(
-        prompts_jsonl_path="prompts.jsonl",
-        journal_path="journal.jsonl",
-        budget_path=str(budget_path),
-        artifacts_dir=str(artifacts_dir),
-        run_id="regen_run",
-        estimated_usd=20.0,
-        remote_fn=regen_handle,
-    )
-    assert (artifacts_dir / "regen_run.json").is_file()
-
     capture_handle = FakeModalHandle(
         lambda **kw: {
             "receipt": {
@@ -731,20 +718,50 @@ def test_local_controller_entrypoints_reserve_dispatch_and_commit_ledgers(tmp_pa
             "captured_samples": 40,
         }
     )
+    monkeypatch.setattr(stage1_mod, "_remote_gate0_parity", gate0_handle)
+    monkeypatch.setattr(stage1_mod, "_remote_stage1a_regen", regen_handle)
+    monkeypatch.setattr(stage1_mod, "_remote_stage1b_capture", capture_handle)
+
+    run_gate0_parity(
+        budget_file=str(budget_path),
+        gates_file=str(gates_path),
+        artifacts_dir=str(artifacts_dir),
+        run_id="gate0_run",
+        estimated_usd=10.0,
+    )
+    assert GateLedger(gates_path).status()["gate_0_stack_parity"] is True
+    assert (artifacts_dir / "gate0_run.json").is_file()
+
+    run_stage1a_regen(
+        prompts_jsonl_path="prompts.jsonl",
+        journal_path="journal.jsonl",
+        budget_file=str(budget_path),
+        artifacts_dir=str(artifacts_dir),
+        run_id="regen_run",
+        estimated_usd=20.0,
+        max_output_tokens=250_000,
+        long_context_quota_pct=15.0,
+    )
+    assert (artifacts_dir / "regen_run.json").is_file()
+    assert seen_kwargs[1]["max_output_tokens"] == 250_000
+    assert seen_kwargs[1]["long_context_quota_pct"] == 15.0
+
     run_stage1b_capture(
         journal_path="journal.jsonl",
         cache_dir="/experiment/tier_a_smoke",
         tier="a",
         smoke=True,
-        budget_path=str(budget_path),
-        gates_path=str(gates_path),
+        target_positions=100_000,
+        candidate_c=None,
+        budget_file=str(budget_path),
+        gates_file=str(gates_path),
         artifacts_dir=str(artifacts_dir),
         run_id="smoke_run",
         estimated_usd=25.0,
-        remote_fn=capture_handle,
     )
     assert GateLedger(gates_path).status()["gate_1_100k_smoke"] is True
     assert (artifacts_dir / "smoke_run.json").is_file()
+    assert seen_kwargs[2]["target_positions"] == 100_000
     assert len(seen_timeouts) == 3
     assert all(timeout > 0 for timeout in seen_timeouts)
 
@@ -752,6 +769,69 @@ def test_local_controller_entrypoints_reserve_dispatch_and_commit_ledgers(tmp_pa
     assert summary.completed_runs == 3
     assert summary.reserved_usd == 0.0
     assert math.isclose(summary.storage_gib, 10.5)
+
+
+def test_local_entrypoint_annotations_are_modal_cli_primitives() -> None:
+    allowed_primitives = (str, int, float, bool, types.NoneType)
+    for fn in (run_gate0_parity, run_stage1a_regen, run_stage1b_capture):
+        hints = typing.get_type_hints(fn)
+        params = inspect.signature(fn).parameters
+        for name in params:
+            hint = hints[name]
+            args = typing.get_args(hint)
+            if args:
+                assert all(arg in allowed_primitives for arg in args), (fn.__name__, name, hint)
+            else:
+                assert hint in allowed_primitives, (fn.__name__, name, hint)
+
+
+def test_async_cache_writer_serializes_consecutive_oversized_samples() -> None:
+    max_observed_in_flight = 0
+    max_observed_pending = 0
+    written_ids: list[str] = []
+    lock = threading.Lock()
+    active_writes = 0
+
+    class SlowFakeWriter:
+        def write_sample(self, **kwargs: object) -> None:
+            nonlocal active_writes, max_observed_in_flight, max_observed_pending
+            with lock:
+                active_writes += 1
+                max_observed_in_flight = max(max_observed_in_flight, active_writes)
+                max_observed_pending = max(max_observed_pending, len(async_writer._pending))
+            time.sleep(0.015)
+            with lock:
+                written_ids.append(str(kwargs["record_id"]))
+                active_writes -= 1
+
+        def close(self) -> None:
+            pass
+
+    async_writer = stage1_mod._AsyncCacheWriter(
+        SlowFakeWriter(),  # type: ignore[arg-type]
+        max_bytes=16,
+    )
+    for idx in range(4):
+        record = TurnAttemptRecord(
+            turn_id=f"fam{idx}:t0",
+            attempt_index=0,
+            prompt_token_ids=(1,),
+            completion_token_ids=(2,),
+            prompt_len=1,
+            completion_len=1,
+            finish_reason="stop",
+            stop_token_id=154820,
+            accounted_output_tokens=1,
+        )
+        # 32 bytes > max_bytes=16 -> oversized sample
+        async_writer.enqueue(record, "train", {"M45": b"x" * 16}, b"y" * 16)
+        assert async_writer._in_flight_count <= 1
+        assert len(async_writer._pending) <= 1
+
+    async_writer.close()
+    assert written_ids == ["fam0:t0", "fam1:t0", "fam2:t0", "fam3:t0"]
+    assert max_observed_in_flight == 1
+    assert max_observed_pending == 0
 
 
 def test_stage1_capture_manifest_plan_alignment() -> None:

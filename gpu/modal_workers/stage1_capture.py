@@ -326,6 +326,7 @@ class _QueuedSample:
     slot_payloads: dict[str, bytes]
     teacher_bytes: bytes
     queue_chunks: int
+    is_oversized: bool = False
 
 
 class _AsyncCacheWriter:
@@ -336,6 +337,8 @@ class _AsyncCacheWriter:
         self._max_bytes = max_bytes
         self._byte_queue = ByteBudgetQueue(max_bytes=max_bytes)
         self._pending: deque[_QueuedSample] = deque()
+        self._in_flight_count = 0
+        self._oversized_in_flight = False
         self._condition = threading.Condition()
         self._closed = False
         self._error: BaseException | None = None
@@ -363,13 +366,31 @@ class _AsyncCacheWriter:
                 )
             except BaseException as exc:  # noqa: BLE001 - propagate worker failure to producer
                 with self._condition:
+                    self._in_flight_count -= 1
+                    if sample.is_oversized:
+                        self._oversized_in_flight = False
                     self._error = exc
                     self._condition.notify_all()
                 return
             with self._condition:
                 for _ in range(sample.queue_chunks):
                     self._byte_queue.pop()
+                self._in_flight_count -= 1
+                if sample.is_oversized:
+                    self._oversized_in_flight = False
                 self._condition.notify_all()
+
+    def _should_wait(self, sample_bytes: int, *, is_oversized: bool) -> bool:
+        if self._error is not None:
+            return False
+        if is_oversized:
+            return self._in_flight_count > 0
+        if self._oversized_in_flight:
+            return True
+        return (
+            self._byte_queue.queued_bytes > 0
+            and self._byte_queue.queued_bytes + sample_bytes > self._max_bytes
+        )
 
     def enqueue(
         self,
@@ -381,21 +402,21 @@ class _AsyncCacheWriter:
         """Enqueue one sample under ``ByteBudgetQueue`` backpressure without byte concatenation."""
         chunks = [*slot_payloads.values(), teacher_bytes]
         sample_bytes = sum(len(chunk) for chunk in chunks)
+        is_oversized = sample_bytes > self._max_bytes
         sequence_ids = (*record.prompt_token_ids, *record.completion_token_ids)
         with self._condition:
-            while (
-                self._error is None
-                and self._byte_queue.queued_bytes > 0
-                and self._byte_queue.queued_bytes + sample_bytes > self._max_bytes
-            ):
+            while self._should_wait(sample_bytes, is_oversized=is_oversized):
                 self._condition.wait()
             if self._error is not None:
                 raise self._error
             pushed_chunks = 0
-            if sample_bytes <= self._max_bytes:
+            if not is_oversized:
                 for chunk in chunks:
                     self._byte_queue.try_push(chunk)
                     pushed_chunks += 1
+            self._in_flight_count += 1
+            if is_oversized:
+                self._oversized_in_flight = True
             self._pending.append(
                 _QueuedSample(
                     record_id=record.turn_id,
@@ -410,6 +431,7 @@ class _AsyncCacheWriter:
                     slot_payloads=slot_payloads,
                     teacher_bytes=teacher_bytes,
                     queue_chunks=pushed_chunks,
+                    is_oversized=is_oversized,
                 )
             )
             self._condition.notify_all()
@@ -508,7 +530,8 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - remote GPU worker configuration s
     model_path: str = DEFAULT_TARGET_MODEL_PATH,
     dataset_revision: str = DEFAULT_DATASET_REVISION,
     max_attempts: int = 50,
-    max_accounted_output_tokens: int = 500_000,
+    max_output_tokens: int = 500_000,
+    long_context_quota_pct: float = 0.0,
     commit_interval: int = DEFAULT_COMMIT_INTERVAL,
 ) -> dict[str, Any]:
     """GPU-only sequential vLLM regeneration worker with periodic and finally volume commits."""
@@ -520,7 +543,7 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - remote GPU worker configuration s
         reasoning_effort="max",
         clear_thinking=False,
         max_attempts=max_attempts,
-        max_accounted_output_tokens=max_accounted_output_tokens,
+        max_accounted_output_tokens=max_output_tokens,
     )
     journal_file = Path(journal_path)
     before_gib = _directory_size_gib(journal_file.parent)
@@ -592,6 +615,7 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - remote GPU worker configuration s
         "committed_attempts": committed_in_run,
         "accepted_turns": len(journal.accepted_turn_ids()),
         "remaining_output_budget": journal.remaining_output_budget(),
+        "long_context_quota_pct": long_context_quota_pct,
         "journal_path": journal_path,
     }
 
@@ -616,7 +640,8 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
     cache_dir: str,
     tier: str = "a",
     smoke: bool = False,
-    candidate_c_path: str | None = None,
+    target_positions: int | None = None,
+    candidate_c: str | None = None,
     run_id: str = "stage1b_capture",
     model_path: str = DEFAULT_TARGET_MODEL_PATH,
     target_revision: str = DEFAULT_MODEL_REVISION,
@@ -639,9 +664,7 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
     plan = (
         build_capture_pool_plan(full_stream_control=False)
         if tier == "a"
-        else build_tier_b_capture_pool_plan(
-            Path(candidate_c_path) if candidate_c_path is not None else None
-        )
+        else build_tier_b_capture_pool_plan(Path(candidate_c) if candidate_c is not None else None)
     )
     manifest = build_cache_manifest_from_plan(
         plan,
@@ -649,7 +672,7 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
         metadata={
             "tier": tier,
             "smoke": str(smoke).lower(),
-            "candidate_c_path": candidate_c_path or "",
+            "candidate_c": candidate_c or "",
         },
     )
     records = _load_accepted_journal_records(Path(journal_path))
@@ -663,9 +686,10 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
     raw_writer = FeatureCacheWriter(cache_root, manifest, max_shard_bytes=max_shard_bytes)
     async_writer = _AsyncCacheWriter(raw_writer, max_bytes=queue_max_bytes)
 
-    token_limit = (
+    default_limit = (
         TIER_A_SMOKE_TOKENS if (tier == "a" and smoke) else TIER_A_FULL_TOKENS if tier == "a" else 0
     )
+    token_limit = target_positions if target_positions is not None else default_limit
     captured_tokens = 0
     captured_samples = 0
     try:
@@ -717,25 +741,22 @@ def _invoke_remote(
     return callable_handle(**kwargs)
 
 
-def _run_gate0_parity_local(  # noqa: PLR0913 - local controller entrypoint parameters
-    *,
-    budget_path: str = "artifacts/budget.json",
-    gates_path: str = "artifacts/gates.json",
+def run_gate0_parity(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+    budget_file: str = "artifacts/budget.json",
+    gates_file: str = "artifacts/gates.json",
     artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
     run_id: str = "gate0_parity",
     estimated_usd: float = 10.0,
     model_path: str = DEFAULT_TARGET_MODEL_PATH,
     stage: str = "stage_1a",
-    remote_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Local controller: reserve budget, run remote Gate 0 parity, commit ledger & gate."""
-    ledger = BudgetLedger(Path(budget_path), experiment_id=DEFAULT_EXPERIMENT_ID)
-    target = remote_fn if remote_fn is not None else _remote_gate0_parity
+    ledger = BudgetLedger(Path(budget_file), experiment_id=DEFAULT_EXPERIMENT_ID)
     result_box: dict[str, dict[str, Any]] = {}
 
     def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
         payload = _invoke_remote(
-            target,
+            _remote_gate0_parity,
             timeout_s,
             {"run_id": dispatched_id, "model_path": model_path, "stage": stage},
         )
@@ -746,35 +767,33 @@ def _run_gate0_parity_local(  # noqa: PLR0913 - local controller entrypoint para
     result = result_box[run_id]
     _atomic_write_json(Path(artifacts_dir) / f"{run_id}.json", result)
     parity = result["parity"]
-    GateLedger(Path(gates_path)).record_pass(
+    GateLedger(Path(gates_file)).record_pass(
         "gate_0_stack_parity",
         evidence=f"max_abs_diff={parity['max_abs_diff']} dtype={parity['dtype_name']}",
     )
     return result
 
 
-def _run_stage1a_regen_local(  # noqa: PLR0913 - local controller entrypoint parameters
-    *,
-    prompts_jsonl_path: str,
-    journal_path: str,
-    budget_path: str = "artifacts/budget.json",
+def run_stage1a_regen(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+    prompts_jsonl_path: str = f"{EXPERIMENT_MOUNT_PATH}/prompts/openperfectblend.jsonl",
+    journal_path: str = f"{EXPERIMENT_MOUNT_PATH}/regen/journal.jsonl",
+    budget_file: str = "artifacts/budget.json",
     artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
     run_id: str = "stage1a_regen",
     estimated_usd: float = 50.0,
     model_path: str = DEFAULT_TARGET_MODEL_PATH,
     dataset_revision: str = DEFAULT_DATASET_REVISION,
     max_attempts: int = 50,
-    max_accounted_output_tokens: int = 500_000,
-    remote_fn: Callable[..., dict[str, Any]] | None = None,
+    max_output_tokens: int = 500_000,
+    long_context_quota_pct: float = 0.0,
 ) -> dict[str, Any]:
     """Local controller: reserve budget, run remote Stage 1a regen, commit ledger & metrics."""
-    ledger = BudgetLedger(Path(budget_path), experiment_id=DEFAULT_EXPERIMENT_ID)
-    target = remote_fn if remote_fn is not None else _remote_stage1a_regen
+    ledger = BudgetLedger(Path(budget_file), experiment_id=DEFAULT_EXPERIMENT_ID)
     result_box: dict[str, dict[str, Any]] = {}
 
     def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
         payload = _invoke_remote(
-            target,
+            _remote_stage1a_regen,
             timeout_s,
             {
                 "prompts_jsonl_path": prompts_jsonl_path,
@@ -783,7 +802,8 @@ def _run_stage1a_regen_local(  # noqa: PLR0913 - local controller entrypoint par
                 "model_path": model_path,
                 "dataset_revision": dataset_revision,
                 "max_attempts": max_attempts,
-                "max_accounted_output_tokens": max_accounted_output_tokens,
+                "max_output_tokens": max_output_tokens,
+                "long_context_quota_pct": long_context_quota_pct,
             },
         )
         result_box[dispatched_id] = payload
@@ -795,37 +815,36 @@ def _run_stage1a_regen_local(  # noqa: PLR0913 - local controller entrypoint par
     return result
 
 
-def _run_stage1b_capture_local(  # noqa: PLR0913 - local controller entrypoint parameters
-    *,
-    journal_path: str,
-    cache_dir: str,
+def run_stage1b_capture(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+    journal_path: str = f"{EXPERIMENT_MOUNT_PATH}/regen/journal.jsonl",
+    cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",
     tier: str = "a",
-    smoke: bool = False,
-    candidate_c_path: str | None = None,
-    budget_path: str = "artifacts/budget.json",
-    gates_path: str = "artifacts/gates.json",
+    smoke: bool = False,  # noqa: FBT001, FBT002 - Modal CLI flag
+    target_positions: int | None = None,
+    candidate_c: str | None = None,
+    budget_file: str = "artifacts/budget.json",
+    gates_file: str = "artifacts/gates.json",
     artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
     run_id: str = "stage1b_capture",
     estimated_usd: float = 40.0,
     model_path: str = DEFAULT_TARGET_MODEL_PATH,
     target_revision: str = DEFAULT_MODEL_REVISION,
-    remote_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Local controller: reserve budget, run remote Stage 1b capture, commit ledger & gate."""
-    ledger = BudgetLedger(Path(budget_path), experiment_id=DEFAULT_EXPERIMENT_ID)
-    target = remote_fn if remote_fn is not None else _remote_stage1b_capture
+    ledger = BudgetLedger(Path(budget_file), experiment_id=DEFAULT_EXPERIMENT_ID)
     result_box: dict[str, dict[str, Any]] = {}
 
     def _dispatch(dispatched_id: str, timeout_s: int) -> RunReceipt:
         payload = _invoke_remote(
-            target,
+            _remote_stage1b_capture,
             timeout_s,
             {
                 "journal_path": journal_path,
                 "cache_dir": cache_dir,
                 "tier": tier,
                 "smoke": smoke,
-                "candidate_c_path": candidate_c_path,
+                "target_positions": target_positions,
+                "candidate_c": candidate_c,
                 "run_id": dispatched_id,
                 "model_path": model_path,
                 "target_revision": target_revision,
@@ -838,7 +857,7 @@ def _run_stage1b_capture_local(  # noqa: PLR0913 - local controller entrypoint p
     result = result_box[run_id]
     _atomic_write_json(Path(artifacts_dir) / f"{run_id}.json", result)
     if tier == "a" and smoke:
-        GateLedger(Path(gates_path)).record_pass(
+        GateLedger(Path(gates_file)).record_pass(
             "gate_1_100k_smoke",
             evidence=f"captured_tokens={result['captured_tokens']} cache_dir={cache_dir}",
         )
@@ -851,9 +870,6 @@ app: Any | None = None
 _remote_gate0_parity: Any
 _remote_stage1a_regen: Any
 _remote_stage1b_capture: Any
-run_gate0_parity: Any
-run_stage1a_regen: Any
-run_stage1b_capture: Any
 
 if _MODAL is not None:
     app = _MODAL.App(APP_NAME)
@@ -881,16 +897,13 @@ if _MODAL is not None:
         volumes=_VOLUMES,
         timeout=7200,
     )(_execute_stage1b_capture)
-    run_gate0_parity = app.local_entrypoint()(_run_gate0_parity_local)
-    run_stage1a_regen = app.local_entrypoint()(_run_stage1a_regen_local)
-    run_stage1b_capture = app.local_entrypoint()(_run_stage1b_capture_local)
+    run_gate0_parity = app.local_entrypoint(name="run_gate0_parity")(run_gate0_parity)
+    run_stage1a_regen = app.local_entrypoint(name="run_stage1a_regen")(run_stage1a_regen)
+    run_stage1b_capture = app.local_entrypoint(name="run_stage1b_capture")(run_stage1b_capture)
 else:
     _remote_gate0_parity = _execute_gate0_parity
     _remote_stage1a_regen = _execute_stage1a_regen
     _remote_stage1b_capture = _execute_stage1b_capture
-    run_gate0_parity = _run_gate0_parity_local
-    run_stage1a_regen = _run_stage1a_regen_local
-    run_stage1b_capture = _run_stage1b_capture_local
 
 
 __all__ = [
