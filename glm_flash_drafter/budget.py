@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import asdict, dataclass
@@ -111,10 +112,24 @@ class BudgetSummary:
         return asdict(self)
 
 
+def _require_finite_positive(value: float, name: str) -> None:
+    """Validate that ``value`` is a finite number strictly greater than zero."""
+    if not math.isfinite(value) or value <= 0.0:
+        message = f"{name} must be a finite positive number; got {value}."
+        raise ValueError(message)
+
+
+def _require_finite_non_negative(value: float, name: str) -> None:
+    """Validate that ``value`` is a finite number greater than or equal to zero."""
+    if not math.isfinite(value) or value < 0.0:
+        message = f"{name} must be a finite non-negative number; got {value}."
+        raise ValueError(message)
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically write JSON to ``path`` via a same-directory temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
@@ -139,9 +154,7 @@ def _lookup_topology(stage: str) -> StageTopology:
 
 def _timeout_seconds_for_estimate(stage: str, estimated_usd: float) -> int:
     """Compute a positive container timeout bounded by the reserved GPU budget."""
-    if estimated_usd <= 0.0:
-        message = f"Reservation estimate must be positive; got {estimated_usd}."
-        raise ValueError(message)
+    _require_finite_positive(estimated_usd, "estimated_usd")
     topology = _lookup_topology(stage)
     timeout_s = int(estimated_usd / topology.hourly_rate_usd * SECONDS_PER_HOUR)
     if timeout_s < 1:
@@ -165,12 +178,12 @@ def compute_run_cost_usd(
         ram_gib: Non-negative RAM allocation in GiB billed alongside GPUs.
 
     Raises:
-        ValueError: ``stage`` is unknown or any numeric input is negative.
+        ValueError: ``stage`` is unknown or any numeric input is negative or non-finite.
     """
     topology = _lookup_topology(stage)
-    if elapsed_seconds < 0.0 or cpu_cores < 0 or ram_gib < 0.0:
-        message = "elapsed_seconds, cpu_cores, and ram_gib must be non-negative."
-        raise ValueError(message)
+    _require_finite_non_negative(elapsed_seconds, "elapsed_seconds")
+    _require_finite_non_negative(cpu_cores, "cpu_cores")
+    _require_finite_non_negative(ram_gib, "ram_gib")
     hours = elapsed_seconds / SECONDS_PER_HOUR
     hourly_total = (
         topology.hourly_rate_usd
@@ -182,9 +195,7 @@ def compute_run_cost_usd(
 
 def estimate_storage_monthly_usd(volume_gib: float) -> float:
     """Estimate monthly Modal Volume v2 storage cost in USD for ``volume_gib``."""
-    if volume_gib < 0.0:
-        message = f"volume_gib must be non-negative; got {volume_gib}."
-        raise ValueError(message)
+    _require_finite_non_negative(volume_gib, "volume_gib")
     return volume_gib * VOLUME_V2_MONTHLY_RATE_PER_GIB_USD
 
 
@@ -215,9 +226,7 @@ class BudgetLedger:
                 raise ValueError(message)
             self._state: dict[str, Any] = data
         else:
-            if initial_cap_usd <= 0.0:
-                message = f"initial_cap_usd must be positive; got {initial_cap_usd}."
-                raise ValueError(message)
+            _require_finite_positive(initial_cap_usd, "initial_cap_usd")
             self._state = {
                 "experiment_id": experiment_id,
                 "cap_usd": float(initial_cap_usd),
@@ -244,15 +253,30 @@ class BudgetLedger:
         reservations: dict[str, dict[str, Any]] = self._state["reservations"]
         return float(sum(float(item["estimated_usd"]) for item in reservations.values()))
 
+    def _completed_run_ids(self) -> set[str]:
+        completed: list[dict[str, Any]] = self._state["completed_runs"]
+        return {str(item["run_id"]) for item in completed}
+
+    def _assert_run_id_available(self, run_id: str) -> None:
+        reservations: dict[str, dict[str, Any]] = self._state["reservations"]
+        if run_id in reservations:
+            message = f"Run {run_id!r} is already reserved."
+            raise ValueError(message)
+        if run_id in self._completed_run_ids():
+            message = f"Run {run_id!r} has already been completed."
+            raise ValueError(message)
+
     def _assert_within_cap(self, additional_usd: float) -> None:
         cap_usd = float(self._state["cap_usd"])
         spent_usd = float(self._state["spent_usd"])
+        storage_usd = estimate_storage_monthly_usd(float(self._state["storage_gib"]))
         reserved_usd = self._reserved_total()
-        projected = spent_usd + reserved_usd + additional_usd
+        projected = spent_usd + storage_usd + reserved_usd + additional_usd
         if projected > cap_usd:
             message = (
                 f"Reservation of ${additional_usd:.2f} would bring projected spend to "
-                f"${projected:.2f}, exceeding cap of ${cap_usd:.2f}."
+                f"${projected:.2f} (including ${storage_usd:.2f} monthly storage), "
+                f"exceeding cap of ${cap_usd:.2f}."
             )
             raise BudgetCapExceededError(message)
 
@@ -279,11 +303,9 @@ class BudgetLedger:
         """
         self._assert_experiment(experiment_id)
         timeout_s = _timeout_seconds_for_estimate(stage, estimated_usd)
-        reservations: dict[str, dict[str, Any]] = self._state["reservations"]
-        if run_id in reservations:
-            message = f"Run {run_id!r} is already reserved."
-            raise ValueError(message)
+        self._assert_run_id_available(run_id)
         self._assert_within_cap(estimated_usd)
+        reservations: dict[str, dict[str, Any]] = self._state["reservations"]
         reservations[run_id] = {
             "stage": stage,
             "estimated_usd": float(estimated_usd),
@@ -325,13 +347,11 @@ class BudgetLedger:
             message = "reserve_wave received duplicate run_ids."
             raise ValueError(message)
         timeout_s = _timeout_seconds_for_estimate(stage, estimated_usd_per_run)
-        reservations: dict[str, dict[str, Any]] = self._state["reservations"]
         for run_id in run_ids:
-            if run_id in reservations:
-                message = f"Run {run_id!r} is already reserved."
-                raise ValueError(message)
+            self._assert_run_id_available(run_id)
         total_estimated = estimated_usd_per_run * len(run_ids)
         self._assert_within_cap(total_estimated)
+        reservations: dict[str, dict[str, Any]] = self._state["reservations"]
         now = datetime.now(UTC).isoformat()
         for run_id in run_ids:
             reservations[run_id] = {
@@ -356,24 +376,32 @@ class BudgetLedger:
         """Release ``run_id``'s reservation and record actual billed costs.
 
         Args:
-            run_id: Run identifier being reconciled.
+            run_id: Reserved run identifier being reconciled.
             elapsed_seconds: Actual container runtime in seconds.
             gpu_usd: Actual GPU spend in USD.
             cpu_ram_usd: Actual CPU and RAM spend in USD.
-            storage_gib: Current Volume v2 footprint in GiB.
+            storage_gib: Incremental Volume v2 footprint in GiB added by this run.
             experiment_id: Must match the ledger's ``experiment_id``.
 
         Raises:
-            ValueError: Unrelated experiment ID or negative cost/duration values.
+            ValueError: Unrelated experiment ID, unreserved or already-recorded
+                ``run_id``, or negative/non-finite cost or duration values.
         """
         self._assert_experiment(experiment_id)
-        if elapsed_seconds < 0.0 or gpu_usd < 0.0 or cpu_ram_usd < 0.0 or storage_gib < 0.0:
-            message = "elapsed_seconds, gpu_usd, cpu_ram_usd, and storage_gib must be non-negative."
+        _require_finite_non_negative(elapsed_seconds, "elapsed_seconds")
+        _require_finite_non_negative(gpu_usd, "gpu_usd")
+        _require_finite_non_negative(cpu_ram_usd, "cpu_ram_usd")
+        _require_finite_non_negative(storage_gib, "storage_gib")
+        if run_id in self._completed_run_ids():
+            message = f"Run {run_id!r} has already been recorded."
             raise ValueError(message)
         reservations: dict[str, dict[str, Any]] = self._state["reservations"]
-        reservations.pop(run_id, None)
+        if run_id not in reservations:
+            message = f"Run {run_id!r} has no active reservation."
+            raise ValueError(message)
+        reservations.pop(run_id)
         self._state["spent_usd"] = float(self._state["spent_usd"]) + gpu_usd + cpu_ram_usd
-        self._state["storage_gib"] = float(storage_gib)
+        self._state["storage_gib"] = float(self._state["storage_gib"]) + float(storage_gib)
         self._state["completed_runs"].append(
             {
                 "run_id": run_id,
@@ -388,6 +416,7 @@ class BudgetLedger:
 
     def approve_cap_increase(self, new_cap_usd: float, *, reason: str) -> None:
         """Raise the experiment budget cap and log the approval reason."""
+        _require_finite_positive(new_cap_usd, "new_cap_usd")
         current_cap = float(self._state["cap_usd"])
         if new_cap_usd <= current_cap:
             message = (
@@ -415,14 +444,15 @@ class BudgetLedger:
         spent_usd = float(self._state["spent_usd"])
         reserved_usd = self._reserved_total()
         storage_gib = float(self._state["storage_gib"])
+        storage_monthly_usd = estimate_storage_monthly_usd(storage_gib)
         return BudgetSummary(
             experiment_id=self.experiment_id,
             cap_usd=cap_usd,
             spent_usd=spent_usd,
             reserved_usd=reserved_usd,
-            remaining_usd=cap_usd - spent_usd - reserved_usd,
+            remaining_usd=cap_usd - spent_usd - storage_monthly_usd - reserved_usd,
             storage_gib=storage_gib,
-            estimated_storage_monthly_usd=estimate_storage_monthly_usd(storage_gib),
+            estimated_storage_monthly_usd=storage_monthly_usd,
             active_reservations=len(self._state["reservations"]),
             completed_runs=len(self._state["completed_runs"]),
         )

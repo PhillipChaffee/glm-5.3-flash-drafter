@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from glm_flash_drafter.budget import BudgetLedger, GateLedger
+from glm_flash_drafter.budget import DEFAULT_EXPERIMENT_ID, BudgetLedger, GateLedger
 from glm_flash_drafter.references import verify_references
 
 if TYPE_CHECKING:
@@ -32,6 +32,11 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Path to the experiment budget ledger JSON file.",
     )
+    budget_parser.add_argument(
+        "--experiment-id",
+        default=DEFAULT_EXPERIMENT_ID,
+        help="Expected experiment ID tracked by the budget ledger.",
+    )
     gate_parser = subparsers.add_parser(
         "gate-status",
         help="Print JSON status for the ordered spend gates.",
@@ -53,13 +58,17 @@ def _run_verify_references() -> int:
     return 0
 
 
-def _run_budget_status(budget_file: Path) -> int:
+def _run_budget_status(budget_file: Path, experiment_id: str) -> int:
     if not budget_file.is_file():
         message = f"Budget ledger not found: {budget_file}"
         raise SystemExit(message)
-    raw = json.loads(budget_file.read_text(encoding="utf-8"))
-    ledger = BudgetLedger(budget_file, experiment_id=str(raw["experiment_id"]))
-    print(json.dumps(ledger.summary().to_dict(), indent=2, sort_keys=True))
+    try:
+        ledger = BudgetLedger(budget_file, experiment_id=experiment_id)
+        payload = ledger.summary().to_dict()
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        message = f"Invalid budget ledger {budget_file}: {exc}"
+        raise SystemExit(message) from exc
+    print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
 
 
@@ -75,7 +84,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in (None, "verify-references"):
         return _run_verify_references()
     if args.command == "budget-status":
-        return _run_budget_status(args.budget_file)
+        return _run_budget_status(args.budget_file, args.experiment_id)
     return _run_gate_status(args.gates_file)
 
 
