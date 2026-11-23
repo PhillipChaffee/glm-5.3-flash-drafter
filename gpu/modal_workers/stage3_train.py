@@ -14,19 +14,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 from glm_flash_drafter import budget as _budget
 from glm_flash_drafter import drafter as _drafter
-from glm_flash_drafter import features as _features
 from glm_flash_drafter import objectives as _objectives
 from glm_flash_drafter import offline_eval as _offline
 from glm_flash_drafter import trainer as _trainer
-from glm_flash_drafter.drafter import GlmDrafterConfig, PreFcSlotNorm, build_glm_dspark_drafter
+from glm_flash_drafter.drafter import GlmDrafterConfig, build_glm_dspark_drafter
 from glm_flash_drafter.feature_cache import CachedSampleView, FeatureCacheReader
-from glm_flash_drafter.features import (
-    CANONICAL_ARMS,
-    HIDDEN_SIZE,
-    FeatureSet,
-    FeatureSlot,
-    StreamMode,
-)
+from glm_flash_drafter.features import HIDDEN_SIZE, FeatureSet
 from glm_flash_drafter.target_adapter import load_frozen_target_tensors
 from gpu.modal_workers import common as _common
 from gpu.modal_workers.common import (
@@ -37,6 +30,14 @@ from gpu.modal_workers.common import (
     execute_budgeted_wave,
     modal_gpu_spec,
 )
+from gpu.modal_workers.stage3_specs import (
+    deserialize_feature_set,
+    load_candidate_c_feature_set,
+    resolve_stage3_arms,
+    serialize_feature_set,
+)
+from gpu.modal_workers.stage3_specs import parse_pre_fc_norm as _parse_pre_fc_norm
+from gpu.modal_workers.stage3_specs import resolve_single_arm as _resolve_single_arm
 
 if TYPE_CHECKING:
     import types
@@ -52,10 +53,6 @@ RANKINGS_FILENAME = "stage3_arm_rankings.json"
 FINALISTS_FILENAME = "top2_finalists.json"
 
 _BYTES_PER_GIB = 1024.0**3
-_VALID_STREAM_MODES = frozenset(
-    {"raw_mean", "stream_0", "stream_1", "stream_2", "stream_3", "concat4"}
-)
-_VALID_PRE_FC_NORMS: dict[str, PreFcSlotNorm] = {"none": "none", "per_slot_rms": "per_slot_rms"}
 
 
 @dataclass(frozen=True)
@@ -84,79 +81,6 @@ class _TrainLoopState:
     cursor_idx: int
     block_idx: int = 0
     final_loss: float = 0.0
-
-
-def serialize_feature_set(feature_set: FeatureSet) -> list[dict[str, Any]]:
-    """Serialize a ``FeatureSet`` into JSON-safe slot dictionaries for remote workers."""
-    return [
-        {
-            "decoder_index": slot.decoder_index,
-            "stream_mode": slot.stream_mode,
-            "normalization": slot.normalization,
-        }
-        for slot in feature_set.slots
-    ]
-
-
-def deserialize_feature_set(
-    arm_name: str, serialized_slots: Sequence[Mapping[str, Any]]
-) -> FeatureSet:
-    """Reconstruct a validated ``FeatureSet`` from serialized slot dictionaries."""
-    if not serialized_slots:
-        message = f"Serialized slots for arm {arm_name!r} must be non-empty."
-        raise ValueError(message)
-    slots: list[FeatureSlot] = []
-    for entry in serialized_slots:
-        mode_key = str(entry["stream_mode"])
-        if mode_key not in _VALID_STREAM_MODES:
-            message = f"Unsupported stream_mode {mode_key!r} for arm {arm_name!r}."
-            raise ValueError(message)
-        slots.append(
-            FeatureSlot(
-                int(entry["decoder_index"]),
-                cast("StreamMode", mode_key),
-                str(entry.get("normalization", "none")),
-            )
-        )
-    return FeatureSet(name=arm_name, slots=tuple(slots))
-
-
-def load_candidate_c_feature_set(candidate_c_path: Path) -> FeatureSet:
-    """Load Candidate C's ``FeatureSet`` locally from a JSON manifest file."""
-    raw = json.loads(candidate_c_path.read_text(encoding="utf-8"))
-    arm_name = str(raw.get("name", "C")) if isinstance(raw, dict) else "C"
-    entries = raw.get("slots") if isinstance(raw, dict) else raw
-    if not isinstance(entries, list) or not entries:
-        message = f"Expected non-empty slot list in {candidate_c_path}."
-        raise ValueError(message)
-    return deserialize_feature_set(arm_name, entries)
-
-
-def resolve_stage3_arms(candidate_c_path: Path | None = None) -> tuple[FeatureSet, ...]:
-    """Return the deduplicated Stage 3 arm suite including optional Candidate C."""
-    arms = list(CANONICAL_ARMS.values())
-    if candidate_c_path is not None:
-        arms.append(load_candidate_c_feature_set(candidate_c_path))
-    return _features.deduplicate_arms(arms)
-
-
-def _resolve_single_arm(arm_name: str, candidate_c: str | None) -> FeatureSet:
-    if arm_name in CANONICAL_ARMS:
-        return CANONICAL_ARMS[arm_name]
-    if (
-        candidate_c is not None
-        and (cand := load_candidate_c_feature_set(Path(candidate_c))).name == arm_name
-    ):
-        return cand
-    message = f"Unknown arm {arm_name!r}; expected one of {sorted(CANONICAL_ARMS)} or Candidate C."
-    raise ValueError(message)
-
-
-def _parse_pre_fc_norm(value: str) -> PreFcSlotNorm:
-    if value not in _VALID_PRE_FC_NORMS:
-        message = f"pre_fc_slot_norm must be one of {sorted(_VALID_PRE_FC_NORMS)}, got {value!r}."
-        raise ValueError(message)
-    return _VALID_PRE_FC_NORMS[value]
 
 
 def _try_import_modal() -> types.ModuleType | None:
@@ -540,7 +464,75 @@ def _run_optimizer_step(
     return mean_loss
 
 
-def _run_training_samples(  # noqa: PLR0913 - bundles training loop state and dependencies
+@dataclass
+class _TrainingStepContext:
+    runtime: _WorkerRuntime
+    optimizer: object
+    train_cfg: _trainer.TrainingRunConfig
+    checkpoint_dir: Path
+    state: _TrainLoopState
+    width_units: int
+    step_block_limit: int
+
+
+def _advance_block_cursor(
+    state: _TrainLoopState,
+    sample_idx: int,
+    b_idx: int,
+    total_blocks: int,
+) -> None:
+    if b_idx + 1 >= total_blocks:
+        state.cursor_idx = sample_idx + 1
+        state.block_idx = 0
+        return
+    state.cursor_idx = sample_idx
+    state.block_idx = b_idx + 1
+
+
+def _apply_pending_step(
+    ctx: _TrainingStepContext,
+    pending: list[tuple[CachedSampleView, _AnchorBlock]],
+    *,
+    checkpoint: bool,
+) -> None:
+    ctx.state.final_loss = _run_optimizer_step(
+        ctx.runtime, ctx.optimizer, pending, ctx.width_units, ctx.train_cfg.max_grad_norm
+    )
+    pending.clear()
+    ctx.state.step += 1
+    if checkpoint and ctx.state.step % ctx.train_cfg.checkpoint_every_steps == 0:
+        _save_training_checkpoint(
+            ctx.runtime, ctx.optimizer, ctx.checkpoint_dir, ctx.train_cfg, ctx.state
+        )
+
+
+def _consume_sample_blocks(
+    ctx: _TrainingStepContext,
+    sample_idx: int,
+    sample: CachedSampleView,
+    pending: list[tuple[CachedSampleView, _AnchorBlock]],
+) -> bool:
+    blocks = _extract_anchor_blocks(sample)
+    start_b = ctx.state.block_idx if sample_idx == ctx.state.cursor_idx else 0
+    ctx.state.block_idx = 0
+    for b_idx in range(start_b, len(blocks)):
+        block = blocks[b_idx]
+        valid_count = int(sum(block.valid_mask))
+        if valid_count == 0:
+            continue
+        pending.append((sample, block))
+        ctx.state.tokens_seen += valid_count
+        _advance_block_cursor(ctx.state, sample_idx, b_idx, len(blocks))
+        reached_limit = ctx.state.tokens_seen >= ctx.train_cfg.total_tokens
+        if len(pending) >= ctx.step_block_limit or reached_limit:
+            _apply_pending_step(ctx, pending, checkpoint=True)
+            if reached_limit:
+                return True
+    ctx.state.cursor_idx, ctx.state.block_idx = sample_idx + 1, 0
+    return False
+
+
+def _run_training_samples(  # noqa: PLR0913, PLR0917 - bundles training loop state and dependencies
     runtime: _WorkerRuntime,
     optimizer: object,
     sample_stream: Iterator[tuple[int, CachedSampleView]],
@@ -549,8 +541,15 @@ def _run_training_samples(  # noqa: PLR0913 - bundles training loop state and de
     state: _TrainLoopState,
 ) -> int:
     cast("Any", runtime.drafter).train()
-    width_units = train_cfg.feature_set.total_width_units
-    step_block_limit = train_cfg.batch_size * train_cfg.grad_accum_steps
+    ctx = _TrainingStepContext(
+        runtime=runtime,
+        optimizer=optimizer,
+        train_cfg=train_cfg,
+        checkpoint_dir=checkpoint_dir,
+        state=state,
+        width_units=train_cfg.feature_set.total_width_units,
+        step_block_limit=train_cfg.batch_size * train_cfg.grad_accum_steps,
+    )
     pending: list[tuple[CachedSampleView, _AnchorBlock]] = []
     seen_samples = 0
 
@@ -558,38 +557,11 @@ def _run_training_samples(  # noqa: PLR0913 - bundles training loop state and de
         seen_samples += 1
         if state.tokens_seen >= train_cfg.total_tokens:
             break
-        blocks = _extract_anchor_blocks(sample)
-        start_b = state.block_idx if sample_idx == state.cursor_idx else 0
-        state.block_idx = 0
-        for b_idx in range(start_b, len(blocks)):
-            block = blocks[b_idx]
-            valid_count = int(sum(block.valid_mask))
-            if valid_count == 0:
-                continue
-            pending.append((sample, block))
-            state.tokens_seen += valid_count
-            next_sample = sample_idx + 1 if b_idx + 1 >= len(blocks) else sample_idx
-            next_block = 0 if b_idx + 1 >= len(blocks) else b_idx + 1
-            state.cursor_idx, state.block_idx = next_sample, next_block
-            if len(pending) >= step_block_limit or state.tokens_seen >= train_cfg.total_tokens:
-                state.final_loss = _run_optimizer_step(
-                    runtime, optimizer, pending, width_units, train_cfg.max_grad_norm
-                )
-                pending.clear()
-                state.step += 1
-                if state.step % train_cfg.checkpoint_every_steps == 0:
-                    _save_training_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg, state)
-                if state.tokens_seen >= train_cfg.total_tokens:
-                    break
-        if state.tokens_seen >= train_cfg.total_tokens:
+        if _consume_sample_blocks(ctx, sample_idx, sample, pending):
             break
-        state.cursor_idx, state.block_idx = sample_idx + 1, 0
 
     if pending:
-        state.final_loss = _run_optimizer_step(
-            runtime, optimizer, pending, width_units, train_cfg.max_grad_norm
-        )
-        state.step += 1
+        _apply_pending_step(ctx, pending, checkpoint=False)
     return seen_samples
 
 
@@ -816,7 +788,7 @@ def _verify_wave_shared_init(results_by_arm: Mapping[str, dict[str, Any]]) -> No
         )
 
 
-def run_stage3_arm(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_stage3_arm(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     arm: str = "H",
     verify_resume: bool = False,  # noqa: FBT001, FBT002 - Modal CLI flag
     candidate_c: str | None = None,
@@ -884,7 +856,21 @@ def run_stage3_arm(  # noqa: PLR0913 - Modal CLI local entrypoint flags
     return result
 
 
-def run_stage3_parallel_arms(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def _load_init_check_map(
+    results_by_arm: dict[str, dict[str, Any]],
+    excluded: set[str],
+    artifacts_root: Path,
+    run_prefix: str,
+) -> dict[str, dict[str, Any]]:
+    init_check_map = dict(results_by_arm)
+    for skipped_name in sorted(excluded):
+        prior_path = artifacts_root / f"{run_prefix}_{skipped_name}.json"
+        if prior_path.is_file():
+            init_check_map[skipped_name] = json.loads(prior_path.read_text(encoding="utf-8"))
+    return init_check_map
+
+
+def run_stage3_parallel_arms(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     candidate_c: str | None = None,
     skip_arms: str = "H",
     cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",
@@ -949,11 +935,7 @@ def run_stage3_parallel_arms(  # noqa: PLR0913 - Modal CLI local entrypoint flag
 
     execute_budgeted_wave(ledger, stage, run_specs, _dispatch, max_workers=max_workers)
     artifacts_root = Path(artifacts_dir)
-    init_check_map = dict(results_by_arm)
-    for skipped_name in sorted(excluded):
-        prior_path = artifacts_root / f"{run_prefix}_{skipped_name}.json"
-        if prior_path.is_file():
-            init_check_map[skipped_name] = json.loads(prior_path.read_text(encoding="utf-8"))
+    init_check_map = _load_init_check_map(results_by_arm, excluded, artifacts_root, run_prefix)
     _verify_wave_shared_init(init_check_map)
     for arm in target_arms:
         _atomic_write_json(
@@ -969,7 +951,7 @@ def run_stage3_parallel_arms(  # noqa: PLR0913 - Modal CLI local entrypoint flag
     return summary
 
 
-def run_stage3_parallel_offline_eval(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_stage3_parallel_offline_eval(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     candidate_c: str | None = None,
     out_dir: str = DEFAULT_EVAL_OUT_DIR,
     cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",

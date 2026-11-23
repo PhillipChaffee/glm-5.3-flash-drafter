@@ -345,14 +345,33 @@ class _AsyncCacheWriter:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def _next_sample(self) -> _QueuedSample | None:
+        with self._condition:
+            while not self._pending and not self._closed:
+                self._condition.wait()
+            if not self._pending and self._closed:
+                return None
+            return self._pending.popleft()
+
+    def _record_failure(self, sample: _QueuedSample, exc: BaseException) -> None:
+        with self._condition:
+            self._in_flight_count -= 1
+            if sample.is_oversized:
+                self._oversized_in_flight = False
+            self._error = exc
+            self._condition.notify_all()
+
+    def _complete_sample(self, sample: _QueuedSample) -> None:
+        with self._condition:
+            for _ in range(sample.queue_chunks):
+                self._byte_queue.pop()
+            self._in_flight_count -= 1
+            if sample.is_oversized:
+                self._oversized_in_flight = False
+            self._condition.notify_all()
+
     def _run(self) -> None:
-        while True:
-            with self._condition:
-                while not self._pending and not self._closed:
-                    self._condition.wait()
-                if not self._pending and self._closed:
-                    return
-                sample = self._pending.popleft()
+        while (sample := self._next_sample()) is not None:
             try:
                 self._writer.write_sample(
                     record_id=sample.record_id,
@@ -365,20 +384,9 @@ class _AsyncCacheWriter:
                     teacher_bytes=sample.teacher_bytes,
                 )
             except BaseException as exc:  # noqa: BLE001 - propagate worker failure to producer
-                with self._condition:
-                    self._in_flight_count -= 1
-                    if sample.is_oversized:
-                        self._oversized_in_flight = False
-                    self._error = exc
-                    self._condition.notify_all()
+                self._record_failure(sample, exc)
                 return
-            with self._condition:
-                for _ in range(sample.queue_chunks):
-                    self._byte_queue.pop()
-                self._in_flight_count -= 1
-                if sample.is_oversized:
-                    self._oversized_in_flight = False
-                self._condition.notify_all()
+            self._complete_sample(sample)
 
     def _should_wait(self, sample_bytes: int, *, is_oversized: bool) -> bool:
         if self._error is not None:
@@ -522,6 +530,70 @@ def _reserve_next_attempt(journal: RegenerationJournal, turn_id: str) -> tuple[s
         raise
 
 
+def _flush_regen_batch(
+    llm: object,
+    sampling_params: object,
+    pending_batch: list[tuple[str, int, list[int]]],
+    journal: RegenerationJournal,
+) -> int:
+    if not pending_batch:
+        return 0
+    outputs = cast("Any", llm).generate(
+        prompts=[{"prompt_token_ids": p_ids} for _, _, p_ids in pending_batch],
+        sampling_params=sampling_params,
+    )
+    committed = 0
+    for (b_turn_id, b_attempt, b_prompt_ids), out in zip(
+        pending_batch,
+        outputs,
+        strict=True,
+    ):
+        completion = out.outputs[0]
+        raw_prompt = strip_padding_by_length(out.prompt_token_ids, len(b_prompt_ids))
+        raw_completion = strip_padding_by_length(
+            completion.token_ids,
+            len(completion.token_ids),
+        )
+        record = TurnAttemptRecord(
+            turn_id=b_turn_id,
+            attempt_index=b_attempt,
+            prompt_token_ids=raw_prompt,
+            completion_token_ids=raw_completion,
+            prompt_len=len(raw_prompt),
+            completion_len=len(raw_completion),
+            finish_reason=str(completion.finish_reason),
+            stop_token_id=int(completion.stop_reason)
+            if isinstance(completion.stop_reason, int)
+            else None,
+            accounted_output_tokens=len(raw_completion),
+        )
+        journal.commit_attempt(record)
+        committed += 1
+    pending_batch.clear()
+    return committed
+
+
+def _maybe_commit_regen_volume(flushed: int, committed_in_run: int, commit_interval: int) -> None:
+    if flushed > 0 and commit_interval > 0 and committed_in_run % commit_interval == 0:
+        _commit_volume(_EXPERIMENT_VOLUME)
+
+
+def _next_regen_prompt_item(
+    entry: dict[str, Any],
+    journal: RegenerationJournal,
+) -> tuple[str, tuple[str, int, list[int]] | None]:
+    turn_id = str(entry["turn_id"])
+    if turn_id in journal.accepted_turn_ids():
+        return "skip", None
+    status, attempt_index = _reserve_next_attempt(journal, turn_id)
+    if status == "stop":
+        return "stop", None
+    if status == "skip" or attempt_index is None:
+        return "skip", None
+    prompt_token_ids = [int(tok) for tok in entry["prompt_token_ids"]]
+    return "ok", (turn_id, attempt_index, prompt_token_ids)
+
+
 def _execute_stage1a_regen(  # noqa: PLR0913 - remote GPU worker configuration surface
     *,
     prompts_jsonl_path: str,
@@ -567,61 +639,23 @@ def _execute_stage1a_regen(  # noqa: PLR0913 - remote GPU worker configuration s
     batch_size = 16
     pending_batch: list[tuple[str, int, list[int]]] = []
 
-    def _flush_regen_batch() -> None:
-        nonlocal committed_in_run
-        if not pending_batch:
-            return
-        outputs = llm.generate(
-            prompts=[{"prompt_token_ids": p_ids} for _, _, p_ids in pending_batch],
-            sampling_params=sampling_params,
-        )
-        for (b_turn_id, b_attempt, b_prompt_ids), out in zip(
-            pending_batch,
-            outputs,
-            strict=True,
-        ):
-            completion = out.outputs[0]
-            raw_prompt = strip_padding_by_length(out.prompt_token_ids, len(b_prompt_ids))
-            raw_completion = strip_padding_by_length(
-                completion.token_ids,
-                len(completion.token_ids),
-            )
-            record = TurnAttemptRecord(
-                turn_id=b_turn_id,
-                attempt_index=b_attempt,
-                prompt_token_ids=raw_prompt,
-                completion_token_ids=raw_completion,
-                prompt_len=len(raw_prompt),
-                completion_len=len(raw_completion),
-                finish_reason=str(completion.finish_reason),
-                stop_token_id=int(completion.stop_reason)
-                if isinstance(completion.stop_reason, int)
-                else None,
-                accounted_output_tokens=len(raw_completion),
-            )
-            journal.commit_attempt(record)
-            committed_in_run += 1
-        pending_batch.clear()
-        if commit_interval > 0 and committed_in_run % commit_interval == 0:
-            _commit_volume(_EXPERIMENT_VOLUME)
-
     try:
         for entry in _iter_prompt_records(Path(prompts_jsonl_path)):
-            turn_id = str(entry["turn_id"])
-            if turn_id in journal.accepted_turn_ids():
-                continue
-            status, attempt_index = _reserve_next_attempt(journal, turn_id)
+            status, item = _next_regen_prompt_item(entry, journal)
             if status == "stop":
                 break
-            if status == "skip" or attempt_index is None:
+            if item is None:
                 continue
-            prompt_token_ids = [int(tok) for tok in entry["prompt_token_ids"]]
-            pending_batch.append((turn_id, attempt_index, prompt_token_ids))
+            pending_batch.append(item)
             if len(pending_batch) >= batch_size:
-                _flush_regen_batch()
+                flushed = _flush_regen_batch(llm, sampling_params, pending_batch, journal)
+                committed_in_run += flushed
+                _maybe_commit_regen_volume(flushed, committed_in_run, commit_interval)
                 if journal.remaining_output_budget() <= 0:
                     break
-        _flush_regen_batch()
+        flushed = _flush_regen_batch(llm, sampling_params, pending_batch, journal)
+        committed_in_run += flushed
+        _maybe_commit_regen_volume(flushed, committed_in_run, commit_interval)
     finally:
         _commit_volume(_EXPERIMENT_VOLUME)
 
@@ -690,6 +724,25 @@ def _capture_single_sample(
         return None
 
 
+def _resolve_stage1b_plan(tier: str, candidate_c: str | None) -> CapturePoolPlan:
+    if tier == "a":
+        return build_capture_pool_plan(full_stream_control=False)
+    return build_tier_b_capture_pool_plan(Path(candidate_c) if candidate_c is not None else None)
+
+
+def _resolve_stage1b_token_limit(
+    tier: str,
+    *,
+    smoke: bool,
+    target_positions: int | None,
+) -> int:
+    if target_positions is not None:
+        return target_positions
+    if tier == "a":
+        return TIER_A_SMOKE_TOKENS if smoke else TIER_A_FULL_TOKENS
+    return 0
+
+
 def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration surface
     *,
     journal_path: str,
@@ -718,11 +771,7 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
     language_model = model.model.language_model
     input_device = _resolve_input_device(language_model, model)
 
-    plan = (
-        build_capture_pool_plan(full_stream_control=False)
-        if tier == "a"
-        else build_tier_b_capture_pool_plan(Path(candidate_c) if candidate_c is not None else None)
-    )
+    plan = _resolve_stage1b_plan(tier, candidate_c)
     manifest = build_cache_manifest_from_plan(
         plan,
         target_revision=target_revision,
@@ -743,10 +792,7 @@ def _execute_stage1b_capture(  # noqa: PLR0913 - remote GPU worker configuration
     raw_writer = FeatureCacheWriter(cache_root, manifest, max_shard_bytes=max_shard_bytes)
     async_writer = _AsyncCacheWriter(raw_writer, max_bytes=queue_max_bytes)
 
-    default_limit = (
-        TIER_A_SMOKE_TOKENS if (tier == "a" and smoke) else TIER_A_FULL_TOKENS if tier == "a" else 0
-    )
-    token_limit = target_positions if target_positions is not None else default_limit
+    token_limit = _resolve_stage1b_token_limit(tier, smoke=smoke, target_positions=target_positions)
     captured_tokens = 0
     captured_samples = 0
     skipped_oom_samples = 0
@@ -803,7 +849,7 @@ def _invoke_remote(
     return callable_handle(**kwargs)
 
 
-def run_gate0_parity(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_gate0_parity(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     budget_file: str = "artifacts/budget.json",
     gates_file: str = "artifacts/gates.json",
     artifacts_dir: str = DEFAULT_ARTIFACTS_DIR,
@@ -836,7 +882,7 @@ def run_gate0_parity(  # noqa: PLR0913 - Modal CLI local entrypoint flags
     return result
 
 
-def run_stage1a_regen(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_stage1a_regen(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     prompts_jsonl_path: str = f"{EXPERIMENT_MOUNT_PATH}/prompts/openperfectblend.jsonl",
     journal_path: str = f"{EXPERIMENT_MOUNT_PATH}/regen/journal.jsonl",
     budget_file: str = "artifacts/budget.json",
@@ -877,7 +923,7 @@ def run_stage1a_regen(  # noqa: PLR0913 - Modal CLI local entrypoint flags
     return result
 
 
-def run_stage1b_capture(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_stage1b_capture(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     journal_path: str = f"{EXPERIMENT_MOUNT_PATH}/regen/journal.jsonl",
     cache_dir: str = f"{EXPERIMENT_MOUNT_PATH}/cache",
     tier: str = "a",

@@ -386,7 +386,7 @@ class FeatureCacheWriter:
             self._shard_file = _shard_path(self._root_dir, self._shard_id).open("wb")
         return self._shard_file
 
-    def write_sample(  # noqa: PLR0913
+    def write_sample(  # noqa: PLR0913, PLR0917
         self,
         record_id: str,
         family: str,
@@ -479,41 +479,53 @@ class FeatureCacheWriter:
         self._closed = True
 
 
+def _derive_stream_plan(
+    requested: FeatureSlot,
+    index_by_id: Mapping[str, int],
+    norm_by_id: Mapping[str, str],
+) -> _SlotReadPlan | None:
+    if requested.stream_mode not in ("raw_mean", "concat4"):
+        return None
+    stream_ids = tuple(
+        f"B{requested.boundary_index}.S{stream_idx}" for stream_idx in range(_STREAM_COUNT)
+    )
+    if not all(
+        sid in index_by_id and norm_by_id[sid] == requested.normalization for sid in stream_ids
+    ):
+        return None
+    mode: Literal["derive_mean", "derive_concat"] = (
+        "derive_mean" if requested.stream_mode == "raw_mean" else "derive_concat"
+    )
+    return _SlotReadPlan(tuple(index_by_id[sid] for sid in stream_ids), mode)
+
+
+def _resolve_single_slot_plan(
+    requested: FeatureSlot,
+    index_by_id: Mapping[str, int],
+    norm_by_id: Mapping[str, str],
+) -> _SlotReadPlan:
+    if (
+        requested.slot_id in index_by_id
+        and norm_by_id[requested.slot_id] == requested.normalization
+    ):
+        return _SlotReadPlan((index_by_id[requested.slot_id],), "direct")
+    derived = _derive_stream_plan(requested, index_by_id, norm_by_id)
+    if derived is not None:
+        return derived
+    message = f"Cache is missing required slot {requested.slot_id!r}."
+    raise ValueError(message)
+
+
 def _build_slot_plans(
     manifest: CacheManifestV3,
     feature_view: FeatureSet,
 ) -> tuple[_SlotReadPlan, ...]:
     index_by_id = {slot.slot_id: idx for idx, slot in enumerate(manifest.slots)}
     norm_by_id = {slot.slot_id: slot.normalization for slot in manifest.slots}
-    plans: list[_SlotReadPlan] = []
-    for requested in feature_view.slots:
-        if (
-            requested.slot_id in index_by_id
-            and norm_by_id[requested.slot_id] == requested.normalization
-        ):
-            plans.append(_SlotReadPlan((index_by_id[requested.slot_id],), "direct"))
-            continue
-        if requested.stream_mode in ("raw_mean", "concat4"):
-            stream_ids = tuple(
-                f"B{requested.boundary_index}.S{stream_idx}" for stream_idx in range(_STREAM_COUNT)
-            )
-            if all(
-                sid in index_by_id and norm_by_id[sid] == requested.normalization
-                for sid in stream_ids
-            ):
-                mode: Literal["derive_mean", "derive_concat"] = (
-                    "derive_mean" if requested.stream_mode == "raw_mean" else "derive_concat"
-                )
-                plans.append(
-                    _SlotReadPlan(
-                        tuple(index_by_id[sid] for sid in stream_ids),
-                        mode,
-                    )
-                )
-                continue
-        message = f"Cache is missing required slot {requested.slot_id!r}."
-        raise ValueError(message)
-    return tuple(plans)
+    return tuple(
+        _resolve_single_slot_plan(requested, index_by_id, norm_by_id)
+        for requested in feature_view.slots
+    )
 
 
 def _load_index_records(index_path: Path) -> tuple[_IndexRecord, ...]:

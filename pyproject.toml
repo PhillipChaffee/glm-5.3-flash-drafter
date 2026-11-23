@@ -31,6 +31,7 @@ line-length = 100                   # 88 is ruff's default; 100 is a deliberate 
 
 [tool.ruff.format]
 docstring-code-format = true        # docstring examples get the same formatter guarantees as code; the only opt-out is an invalid example, which ruff leaves untouched
+exclude = ["*.md"]                  # markdownlint-cli2 owns Markdown files; ruff 0.16+ otherwise reformats illustrative Python fences in prose docs
 
 [tool.ruff.lint]
 # ALL-minus-ignores, not an explicit list: new stable rule families join at
@@ -189,6 +190,16 @@ known_first_party = ["mhc_toy"] # Sibling import in the standalone lesson render
 
 [tool.deptry.per_rule_ignores]
 DEP001 = ["manimlib"] # Optional documentation renderer, pinned in docs/learning/animations/README.md.
+DEP002 = [
+    "torch",
+    "transformers",
+    "safetensors",
+    "vllm",
+    "flashinfer-python",
+    "flash-linear-attention",
+    "causal-conv1d",
+    "modal",
+] # Optional GPU/Modal runtime dependencies imported lazily via importlib inside GPU workers.
 
 [tool.vulture]
 # vulture reports names defined but never referenced. Paths are passed on

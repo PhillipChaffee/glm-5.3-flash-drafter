@@ -9,3 +9,6 @@ extend-exclude = ["reference/**", "upstream/**", "requirements-lock.txt"]
 CPY001 = "CPY001"
 recieve = "recieve"
 calender = "calender"
+
+[default.extend-words]
+arange = "arange" # PyTorch torch.arange API name (matches subwords like _fake_arange).

@@ -3,3 +3,12 @@
 # fixture that carries a fake credential on purpose).
 [extend]
 useDefault = true
+
+[[allowlists]]
+description = "Gitignored local experiment run artifacts carry tensor weight SHA-256 hashes that trigger generic-api-key false positives."
+paths = ['''^artifacts/''']
+
+[[allowlists]]
+description = "Hugging Face safetensors embed_tokens.weight tensor key mappings trigger generic-api-key false positives."
+regexTarget = "line"
+regexes = ['''"[^"]*embed_tokens\.weight"\s*:\s*"[^"]+"''']

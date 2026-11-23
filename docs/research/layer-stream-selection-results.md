@@ -4,7 +4,7 @@
 - **Experiment ID:** `glm53-layer-stream-exp1`
 - **Target model:** `zai-org/GLM-5.3-Flash` (`glm5_next`, FP8, 45 decoder layers, 4 mHC residual streams)
 - **Serving stack:** vLLM `0.34.0`, PyTorch `2.14.0`, FlashInfer `0.7.3`, CUDA `13.2` on Modal (`4xH200`, `4xB200`, `1xH100`, `1xH200`)
-- **Total executed GPU spend:** `$157.32` of `$1,000.00` budget cap (`329` completed Modal runs; `$819.78` remaining after `$22.91/mo` peak storage accrual; temporary `177.73 GiB` feature cache pruned after Stage 4)
+- **Total executed compute spend:** `$157.32` of `$1,000.00` budget cap (`329` completed Modal runs; `$819.78` remaining after `$22.91/mo` peak storage accrual; temporary `177.73 GiB` feature cache pruned after Stage 4)
 
 All numbers below come directly from executed Modal runs recorded under `artifacts/runs/glm53-layer-stream-exp1/`.
 
@@ -83,7 +83,7 @@ Measured on a single `4xH200` node across `2` interleaved rounds (forward and re
 
 | Engine | Speculative config | Generated tokens | Total elapsed (s) | Aggregate throughput (tok/s) | Speedup vs `target_only` |
 | --- | --- | --- | --- | --- | --- |
-| `target_only` | None | `48,966` | `158.64` | `308.67` | `1.000x` |
+| `target_only` | None | `48,915` | `158.47` | `308.67` | `1.000x` |
 | `native_mtp` | `glm5_next_mtp`, `k = 1` | `49,057` | `113.99` | `430.36` | `1.394x` |
 | `Arm B` (pilot) | `dspark`, `k = 8`, `[M9, M18, M27, M36, M45]` | `49,047` | `229.37` | `213.84` | `0.693x` |
 | `Arm G` (pilot) | `dspark`, `k = 8`, `[M42, M43, M44]` | `49,006` | `231.38` | `211.79` | `0.686x` |

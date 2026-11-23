@@ -89,5 +89,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    cli_argv = sys.argv[1:] if Path(sys.argv[0]).name == "__main__.py" else []
+    cli_argv = sys.argv[1:] if Path(sys.argv[0]).resolve() == Path(__file__).resolve() else []
     main(cli_argv)

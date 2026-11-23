@@ -224,7 +224,7 @@ Saved drafter parameters and configuration from a training run.
 An exact-resume checkpoint also includes the state needed to continue that run.
 
 **Feature slot**:
-One addressable vector in the target model's capture pool, identified by its decoder layer index and stream mode (`raw_mean` or `stream_0` through `stream_3`).
+One addressable vector group in the target model's capture pool, identified by its decoder layer index and stream mode (`raw_mean`, `concat4`, or `stream_0` through `stream_3`).
 
 **Width unit**:
 One `4096`-dimensional vector concatenated into the input of the drafter's context projection (`fc`).

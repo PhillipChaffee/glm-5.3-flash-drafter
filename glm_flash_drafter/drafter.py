@@ -352,7 +352,7 @@ def _build_torch_drafter(
     functional = torch_mod.nn.functional
     module_base: type[nn.Module] = nn_mod.Module
 
-    class _RotaryEmbedding(module_base):  # type: ignore[valid-type,misc]
+    class _RotaryEmbedding(module_base):  # type: ignore[misc]
         def __init__(self, head_dim: int, theta: float) -> None:
             super().__init__()
             self.head_dim = head_dim
@@ -378,7 +378,7 @@ def _build_torch_drafter(
             emb = torch_mod.cat((freqs, freqs), dim=-1)
             return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
 
-    class _DraftAttention(module_base):  # type: ignore[valid-type,misc]
+    class _DraftAttention(module_base):  # type: ignore[misc]
         def __init__(self, cfg: GlmDrafterConfig) -> None:
             super().__init__()
             self.num_heads = cfg.num_attention_heads
@@ -426,7 +426,7 @@ def _build_torch_drafter(
             projected: torch.Tensor = self.o_proj(merged)
             return projected
 
-    class _DraftMLP(module_base):  # type: ignore[valid-type,misc]
+    class _DraftMLP(module_base):  # type: ignore[misc]
         def __init__(self, cfg: GlmDrafterConfig) -> None:
             super().__init__()
             self.gate_proj = nn_mod.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
@@ -438,7 +438,7 @@ def _build_torch_drafter(
             output: torch.Tensor = self.down_proj(gated)
             return output
 
-    class _DraftLayer(module_base):  # type: ignore[valid-type,misc]
+    class _DraftLayer(module_base):  # type: ignore[misc]
         def __init__(self, cfg: GlmDrafterConfig) -> None:
             super().__init__()
             self.input_layernorm = nn_mod.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
@@ -462,7 +462,7 @@ def _build_torch_drafter(
             output: torch.Tensor = residual + self.mlp(self.post_attention_layernorm(hidden_states))
             return output
 
-    class _GlmDSparkDrafter(module_base):  # type: ignore[valid-type,misc]
+    class _GlmDSparkDrafter(module_base):  # type: ignore[misc]
         def __init__(self, cfg: GlmDrafterConfig) -> None:
             super().__init__()
             self.config = cfg

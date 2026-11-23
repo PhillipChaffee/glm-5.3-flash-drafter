@@ -649,6 +649,28 @@ class _FakeGenerator:
         self.seed = seed
 
 
+def _fake_stage3_arange(*args: int, **_kw: object) -> _MiniTensor:
+    vals = list(range(*args))
+    return _MiniTensor((len(vals),), data=vals)
+
+
+def _fake_stage3_cat(tensors: list[_MiniTensor], dim: int = 0) -> _MiniTensor:
+    lists = [t.data for t in tensors if isinstance(t.data, list)]
+    if len(lists) == len(tensors):
+        merged = [item for lst in lists for item in lst]
+        return _MiniTensor((len(merged),), data=merged)
+    return _MiniTensor(tensors[0].shape, value=tensors[0].value, dtype=tensors[0].dtype)
+
+
+def _make_stage3_tensor(data: object, **_kw: object) -> _MiniTensor:
+    if isinstance(data, (int, float)):
+        return _MiniTensor((), value=float(data), data=data)
+    if isinstance(data, (list, tuple)) and data and isinstance(data[0], (list, tuple)):
+        return _MiniTensor((len(data), len(data[0])), value=1.0, data=data)
+    assert isinstance(data, (list, tuple))
+    return _MiniTensor((len(data),), value=1.0, data=data)
+
+
 def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     saved_payloads: dict[Path, dict[str, Any]] = {}
     counters = {"opt_steps": 0, "opt_loads": 0, "rng_restores": 0}
@@ -691,25 +713,6 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
     fake_torch.empty = lambda shape, **_kw: _MiniTensor(tuple(shape))  # type: ignore[attr-defined]
     fake_torch.frombuffer = lambda buf, **_kw: _MiniTensor((len(buf) // 2,))  # type: ignore[attr-defined]
 
-    def _fake_arange(*args: int, **_kw: object) -> _MiniTensor:
-        vals = list(range(*args))
-        return _MiniTensor((len(vals),), data=vals)
-
-    def _fake_cat(tensors: list[_MiniTensor], dim: int = 0) -> _MiniTensor:
-        lists = [t.data for t in tensors if isinstance(t.data, list)]
-        if len(lists) == len(tensors):
-            merged = [item for lst in lists for item in lst]
-            return _MiniTensor((len(merged),), data=merged)
-        return _MiniTensor(tensors[0].shape, value=tensors[0].value, dtype=tensors[0].dtype)
-
-    def _make_tensor(data: object, **_kw: object) -> _MiniTensor:
-        if isinstance(data, (int, float)):
-            return _MiniTensor((), value=float(data), data=data)
-        if isinstance(data, (list, tuple)) and data and isinstance(data[0], (list, tuple)):
-            return _MiniTensor((len(data), len(data[0])), value=1.0, data=data)
-        assert isinstance(data, (list, tuple))
-        return _MiniTensor((len(data),), value=1.0, data=data)
-
     def _fake_save(obj: dict[str, Any], path: Path) -> None:
         raw_path = Path(path)
         raw_path.write_bytes(b"ckpt")
@@ -721,9 +724,9 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
             loaded["rng_state"] = loaded["rng_state"].to(device=map_location)
         return loaded
 
-    fake_torch.arange = _fake_arange  # type: ignore[attr-defined]
-    fake_torch.cat = _fake_cat  # type: ignore[attr-defined]
-    fake_torch.tensor = _make_tensor  # type: ignore[attr-defined]
+    fake_torch.arange = _fake_stage3_arange  # type: ignore[attr-defined]
+    fake_torch.cat = _fake_stage3_cat  # type: ignore[attr-defined]
+    fake_torch.tensor = _make_stage3_tensor  # type: ignore[attr-defined]
     fake_torch.save = _fake_save  # type: ignore[attr-defined]
     fake_torch.load = _fake_load  # type: ignore[attr-defined]
 

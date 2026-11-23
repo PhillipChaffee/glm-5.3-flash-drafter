@@ -174,6 +174,22 @@ class BenchmarkPlan:
     use_forced_acceptance: bool = False
 
 
+def _position_survival_rates(
+    records: Sequence[CycleAcceptanceRecord],
+    pos: int,
+) -> tuple[float, float]:
+    eligible = sum(1 for r in records if r.proposed_draft_tokens > pos)
+    reached = sum(
+        1 for r in records if r.proposed_draft_tokens > pos and r.accepted_draft_tokens >= pos
+    )
+    survived = sum(
+        1 for r in records if r.proposed_draft_tokens > pos and r.accepted_draft_tokens > pos
+    )
+    marginal = survived / eligible if eligible > 0 else 0.0
+    conditional = survived / reached if reached > 0 else 0.0
+    return marginal, conditional
+
+
 def summarize_decoding_acceptance(
     records: Sequence[CycleAcceptanceRecord],
     block_size: int = DEFAULT_BLOCK_SIZE,
@@ -199,15 +215,9 @@ def summarize_decoding_acceptance(
     marginal: list[float] = []
     conditional: list[float] = []
     for pos in range(block_size):
-        eligible = sum(1 for r in records if r.proposed_draft_tokens > pos)
-        reached = sum(
-            1 for r in records if r.proposed_draft_tokens > pos and r.accepted_draft_tokens >= pos
-        )
-        survived = sum(
-            1 for r in records if r.proposed_draft_tokens > pos and r.accepted_draft_tokens > pos
-        )
-        marginal.append(survived / eligible if eligible > 0 else 0.0)
-        conditional.append(survived / reached if reached > 0 else 0.0)
+        pos_marginal, pos_conditional = _position_survival_rates(records, pos)
+        marginal.append(pos_marginal)
+        conditional.append(pos_conditional)
 
     return AcceptanceBreakdown(
         num_cycles=num_cycles,

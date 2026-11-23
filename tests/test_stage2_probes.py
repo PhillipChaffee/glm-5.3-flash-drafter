@@ -89,13 +89,28 @@ def _map_unary(obj: object, fn: Callable[[float], float]) -> object:
 type _FloatBinOp = Callable[[float, float], float]
 
 
-def _map_binary_lists(left: list[object], right: list[object], fn: _FloatBinOp) -> object:
-    left_is_nested = bool(left) and isinstance(left[0], list)
-    right_is_nested = bool(right) and isinstance(right[0], list)
-    if not left_is_nested and right_is_nested:
+def _is_nested_list(seq: list[object]) -> bool:
+    return bool(seq) and isinstance(seq[0], list)
+
+
+def _broadcast_binary_lists(
+    left: list[object],
+    right: list[object],
+    fn: _FloatBinOp,
+) -> object | None:
+    left_nested = _is_nested_list(left)
+    right_nested = _is_nested_list(right)
+    if not left_nested and right_nested:
         return [_map_binary(left, row, fn) for row in right]
-    if left_is_nested and not right_is_nested:
+    if left_nested and not right_nested:
         return [_map_binary(row, right, fn) for row in left]
+    return None
+
+
+def _map_binary_lists(left: list[object], right: list[object], fn: _FloatBinOp) -> object:
+    broadcasted = _broadcast_binary_lists(left, right, fn)
+    if broadcasted is not None:
+        return broadcasted
     if len(right) == 1 and len(left) > 1:
         return [_map_binary(x, right[0], fn) for x in left]
     if len(left) == 1 and len(right) > 1:
@@ -488,43 +503,63 @@ class _MiniTensor:
         return None
 
 
+def _apply_linear_recursive(obj: object, weight_rows: list[list[float]]) -> object:
+    seq = cast("list[object]", obj)
+    if seq and isinstance(seq[0], list):
+        return [_apply_linear_recursive(sub, weight_rows) for sub in seq]
+    vec = cast("list[float]", seq)
+    return [sum(v * w for v, w in zip(vec, row, strict=True)) for row in weight_rows]
+
+
+def _fake_linear(x: _MiniTensor, weight: _MiniTensor) -> _MiniTensor:
+    weight_rows = cast("list[list[float]]", weight.data)
+    return _MiniTensor(_apply_linear_recursive(x.data, weight_rows), dtype="float32")
+
+
+def _apply_softmax_recursive(obj: object) -> object:
+    seq = cast("list[object]", obj)
+    if seq and isinstance(seq[0], list):
+        return [_apply_softmax_recursive(sub) for sub in seq]
+    floats = [float(cast("float", v)) for v in seq]
+    peak = max(floats)
+    exps = [math.exp(v - peak) for v in floats]
+    total = sum(exps)
+    return [e / total for e in exps]
+
+
+def _fake_softmax(x: _MiniTensor, *, dim: int = -1) -> _MiniTensor:
+    assert dim == -1
+    return _MiniTensor(_apply_softmax_recursive(x.data), dtype="float32")
+
+
+def _fake_log_softmax(x: _MiniTensor, *, dim: int = -1) -> _MiniTensor:
+    probs = _fake_softmax(x, dim=dim)
+    return _MiniTensor(_map_unary(probs.data, lambda v: math.log(max(v, 1e-12))))
+
+
+def _fake_silu(x: _MiniTensor) -> _MiniTensor:
+    return _MiniTensor(_map_unary(x.data, lambda v: v / (1.0 + math.exp(-v))))
+
+
+def _compute_fake_cross_entropy(
+    logits: _MiniTensor,
+    targets: _MiniTensor,
+    *,
+    reduction: str = "mean",
+) -> _MiniTensor:
+    probs = _fake_softmax(logits, dim=-1)
+    prob_rows = cast("list[list[float]]", probs.data)
+    target_indices = cast("list[int]", targets.data)
+    losses = [
+        -math.log(max(row[int(idx)], 1e-12))
+        for row, idx in zip(prob_rows, target_indices, strict=True)
+    ]
+    if reduction == "none":
+        return _MiniTensor(losses, dtype="float32")
+    return _MiniTensor(sum(losses) / len(losses), dtype="float32")
+
+
 def _build_fake_functional() -> types.SimpleNamespace:
-    def _linear(x: _MiniTensor, weight: _MiniTensor) -> _MiniTensor:
-        weight_rows = cast("list[list[float]]", weight.data)
-
-        def _matvec(vec: list[float]) -> list[float]:
-            return [sum(v * w for v, w in zip(vec, row, strict=True)) for row in weight_rows]
-
-        def _rec(obj: object) -> object:
-            seq = cast("list[object]", obj)
-            if seq and isinstance(seq[0], list):
-                return [_rec(sub) for sub in seq]
-            return _matvec(cast("list[float]", seq))
-
-        return _MiniTensor(_rec(x.data), dtype="float32")
-
-    def _softmax(x: _MiniTensor, *, dim: int = -1) -> _MiniTensor:
-        assert dim == -1
-
-        def _rec(obj: object) -> object:
-            seq = cast("list[object]", obj)
-            if seq and isinstance(seq[0], list):
-                return [_rec(sub) for sub in seq]
-            floats = [float(cast("float", v)) for v in seq]
-            peak = max(floats)
-            exps = [math.exp(v - peak) for v in floats]
-            total = sum(exps)
-            return [e / total for e in exps]
-
-        return _MiniTensor(_rec(x.data), dtype="float32")
-
-    def _log_softmax(x: _MiniTensor, *, dim: int = -1) -> _MiniTensor:
-        probs = _softmax(x, dim=dim)
-        return _MiniTensor(_map_unary(probs.data, lambda v: math.log(max(v, 1e-12))))
-
-    def _silu(x: _MiniTensor) -> _MiniTensor:
-        return _MiniTensor(_map_unary(x.data, lambda v: v / (1.0 + math.exp(-v))))
-
     ce_calls: list[tuple[tuple[int, ...], tuple[int, ...], str]] = []
 
     def _cross_entropy(
@@ -534,23 +569,14 @@ def _build_fake_functional() -> types.SimpleNamespace:
         reduction: str = "mean",
     ) -> _MiniTensor:
         ce_calls.append((logits.shape, targets.shape, reduction))
-        probs = _softmax(logits, dim=-1)
-        prob_rows = cast("list[list[float]]", probs.data)
-        target_indices = cast("list[int]", targets.data)
-        losses = [
-            -math.log(max(row[int(idx)], 1e-12))
-            for row, idx in zip(prob_rows, target_indices, strict=True)
-        ]
-        if reduction == "none":
-            return _MiniTensor(losses, dtype="float32")
-        return _MiniTensor(sum(losses) / len(losses), dtype="float32")
+        return _compute_fake_cross_entropy(logits, targets, reduction=reduction)
 
     return types.SimpleNamespace(
-        linear=_linear,
-        softmax=_softmax,
-        log_softmax=_log_softmax,
+        linear=_fake_linear,
+        softmax=_fake_softmax,
+        log_softmax=_fake_log_softmax,
         cross_entropy=_cross_entropy,
-        silu=_silu,
+        silu=_fake_silu,
         ce_calls=ce_calls,
     )
 

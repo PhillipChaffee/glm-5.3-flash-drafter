@@ -366,7 +366,7 @@ def resolve_fast_read_plan(
     return FeatureSet(feature_set.name, tuple(read_slots)), tuple(reduce_flags)
 
 
-def decode_sample_features(  # noqa: PLR0913 - slot-major bf16 decode & mean reduction
+def decode_sample_features(  # noqa: PLR0913, PLR0917 - slot-major bf16 decode & mean reduction
     raw_bytes: bytes,
     seq_len: int,
     read_feature_set: FeatureSet,

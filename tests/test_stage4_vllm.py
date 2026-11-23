@@ -6,7 +6,7 @@ import types
 import typing
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -510,6 +510,78 @@ def test_run_stage4_speedup_benchmark_enforces_gate4a_and_writes_report(
     assert math.isclose(summary.spent_usd, 3.2)
 
 
+@dataclass
+class _FakeCompletion:
+    token_ids: list[int]
+    finish_reason: str = "stop"
+    stop_reason: int | None = None
+
+
+@dataclass
+class _FakeEngineState:
+    live_engines: int = 0
+    max_live_engines: int = 0
+    total_shutdowns: int = 0
+    prev_engine_ref: weakref.ref[object] | None = None
+    spec_configs_seen: list[dict[str, Any] | None] = field(default_factory=list)
+    seen_sampling_params: list[dict[str, Any]] = field(default_factory=list)
+
+
+class _TrackingFakeLLM:
+    _state: _FakeEngineState
+
+    def __init__(self, **kwargs: object) -> None:
+        state = self._state
+        if state.prev_engine_ref is not None:
+            assert state.prev_engine_ref() is None, (
+                "Previous vllm.LLM instance was still alive when next engine was created."
+            )
+        state.live_engines += 1
+        state.max_live_engines = max(state.max_live_engines, state.live_engines)
+        spec = kwargs.get("speculative_config")
+        self.spec: dict[str, Any] | None = spec if isinstance(spec, dict) else None
+        state.spec_configs_seen.append(self.spec)
+        state.prev_engine_ref = weakref.ref(self)
+
+    def generate(
+        self,
+        *,
+        prompts: list[dict[str, list[int]]],
+        sampling_params: dict[str, Any],
+    ) -> list[Any]:
+        self._state.seen_sampling_params.append(sampling_params)
+        stop_ids = sampling_params.get("stop_token_ids")
+        stop_id = stop_ids[0] if stop_ids else None
+        tokens = [101, 102, stop_id] if stop_id is not None else [101, 102, 103]
+        is_spec = self.spec is not None and self.spec.get("method") in {
+            "dspark",
+            "glm5_next_mtp",
+        }
+        cycles = (
+            [
+                {
+                    "proposed_draft_tokens": 8,
+                    "accepted_draft_tokens": 3,
+                    "stopped_on_accepted_token": False,
+                }
+            ]
+            if is_spec
+            else []
+        )
+        return [
+            types.SimpleNamespace(
+                prompt_token_ids=prompt["prompt_token_ids"],
+                outputs=[_FakeCompletion(token_ids=tokens, stop_reason=stop_id)],
+                spec_decode_cycles=cycles,
+            )
+            for prompt in prompts
+        ]
+
+    def shutdown(self) -> None:
+        self._state.live_engines -= 1
+        self._state.total_shutdowns += 1
+
+
 def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -522,74 +594,11 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
     )
     serialized = [serialize_feature_set(arm) for arm in load_finalist_feature_sets(finalists_path)]
 
-    live_engines = 0
-    max_live_engines = 0
-    total_shutdowns = 0
-    prev_engine_ref: weakref.ref[object] | None = None
-    spec_configs_seen: list[dict[str, Any] | None] = []
-    seen_sampling_params: list[dict[str, Any]] = []
-
-    @dataclass
-    class FakeCompletion:
-        token_ids: list[int]
-        finish_reason: str = "stop"
-        stop_reason: int | None = None
-
-    class TrackingFakeLLM:
-        def __init__(self, **kwargs: object) -> None:
-            nonlocal live_engines, max_live_engines, prev_engine_ref
-            if prev_engine_ref is not None:
-                assert prev_engine_ref() is None, (
-                    "Previous vllm.LLM instance was still alive when next engine was created."
-                )
-            live_engines += 1
-            max_live_engines = max(max_live_engines, live_engines)
-            spec = kwargs.get("speculative_config")
-            self.spec: dict[str, Any] | None = spec if isinstance(spec, dict) else None
-            spec_configs_seen.append(self.spec)
-            prev_engine_ref = weakref.ref(self)
-
-        def generate(
-            self,
-            *,
-            prompts: list[dict[str, list[int]]],
-            sampling_params: dict[str, Any],
-        ) -> list[Any]:
-            seen_sampling_params.append(sampling_params)
-            stop_ids = sampling_params.get("stop_token_ids")
-            stop_id = stop_ids[0] if stop_ids else None
-            tokens = [101, 102, stop_id] if stop_id is not None else [101, 102, 103]
-            is_spec = self.spec is not None and self.spec.get("method") in {
-                "dspark",
-                "glm5_next_mtp",
-            }
-            cycles = (
-                [
-                    {
-                        "proposed_draft_tokens": 8,
-                        "accepted_draft_tokens": 3,
-                        "stopped_on_accepted_token": False,
-                    }
-                ]
-                if is_spec
-                else []
-            )
-            return [
-                types.SimpleNamespace(
-                    prompt_token_ids=prompt["prompt_token_ids"],
-                    outputs=[FakeCompletion(token_ids=tokens, stop_reason=stop_id)],
-                    spec_decode_cycles=cycles,
-                )
-                for prompt in prompts
-            ]
-
-        def shutdown(self) -> None:
-            nonlocal live_engines, total_shutdowns
-            live_engines -= 1
-            total_shutdowns += 1
+    state = _FakeEngineState()
+    llm_cls = type("BoundTrackingFakeLLM", (_TrackingFakeLLM,), {"_state": state})
 
     fake_vllm = types.ModuleType("vllm")
-    fake_vllm.LLM = TrackingFakeLLM  # type: ignore[attr-defined]
+    fake_vllm.LLM = llm_cls  # type: ignore[attr-defined]
     fake_vllm.SamplingParams = lambda **kwargs: kwargs  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
 
@@ -599,23 +608,23 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
         run_id="gate4a_concurrency",
     )
     assert gate4a_out["all_passed"] is True
-    assert max_live_engines == 1
-    assert live_engines == 0
-    assert prev_engine_ref is not None
-    assert prev_engine_ref() is None
+    assert state.max_live_engines == 1
+    assert state.live_engines == 0
+    assert state.prev_engine_ref is not None
+    assert state.prev_engine_ref() is None
     # Gate 4a per-arm hook check: G gets False, D gets True.
-    gate4a_specs = [cfg for cfg in spec_configs_seen if cfg is not None]
+    gate4a_specs = [cfg for cfg in state.spec_configs_seen if cfg is not None]
     assert gate4a_specs[0]["model"].endswith("/G")
     assert gate4a_specs[0].get("separate_stream_hook", False) is False
     assert gate4a_specs[1]["model"].endswith("/D")
     assert gate4a_specs[1]["separate_stream_hook"] is True
     # Gate 4a exercises post-rollback continuation (2 * verify_rows) and accepted_draft_tokens.
-    spec_params = [p for p in seen_sampling_params if "extra_args" in p]
+    spec_params = [p for p in state.seen_sampling_params if "extra_args" in p]
     assert spec_params
     assert all(p["max_tokens"] == 18 for p in spec_params)
     assert {p["extra_args"]["target_accepted_draft_tokens"] for p in spec_params} == set(range(9))
 
-    spec_configs_seen.clear()
+    state.spec_configs_seen.clear()
     stage4_out = stage4_mod._execute_stage4_speedup(
         finalists=serialized,
         requires_custom_separate_stream_hook=True,
@@ -626,15 +635,15 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
         buckets=["code"],
         concurrencies=[1],
     )
-    assert max_live_engines == 1
-    assert live_engines == 0
-    assert prev_engine_ref is not None
-    assert prev_engine_ref() is None
-    assert total_shutdowns == 3 + 4 + 8  # gate4a(3) + attribution(4) + 2 rounds * 4 engines
+    assert state.max_live_engines == 1
+    assert state.live_engines == 0
+    assert state.prev_engine_ref is not None
+    assert state.prev_engine_ref() is None
+    assert state.total_shutdowns == 3 + 4 + 8  # gate4a(3) + attribution(4) + 2 rounds * 4 engines
     # Even though G was listed first, D is selected for attribution when hook is required.
     assert stage4_out["attributed_arm"] == "D"
     dspark_specs = [
-        cfg for cfg in spec_configs_seen if cfg is not None and cfg.get("method") == "dspark"
+        cfg for cfg in state.spec_configs_seen if cfg is not None and cfg.get("method") == "dspark"
     ]
     g_hooks = {
         cfg.get("separate_stream_hook", False)
@@ -674,7 +683,6 @@ def test_gate4a_stochastic_stop_case_allows_independent_sample_trajectories() ->
     assert trailing_outcome["no_trailing_tokens_after_stop"] is False
     assert trailing_outcome["stop_matched"] is False
     assert trailing_outcome["passed"] is False
-
 
 
 def test_gate4a_stop_token_semantics_rejects_trailing_tokens_and_stop_mismatch() -> None:

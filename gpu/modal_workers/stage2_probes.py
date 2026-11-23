@@ -246,7 +246,7 @@ def _clone_tensor(tensor: object) -> object:
     return tensor
 
 
-def _extract_sample_anchors(  # noqa: PLR0913 - cache sample decoding parameters
+def _extract_sample_anchors(  # noqa: PLR0913, PLR0917 - cache sample decoding parameters
     sample: CachedSampleView,
     read_feature_set: FeatureSet,
     reduce_flags: tuple[bool, ...],
@@ -806,7 +806,7 @@ def _dispatch_probe_wave(
     return [results_by_id[run_id] for run_id, _ in run_specs]
 
 
-def run_stage2_preflight(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_stage2_preflight(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     budget_file: str = DEFAULT_BUDGET_FILE,
     gates_file: str = DEFAULT_GATES_FILE,
     out_dir: str | None = None,
@@ -862,7 +862,7 @@ def run_stage2_preflight(  # noqa: PLR0913 - Modal CLI local entrypoint flags
     return result
 
 
-def run_stage2_greedy_screen(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_stage2_greedy_screen(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     parallel_workers: int = 6,
     budget_file: str = DEFAULT_BUDGET_FILE,
     gates_file: str = DEFAULT_GATES_FILE,

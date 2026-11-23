@@ -926,7 +926,7 @@ def _execute_stage4_speedup(  # noqa: PLR0913 - remote GPU worker configuration 
     }
 
 
-def run_gate4a_rollback_qualification(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_gate4a_rollback_qualification(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     finalists: str = DEFAULT_FINALISTS_PATH,
     budget_file: str = DEFAULT_BUDGET_FILE,
     gates_file: str = DEFAULT_GATES_FILE,
@@ -988,7 +988,7 @@ def run_gate4a_rollback_qualification(  # noqa: PLR0913 - Modal CLI local entryp
     return result
 
 
-def run_stage4_speedup_benchmark(  # noqa: PLR0913 - Modal CLI local entrypoint flags
+def run_stage4_speedup_benchmark(  # noqa: PLR0913, PLR0917 - Modal CLI local entrypoint flags
     finalists: str = DEFAULT_FINALISTS_PATH,
     budget_file: str = DEFAULT_BUDGET_FILE,
     gates_file: str = DEFAULT_GATES_FILE,

@@ -340,6 +340,43 @@ def _run_one_for_one_swap(
     return selected, current_eval, None
 
 
+def _run_forward_greedy_rounds(
+    unique_candidates: tuple[FeatureSlot, ...],
+    batch_scorer: BatchScorer,
+    policy: GreedySelectionPolicy,
+) -> tuple[tuple[FeatureSlot, ...], CandidateEval | None, int, list[float]]:
+    selected: tuple[FeatureSlot, ...] = ()
+    current_eval: CandidateEval | None = None
+    rounds_completed = 0
+    lcb_gains: list[float] = []
+
+    while sum(slot.width_units for slot in selected) < policy.max_width_units:
+        extensions = _feasible_extensions(selected, unique_candidates, policy.max_width_units)
+        if not extensions:
+            break
+        evals = _score_batch(batch_scorer, extensions)
+        if current_eval is None:
+            selected, current_eval = max(
+                zip(extensions, evals, strict=True),
+                key=lambda item: item[1].s_tau,
+            )
+            rounds_completed += 1
+            continue
+
+        best_subset, best_eval, best_lcb = _pick_best_extension(
+            current_eval, extensions, evals, policy
+        )
+        current_width = sum(slot.width_units for slot in selected)
+        if current_width >= policy.min_width_units and best_lcb < policy.min_lcb_gain:
+            break
+        selected = best_subset
+        current_eval = best_eval
+        rounds_completed += 1
+        lcb_gains.append(best_lcb)
+
+    return selected, current_eval, rounds_completed, lcb_gains
+
+
 def run_greedy_feature_selection(
     candidates: Sequence[FeatureSlot],
     batch_scorer: BatchScorer,
@@ -364,37 +401,9 @@ def run_greedy_feature_selection(
     active_policy = policy if policy is not None else GreedySelectionPolicy()
     unique_candidates = tuple(dict.fromkeys(candidates))
 
-    selected: tuple[FeatureSlot, ...] = ()
-    current_eval: CandidateEval | None = None
-    rounds_completed = 0
-    lcb_gains: list[float] = []
-
-    while sum(slot.width_units for slot in selected) < active_policy.max_width_units:
-        extensions = _feasible_extensions(
-            selected, unique_candidates, active_policy.max_width_units
-        )
-        if not extensions:
-            break
-        evals = _score_batch(batch_scorer, extensions)
-        if current_eval is None:
-            selected, current_eval = max(
-                zip(extensions, evals, strict=True),
-                key=lambda item: item[1].s_tau,
-            )
-            rounds_completed += 1
-            continue
-
-        best_subset, best_eval, best_lcb = _pick_best_extension(
-            current_eval, extensions, evals, active_policy
-        )
-        current_width = sum(slot.width_units for slot in selected)
-        if current_width >= active_policy.min_width_units and best_lcb < active_policy.min_lcb_gain:
-            break
-        selected = best_subset
-        current_eval = best_eval
-        rounds_completed += 1
-        lcb_gains.append(best_lcb)
-
+    selected, current_eval, rounds_completed, lcb_gains = _run_forward_greedy_rounds(
+        unique_candidates, batch_scorer, active_policy
+    )
     if current_eval is None:
         message = "No candidate slot fits within max_width_units."
         raise ValueError(message)
