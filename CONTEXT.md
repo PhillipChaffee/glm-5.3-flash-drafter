@@ -223,6 +223,21 @@ The target-model step that determines which proposed tokens can be accepted.
 Saved drafter parameters and configuration from a training run.
 An exact-resume checkpoint also includes the state needed to continue that run.
 
+**Feature slot**:
+One addressable vector in the target model's capture pool, identified by its decoder layer index and stream mode (`raw_mean` or `stream_0` through `stream_3`).
+
+**Width unit**:
+One `4096`-dimensional vector concatenated into the input of the drafter's context projection (`fc`).
+
+**Expected accepted tokens (`S_tau`)**:
+The expected number of tokens committed per verification cycle under a draft-target overlap curve: `1 + sum_{k=1..K} prod_{j=1..k} alpha_j`.
+
+**Spend gate**:
+A named verification check that must pass before launching the next paid GPU stage.
+
+**Budget ledger**:
+The single-writer ledger that reserves estimated compute cost before each GPU run and reconciles actual spend and Volume v2 storage afterward.
+
 [linear-algebra]: https://dlmf.nist.gov/1.2#v
 [identity-matrix]: https://docs.pytorch.org/docs/2.14/generated/torch.eye.html
 [mean]: https://numpy.org/doc/stable/reference/generated/numpy.mean.html

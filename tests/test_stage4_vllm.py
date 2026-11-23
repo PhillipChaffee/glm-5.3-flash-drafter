@@ -650,6 +650,33 @@ def test_single_live_vllm_engine_concurrency_and_per_arm_separate_stream_hook(
     assert d_hooks == {True}
 
 
+def test_gate4a_stochastic_stop_case_allows_independent_sample_trajectories() -> None:
+    case = build_gate4a_qualification_matrix()[14]  # stop_154820_slot1 (temperature=1.0)
+    assert case.temperature > 0.0
+    assert case.stop_token_id is not None
+
+    # Stochastic speculative run may legitimately sample EOS cleanly while target hits max_tokens.
+    passed_outcome = stage4_mod._evaluate_rollback_case(
+        case,
+        target_result=((10, 11, 12), "length", None),
+        spec_result=((10, 11, 154827), "stop", 154827),
+    )
+    assert passed_outcome["passed"] is True
+    assert passed_outcome["stop_matched"] is True
+    assert passed_outcome["no_trailing_tokens_after_stop"] is True
+
+    # Trailing tokens after the configured stop token must still fail even at temperature > 0.
+    trailing_outcome = stage4_mod._evaluate_rollback_case(
+        case,
+        target_result=((10, 11, 12), "length", None),
+        spec_result=((10, case.stop_token_id, 99), "length", None),
+    )
+    assert trailing_outcome["no_trailing_tokens_after_stop"] is False
+    assert trailing_outcome["stop_matched"] is False
+    assert trailing_outcome["passed"] is False
+
+
+
 def test_gate4a_stop_token_semantics_rejects_trailing_tokens_and_stop_mismatch() -> None:
     cases = build_gate4a_qualification_matrix()
     stop_case = next(c for c in cases if c.stop_token_id is not None)

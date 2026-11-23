@@ -412,7 +412,9 @@ def _evaluate_rollback_case(
         no_trailing_tokens = not _has_tokens_after_stop(spec_tokens, case.stop_token_id)
         spec_stopped = spec_stop == case.stop_token_id or case.stop_token_id in spec_tokens
         target_stopped = target_stop == case.stop_token_id or case.stop_token_id in target_tokens
-        stop_parity = spec_stopped == target_stopped and spec_stop == target_stop
+        stop_parity = case.temperature > 0.0 or (
+            spec_stopped == target_stopped and spec_stop == target_stop
+        )
         stop_matched = stop_parity and no_trailing_tokens
 
     non_empty = len(spec_tokens) > 0 and len(target_tokens) > 0
