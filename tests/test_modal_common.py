@@ -200,6 +200,10 @@ def test_modal_image_and_volume_helpers_use_v2_and_glm_serve_weights(
             calls["requirements_path"] = path
             return self
 
+        def run_commands(self, *commands: str) -> "FakeImage":
+            calls["run_commands"] = commands
+            return self
+
         def add_local_python_source(self, *modules: str) -> "FakeImage":
             calls["python_sources"] = modules
             return self

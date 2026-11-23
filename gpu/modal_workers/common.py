@@ -112,13 +112,18 @@ def _import_modal() -> types.ModuleType:
 
 
 MODAL_CUDA_DEVEL_IMAGE = "nvidia/cuda:13.2.0-devel-ubuntu24.04"
+PINNED_TRANSFORMERS_SPEC = (
+    "git+https://github.com/huggingface/transformers.git@50e35cc0ca18ec19b80653690de553e6decf74f5"
+)
 
 
 def build_modal_image() -> object:
     """Build the Modal container image from ``gpu/requirements-gpu.in``.
 
     Uses an NVIDIA CUDA ``devel`` base image so ``nvcc`` is available when
-    source-only CUDA extensions such as ``causal-conv1d`` build wheels.
+    source-only CUDA extensions such as ``causal-conv1d`` build wheels, then
+    overlays the pinned ``transformers`` revision without re-triggering vLLM's
+    ``transformers<5.21.0`` cap.
 
     Returns:
         A configured ``modal.Image`` containing the GPU dependencies and local packages.
@@ -131,6 +136,9 @@ def build_modal_image() -> object:
         )
         .apt_install("git", "build-essential", "ninja-build")
         .pip_install_from_requirements(str(GPU_REQUIREMENTS_PATH))
+        .run_commands(
+            f"python -m pip install --no-deps --force-reinstall {PINNED_TRANSFORMERS_SPEC}",
+        )
         .add_local_python_source("glm_flash_drafter", "gpu")
     )
 
