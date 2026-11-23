@@ -33,7 +33,7 @@ Before planning work, read `README.md` for the project goal and current mileston
 - Run `python -m glm_flash_drafter` and `./run-gates.sh` from the repo root.
   The bootstrap lockfile contains development tools; the GPU environment remains
   a separate, unvalidated integration decision.
-- Work in a Git worktree. If delegating, use `openai/gpt-6.1-sol`.
+- Work in a Git worktree.
 - Lessons: read `docs/learning/AUTHORING.md` before creating, revising, or
   reviewing lesson prose, numerical examples, or animations.
 
