@@ -143,6 +143,7 @@ def build_modal_image() -> object:
             f"python -m pip install --no-deps --force-reinstall {PINNED_TRANSFORMERS_SPEC}",
             "python -m pip install accelerate",
         )
+        .run_commands("python -m pip install 'kernels>=0.17.2,<0.18.0'")
         .add_local_python_source("glm_flash_drafter", "gpu")
     )
 
