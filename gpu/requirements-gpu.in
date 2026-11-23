@@ -3,6 +3,5 @@ safetensors
 vllm>=0.29.0
 flashinfer-python>=0.6.18
 flash-linear-attention
-causal-conv1d
 datasets
 modal

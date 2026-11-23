@@ -137,6 +137,8 @@ def build_modal_image() -> object:
         .apt_install("git", "build-essential", "ninja-build")
         .pip_install_from_requirements(str(GPU_REQUIREMENTS_PATH))
         .run_commands(
+            'CC=gcc CXX=g++ MAX_JOBS=2 TORCH_CUDA_ARCH_LIST="9.0;10.0" '
+            "python -m pip install --no-build-isolation causal-conv1d",
             f"python -m pip install --no-deps --force-reinstall {PINNED_TRANSFORMERS_SPEC}",
         )
         .add_local_python_source("glm_flash_drafter", "gpu")
