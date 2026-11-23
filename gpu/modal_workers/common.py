@@ -141,6 +141,7 @@ def build_modal_image() -> object:
             'CC=gcc CXX=g++ MAX_JOBS=2 TORCH_CUDA_ARCH_LIST="9.0;10.0" '
             "python -m pip install --no-build-isolation causal-conv1d",
             f"python -m pip install --no-deps --force-reinstall {PINNED_TRANSFORMERS_SPEC}",
+            "python -m pip install accelerate",
         )
         .add_local_python_source("glm_flash_drafter", "gpu")
     )
