@@ -17,7 +17,7 @@ layers =
     (glm_flash_drafter.__main__)
     (glm_flash_drafter.serving_eval) : (glm_flash_drafter.offline_eval) : (glm_flash_drafter.trainer) : (glm_flash_drafter.probe_screen)
     (glm_flash_drafter.drafter) : (glm_flash_drafter.target_adapter) : (glm_flash_drafter.regeneration)
-    (glm_flash_drafter.feature_cache) : (glm_flash_drafter.objectives) : (glm_flash_drafter.budget)
+    (glm_flash_drafter.feature_cache) : (glm_flash_drafter.objectives) : (glm_flash_drafter.budget) : (glm_flash_drafter.usage_weighted_mean)
     (glm_flash_drafter.features) : (glm_flash_drafter.references)
 # api sits above core: api may import core, core must never import api.
 # Layers wear parentheses so a fresh skeleton with only __init__.py passes;

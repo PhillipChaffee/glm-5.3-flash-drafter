@@ -226,6 +226,11 @@ An exact-resume checkpoint also includes the state needed to continue that run.
 **Feature slot**:
 One addressable vector group in the target model's capture pool, identified by its decoder layer index and stream mode (`raw_mean`, `concat4`, or `stream_0` through `stream_3`).
 
+**Usage-weighted mean**:
+A drafter context feature that combines the four residual streams after a decoder layer.
+Each stream's coefficient is its share in that layer's usage table divided by the sum of the four shares.
+The coefficients are fixed across tokens. The target model still uses its own unweighted final stream mean.
+
 **Width unit**:
 One `4096`-dimensional vector concatenated into the input of the drafter's context projection (`fc`).
 
