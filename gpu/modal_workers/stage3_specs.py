@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from glm_flash_drafter.drafter import PreFcSlotNorm
 
 _VALID_STREAM_MODES: frozenset[str] = frozenset(
-    {"raw_mean", "stream_0", "stream_1", "stream_2", "stream_3", "concat4"}
+    {"raw_mean", "usage_weighted_mean", "stream_0", "stream_1", "stream_2", "stream_3", "concat4"}
 )
 _VALID_PRE_FC_NORMS: dict[str, PreFcSlotNorm] = {
     "none": "none",

@@ -197,8 +197,8 @@ def derive_feature_block_seed(slot: FeatureSlot, base_seed: int = DEFAULT_SEED) 
     """Derive a deterministic 63-bit initialization seed for one ``fc`` feature slot block.
 
     Keyed by ``(base_seed, slot.slot_id, slot.normalization)`` via SHA-256 so identical
-    feature slots across different arms (such as ``M44`` in Arm G and Arm H) receive the
-    exact same ``fc`` block initialization.
+    feature slots across different arms receive the exact same ``fc`` block initialization.
+    The usage-weighted treatment inherits the corresponding raw mean's seed, not its identity.
 
     Args:
         slot: Context-feature slot whose ``fc`` input block is being initialized.
@@ -208,8 +208,11 @@ def derive_feature_block_seed(slot: FeatureSlot, base_seed: int = DEFAULT_SEED) 
         Deterministic non-negative 63-bit integer seed.
     """
     _require_int(base_seed, "base_seed", minimum=0)
+    seed_slot_id = (
+        f"M{slot.boundary_index}" if slot.stream_mode == "usage_weighted_mean" else slot.slot_id
+    )
     key_bytes = json.dumps(
-        [base_seed, slot.slot_id, slot.normalization],
+        [base_seed, seed_slot_id, slot.normalization],
         separators=(",", ":"),
     ).encode("utf-8")
     digest = hashlib.sha256(key_bytes).digest()

@@ -224,7 +224,7 @@ Saved drafter parameters and configuration from a training run.
 An exact-resume checkpoint also includes the state needed to continue that run.
 
 **Feature slot**:
-One addressable vector group in the target model's capture pool, identified by its decoder layer index and stream mode (`raw_mean`, `concat4`, or `stream_0` through `stream_3`).
+One addressable vector group in the target model's capture pool, identified by its decoder layer index and stream mode (`raw_mean`, `usage_weighted_mean`, `concat4`, or `stream_0` through `stream_3`).
 
 **Usage-weighted mean**:
 A drafter context feature that combines the four residual streams after a decoder layer.

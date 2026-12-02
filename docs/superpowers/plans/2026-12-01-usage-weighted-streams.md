@@ -7,7 +7,7 @@ Compare A with A, G with G, and B with B. Keep the prior controls and reports in
 
 ## Fixed weights
 
-Use the overview in `docs/research/glm-5.3-flash-stream-usage-by-layer.md`, supplied with the experiment.
+Use the [stream usage overview](../../research/glm-5.3-flash-stream-usage-by-layer.md), supplied with the experiment.
 It averages attention and FFN read and write shares over 11 word tokens from two prompts.
 These shares suggest a weighting to test. They do not measure usefulness for predicting the next token.
 

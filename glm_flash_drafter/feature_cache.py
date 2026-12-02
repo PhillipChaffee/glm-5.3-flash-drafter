@@ -30,6 +30,7 @@ _META_FILENAME = "samples_meta.jsonl"
 
 _VALID_STREAM_MODES: dict[str, StreamMode] = {
     "raw_mean": "raw_mean",
+    "usage_weighted_mean": "usage_weighted_mean",
     "stream_0": "stream_0",
     "stream_1": "stream_1",
     "stream_2": "stream_2",

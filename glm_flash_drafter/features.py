@@ -13,7 +13,9 @@ HC_MULT = 4
 DSA_DECODER_INDICES: tuple[int, ...] = (3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43)
 DENSE_FFN_DECODER_INDICES: tuple[int, ...] = (0, 1, 2)
 
-type StreamMode = Literal["raw_mean", "stream_0", "stream_1", "stream_2", "stream_3", "concat4"]
+type StreamMode = Literal[
+    "raw_mean", "usage_weighted_mean", "stream_0", "stream_1", "stream_2", "stream_3", "concat4"
+]
 
 _FULL_STREAM_DECODERS: tuple[int, ...] = (2, 3, 8, 17, 26, 29, 31, 35, 41, 42, 43, 44)
 _MEAN_ONLY_DECODERS: tuple[int, ...] = (19, 27, 39)
@@ -61,6 +63,8 @@ class FeatureSlot:
         """Return the canonical slot identifier using CONTEXT.md boundary notation."""
         if self.stream_mode == "raw_mean":
             return f"M{self.boundary_index}"
+        if self.stream_mode == "usage_weighted_mean":
+            return f"B{self.boundary_index}.usage_weighted_mean"
         if self.stream_mode == "concat4":
             return f"B{self.boundary_index}.concat4"
         stream_index = self.stream_mode.removeprefix("stream_")
