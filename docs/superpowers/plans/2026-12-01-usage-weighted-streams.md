@@ -41,6 +41,13 @@ Each layer still supplies one 4,096-element vector. Keep the raw layer-44 teache
    Weight each sampled family by its eligible anchor count so that the confidence interval estimates the same quantity as the pooled score.
    Reject non-finite distances. Compare the final training cursor, AdamW settings, historical per-family scores, and position-level control results before timing.
 
+The initial runner stopped A and G when historical raw `S_tau` differed by more than `0.000010` absolute.
+That tolerance did not come from repeat measurements. It was not a threshold for a useful improvement.
+Following the operator's direction, train both arms and keep those failures on record.
+For the treatment effect, use the fresh raw score on the same inputs as the weighted score.
+Check checkpoint identity, token and teacher equality, layer ordering, masks, finite values, and validation families directly.
+Repeat raw measurements and report numerical drift. If drift is comparable to the weighted gain, do not use that gain to rank the arms.
+
 ## Serving comparison
 
 1. Feed vLLM the same weighted feature used in training. Capture completed streams before their ordinary mean.
