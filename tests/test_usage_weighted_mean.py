@@ -12,7 +12,9 @@ from glm_flash_drafter.feature_cache import (
     FeatureCacheWriter,
 )
 from glm_flash_drafter.features import CANONICAL_ARMS, HC_MULT, HIDDEN_SIZE, FeatureSet, FeatureSlot
+from glm_flash_drafter.paired_stream_comparison import paired_anchor_interval
 from glm_flash_drafter.trainer import derive_feature_block_seed
+from gpu.modal_workers import stage3_train
 from gpu.modal_workers.usage_weighted_cache import DECODERS, PAIRED_SLOTS, write_paired_sample
 
 
@@ -85,3 +87,18 @@ def test_paired_cache_preserves_masks_raw_features_and_unweighted_teacher(tmp_pa
     assert pair.teacher_bytes == teacher
     assert pair.loss_mask == (0, 1)
     assert pair.token_ids == (7, 8)
+
+
+def test_family_resampling_preserves_the_pooled_anchor_effect() -> None:
+    raw = {"short": 1.5, "long": 1.5}
+    weighted = {"short": 1.0, "long": 1.75}
+    interval = paired_anchor_interval(raw, weighted, {"short": 1, "long": 9})
+    # Equal family weights give -0.125; the ten held-out anchors give +0.175.
+    assert interval.mean == pytest.approx(0.175)
+    assert interval.lower_bound == pytest.approx(-0.5)
+    assert interval.upper_bound == pytest.approx(0.25)
+
+
+def test_nonfinite_distance_never_counts_as_a_perfect_prediction() -> None:
+    with pytest.raises(ValueError, match=r"opb.*anchor 19"):
+        stage3_train._finite_overlaps([0.1, float("nan")], "opb", 19)

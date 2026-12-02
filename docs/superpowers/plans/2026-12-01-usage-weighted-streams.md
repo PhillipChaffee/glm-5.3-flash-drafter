@@ -37,7 +37,9 @@ Each layer still supplies one 4,096-element vector. Keep the raw layer-44 teache
 3. Train three new checkpoints from the original initialization, with the same projection weights as the corresponding raw arm, seed, optimizer, token order, and exposure.
    Match initialization hashes to the old runs. Use separate checkpoint identities. Do not fine-tune the finished raw checkpoints for additional steps.
 4. Re-evaluate the three saved raw checkpoints on the same held-out anchors. Reconcile with the old scores before comparing the treatments.
-   Report weighted minus raw for `S_tau`, first-token survival, and survival at all eight positions. Bootstrap paired differences by prompt family.
+   Report weighted minus raw for `S_tau`, first-token survival, and survival at all eight positions. Resample paired families.
+   Weight each sampled family by its eligible anchor count so that the confidence interval estimates the same quantity as the pooled score.
+   Reject non-finite distances. Compare the final training cursor, AdamW settings, historical per-family scores, and position-level control results before timing.
 
 ## Serving comparison
 
@@ -63,3 +65,6 @@ Reserve before each paid stage, bound worker timeouts, and stop if the next stag
 The previous training attempts for A, G, and B together cost about $27. The last live comparison cost $25.92.
 The new comparison also needs a weighted capture implementation, qualification, and more engine passes.
 The approved ceiling for this pilot is $125, including incremental storage.
+Modal's [current price](https://modal.com/pricing) is $4.9896 per H200-hour, above the historical ledger rate.
+Reconcile the experiment's own app IDs against provider charges before reserving another stage. Include a margin for billing delays.
+Archive the new checkpoints and reports before releasing temporary storage. Never delete the source cache or the original raw controls.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import tempfile
 import time
@@ -669,6 +670,15 @@ def _execute_stage3_train_arm(  # noqa: PLR0913 - GPU worker configuration surfa
     }
 
 
+def _finite_overlaps(
+    distances: Sequence[float], record_id: str, anchor_pos: int
+) -> tuple[float, ...]:
+    if not all(math.isfinite(value) for value in distances):
+        message = f"Non-finite TV distance for record {record_id!r} at anchor {anchor_pos}."
+        raise ValueError(message)
+    return tuple(max(0.0, min(1.0, 1.0 - value)) for value in distances)
+
+
 def _evaluate_sample_blocks(
     runtime: _WorkerRuntime, sample: CachedSampleView, width_units: int
 ) -> list[_offline.AnchorEvalRecord]:
@@ -682,7 +692,7 @@ def _evaluate_sample_blocks(
         draft_probs = functional.softmax(draft_logits, dim=-1)
         teacher_probs = functional.softmax(teacher_logits, dim=-1)
         tv = 0.5 * (teacher_probs - draft_probs).abs().sum(dim=-1).squeeze(0)
-        overlaps = tuple(max(0.0, min(1.0, 1.0 - float(val))) for val in tv.tolist())
+        overlaps = _finite_overlaps(tv.tolist(), sample.record_id, block.anchor_pos)
         records.append(
             _offline.AnchorEvalRecord(
                 sample.family, domain, block.anchor_pos, block.full_eight_eligible, overlaps
@@ -771,6 +781,11 @@ def _offline_report_from_dict(raw: Mapping[str, Any]) -> _offline.OfflineArmRepo
         {str(k): float(v) for k, v in raw["by_domain_s_tau"].items()},
         {str(k): float(v) for k, v in raw["by_length_bin_s_tau"].items()},
         {str(k): float(v) for k, v in raw["family_s_tau"].items()},
+        {str(k): int(v) for k, v in raw.get("family_eligible_counts", {}).items()},
+        {
+            str(k): tuple(float(x) for x in values)
+            for k, values in raw.get("family_survival_by_pos", {}).items()
+        },
     )
 
 

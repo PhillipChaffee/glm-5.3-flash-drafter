@@ -1,7 +1,7 @@
 """Standalone Stage 3 offline held-out feature-cache evaluator and arm ranking."""
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from glm_flash_drafter.objectives import compute_anchor_acceptance_proxy, paired_family_bootstrap
 
@@ -40,6 +40,8 @@ class OfflineArmReport:
         by_domain_s_tau: Mean ``S_tau`` stratified by prompt domain on eligible anchors.
         by_length_bin_s_tau: Mean ``S_tau`` stratified by context-length bin on eligible anchors.
         family_s_tau: Mean ``S_tau`` per prompt family on eligible anchors.
+        family_eligible_counts: Eligible anchor count per family for weighted resampling.
+        family_survival_by_pos: Mean cumulative survival by position within each family.
     """
 
     arm_name: str
@@ -51,6 +53,8 @@ class OfflineArmReport:
     by_domain_s_tau: dict[str, float]
     by_length_bin_s_tau: dict[str, float]
     family_s_tau: dict[str, float]
+    family_eligible_counts: dict[str, int] = field(default_factory=dict)
+    family_survival_by_pos: dict[str, tuple[float, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -125,6 +129,12 @@ def summarize_offline_arm(
     short_bin = f"<={long_context_threshold}"
     long_bin = f">{long_context_threshold}"
 
+    family_overlaps: dict[str, list[tuple[float, ...]]] = {}
+    for record in eligible_records:
+        family_overlaps.setdefault(record.family_id, []).append(record.overlaps)
+    family_metrics = {
+        key: compute_anchor_acceptance_proxy(rows) for key, rows in family_overlaps.items()
+    }
     return OfflineArmReport(
         arm_name=arm_name,
         s_tau=primary.s_tau,
@@ -137,7 +147,11 @@ def summarize_offline_arm(
             eligible_records,
             lambda rec: short_bin if rec.context_len <= long_context_threshold else long_bin,
         ),
-        family_s_tau=_group_s_tau(eligible_records, lambda rec: rec.family_id),
+        family_s_tau={key: metric.s_tau for key, metric in family_metrics.items()},
+        family_eligible_counts={key: len(rows) for key, rows in family_overlaps.items()},
+        family_survival_by_pos={
+            key: metric.survival_by_pos for key, metric in family_metrics.items()
+        },
     )
 
 
