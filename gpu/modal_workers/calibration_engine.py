@@ -1,0 +1,285 @@
+"""Local vLLM 0.34 adapter for one warm TP4 native Arm A producer."""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+import shutil
+import subprocess
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from importlib import import_module
+from pathlib import Path
+from tempfile import mkdtemp
+from typing import TYPE_CHECKING, Any
+
+from gpu.modal_workers.calibration_contract import (
+    ASSETS,
+    BATCH_TOKENS,
+    CONTEXT,
+    STOPS,
+    TENSOR_PARALLEL,
+    WEIGHT_EVIDENCE,
+    Json,
+    capture_recipe,
+    connector_settings,
+    engine_settings,
+    file_sha,
+    read_json,
+    require,
+    sampling_settings,
+    sha,
+)
+from gpu.modal_workers.calibration_journal import check_time
+from gpu.modal_workers.combined_requests import completed_capture_requests
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from gpu.modal_workers.calibration_contract import Turn
+    from gpu.modal_workers.calibration_history import Prompt
+
+_MOUNT_TEMPLATE = "0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5"
+_INDEX = "3c3f40366a53c3fd7974b4eab7881a365a98c2a4329150befebab99fe7c18b05"
+_WEIGHT_SHARDS = 62
+
+
+@dataclass(frozen=True)
+class Request:
+    """One verified source turn, its rendered prompt and its separate attempt directory."""
+
+    turn: Turn
+    prompt: Prompt
+    path: Path
+
+
+@dataclass(frozen=True)
+class Completion:
+    """The original finished engine result and the completed connector spool path."""
+
+    request_id: str
+    prompt_ids: list[int]
+    output_ids: list[int]
+    finish: str
+    stop: int | str | None
+    connector: Path | None
+
+
+def _verify_weights(weights: Path, assets: Path) -> None:
+    path = assets / "target-weight-metadata.json"
+    require(file_sha(path) == WEIGHT_EVIDENCE, "Wrong weight metadata receipt.")
+    evidence = read_json(path)
+    require(
+        evidence["model_pin"] == capture_recipe()["target_revision"]
+        and evidence["matches"] == len(evidence["shards"]) == _WEIGHT_SHARDS,
+        "Wrong weight revision.",
+    )
+    for name, digest in {
+        **ASSETS,
+        "chat_template.jinja": _MOUNT_TEMPLATE,
+        "model.safetensors.index.json": _INDEX,
+    }.items():
+        require(file_sha(weights / name) == digest, f"Wrong mounted target asset: {name}")
+    for row in evidence["shards"]:
+        name = Path(row["weight_key"]).name
+        meta = weights / ".cache/huggingface/download" / (name + ".metadata")
+        require(
+            (weights / name).stat().st_size == row["declared_weight_bytes"]
+            and file_sha(meta) == row["download_sidecar_sha256"]
+            and meta.read_text("utf-8").splitlines()[1] == row["pin_lfs_sha256"],
+            f"Wrong pinned target weight shard: {name}",
+        )
+
+
+def _runtime(llm: Any) -> None:  # noqa: ANN401 - vLLM is absent from the bootstrap environment
+    cfg = llm.llm_engine.vllm_config
+    model, spec = cfg.model_config, cfg.speculative_config
+    require(
+        list(spec.draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids) == [43, 44, 45]
+        and spec.method == "extract_hidden_states"
+        and model.hf_config.model_type == "glm5_next",
+        "Wrong target model or Arm A boundaries.",
+    )
+    require(
+        cfg.parallel_config.tensor_parallel_size == TENSOR_PARALLEL
+        and cfg.parallel_config.pipeline_parallel_size == 1
+        and model.enforce_eager
+        and model.max_model_len == CONTEXT
+        and model.logprobs_mode == "raw_logprobs"
+        and cfg.scheduler_config.max_num_batched_tokens == BATCH_TOKENS
+        and not cfg.cache_config.enable_prefix_caching,
+        "Resolved vLLM engine differs from native qualification.",
+    )
+    require(
+        sha(llm.chat_template.encode()) == ASSETS["chat_template.jinja"]
+        and llm.get_tokenizer().eos_token_id == STOPS[0],
+        "Engine tokenizer or template differs.",
+    )
+
+
+def _ready_connector(raw_path: str, spool: Path, deadline: float) -> Path:
+    path = Path(raw_path)
+    require(
+        path.parent == spool and path.suffix == ".safetensors" and not path.is_symlink(),
+        "Untrusted connector path.",
+    )
+    lock = Path(str(path) + ".lock")
+    require(not lock.is_symlink(), "Untrusted connector lock.")
+    with lock.open("rb") as handle:
+        while True:
+            check_time(deadline)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        require(path.is_file() and path.stat().st_nlink == 1, "Missing finished connector.")
+    return path
+
+
+class _ProgressSteps:
+    """Expose decode progress without changing the batched external-ID matcher."""
+
+    def __init__(self, engine: Any, progress: Callable[[], None]) -> None:  # noqa: ANN401
+        self.engine = engine
+        self.output_processor = engine.output_processor
+        self.has_unfinished_requests = engine.has_unfinished_requests
+        self.abort_request = engine.abort_request
+        self.progress = progress
+
+    def step(self) -> list[Any]:
+        """Advance vLLM once and give the journal an opportunity to publish a heartbeat."""
+        outputs = list(self.engine.step())
+        self.progress()
+        return outputs
+
+
+class NativeEngine:
+    """Adapter for local engine IDs, completed tensor writes and deterministic sampling."""
+
+    def __init__(self, llm: Any, spool: Path) -> None:  # noqa: ANN401
+        """Bind to a single engine instance and its private connector spool."""
+        self.llm = llm
+        self.spool = spool
+
+    def enqueue(self, batch: list[Request]) -> list[tuple[str, str]]:
+        """Return the live internal/external request-ID pair for each submitted prompt."""
+        sampling = import_module("vllm").SamplingParams
+        kind = import_module("vllm.sampling_params").RequestOutputKind.FINAL_ONLY
+        internal = self.llm.enqueue(
+            prompts=[{"prompt_token_ids": r.prompt.ids} for r in batch],
+            sampling_params=[
+                sampling(**sampling_settings(), seed=r.turn.generation_seed, output_kind=kind)
+                for r in batch
+            ],
+            use_tqdm=False,
+        )
+        states = self.llm.llm_engine.output_processor.request_states
+        return [(i, states[i].external_req_id) for i in internal]
+
+    def outputs(
+        self, internal: list[str], deadline: float, progress: Callable[[], None]
+    ) -> Iterator[tuple[int, Completion]]:
+        """Associate finishes with their input indices before exposing connector bytes."""
+        engine = _ProgressSteps(self.llm.llm_engine, progress)
+        for index, output in completed_capture_requests(engine, internal, deadline=deadline):
+            require(
+                len(output.outputs) == 1 and output.outputs[0].index == 0, "Wrong sample count."
+            )
+            result = output.outputs[0]
+            path = None
+            if output.kv_transfer_params and output.kv_transfer_params.get("hidden_states_path"):
+                path = _ready_connector(
+                    output.kv_transfer_params["hidden_states_path"], self.spool, deadline
+                )
+            require(
+                result.finish_reason != "stop" or path is not None,
+                "Stopped result has no connector.",
+            )
+            yield (
+                index,
+                Completion(
+                    output.request_id,
+                    list(output.prompt_token_ids),
+                    list(result.token_ids),
+                    result.finish_reason,
+                    result.stop_reason,
+                    path,
+                ),
+            )
+
+    def cleanup(self, path: Path) -> None:
+        """Release a connector only after its retained or rejected outcome is durable."""
+        connector = import_module(
+            "vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connector"
+        )
+        connector.cleanup_hidden_states(str(path))
+
+    def abort(self, internal: list[str]) -> None:
+        """Abort only outstanding requests that the engine still owns."""
+        live = self.llm.llm_engine.output_processor.request_states
+        ids = [i for i in internal if i in live]
+        if ids:
+            self.llm.llm_engine.abort_request(ids, internal=True)
+
+    def progress(self) -> Json:
+        """Snapshot actual decoded token counts and spool bytes without waiting on a writer."""
+        states = self.llm.llm_engine.output_processor.request_states.values()
+        tokens = {s.external_req_id: s.detokenizer.num_output_tokens() for s in states}
+        return {
+            "decoded_tokens": tokens,
+            "spool_bytes": sum(p.stat().st_size for p in self.spool.glob("*.safetensors")),
+        }
+
+
+@contextmanager
+def open_engine(weights: Path, assets: Path) -> Iterator[NativeEngine]:
+    """Validate the mounted weights and open one qualified warm engine for this invocation."""
+    require(
+        all(
+            os.environ.get(k) == v
+            for k, v in {
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "VLLM_DEEP_GEMM_WARMUP": "skip",
+            }.items()
+        ),
+        "Set the qualified offline and GPU warmup environment before worker startup.",
+    )
+    _verify_weights(weights, assets)
+    torch, vllm = import_module("torch"), import_module("vllm")
+    tool = shutil.which("nvidia-smi")
+    if tool is None:
+        msg = "Expected nvidia-smi on the qualified runtime."
+        raise ValueError(msg)
+    devices = subprocess.check_output(  # noqa: S603 - fixed local query, no shell or user arguments
+        [tool, "--query-gpu=name,uuid", "--format=csv,noheader"], text=True, timeout=5
+    ).splitlines()
+    require(
+        vllm.__version__ == "0.34.0"
+        and len(set(devices)) == len(devices) == TENSOR_PARALLEL
+        and all("H200" in name for name in devices),
+        "Expected vLLM 0.34.0 and four H200s.",
+    )
+    torch.set_num_threads(2)
+    spool = Path(mkdtemp(prefix="native-calibration-")).resolve()
+    try:
+        llm = vllm.LLM(
+            model=str(weights),
+            tokenizer=str(assets),
+            chat_template=str(assets / "chat_template.jinja"),
+            kv_transfer_config=connector_settings(str(spool)),
+            **engine_settings(),
+        )
+        try:
+            _runtime(llm)
+            yield NativeEngine(llm, spool)
+        finally:
+            llm.llm_engine.engine_core.shutdown()
+    except BaseException:
+        logging.getLogger(__name__).exception("Unconfirmed original connector spool: %s", spool)
+        raise
+    else:
+        shutil.rmtree(spool)

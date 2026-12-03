@@ -1,0 +1,407 @@
+"""Collect one fixed calibration shard; the caller owns the allocation, deadline and Volume."""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from gpu.modal_workers.calibration_contract import (
+    BATCH_SIZE,
+    SHARD_NAMES,
+    Json,
+    canonical,
+    capture_recipe,
+    file_sha,
+    put_json,
+    read_json,
+    require,
+)
+from gpu.modal_workers.calibration_engine import Completion, NativeEngine, Request, open_engine
+from gpu.modal_workers.calibration_history import Renderer
+from gpu.modal_workers.calibration_journal import (
+    admit,
+    check_time,
+    connector_size,
+    copy_connector,
+    entries,
+    inspect_attempt,
+    shard_owner,
+    source_intent,
+    start_intent,
+    turn_path,
+)
+from gpu.modal_workers.calibration_queue import Queue, load_queue
+from gpu.modal_workers.calibration_state import Shard, TurnState
+from gpu.modal_workers.calibration_storage import (
+    StorageLimitError,
+    bound_shard_writes,
+    observed_peak_shard_bytes,
+)
+from gpu.modal_workers.calibration_window import FamilyBalance, next_families
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from gpu.modal_workers.calibration_contract import Turn
+
+_HEARTBEAT_SECONDS = 30
+
+
+@dataclass
+class _Family:
+    turns: list[Turn]
+    ancestors: list[tuple[str, Json]] = field(default_factory=list)
+    current: TurnState | None = None
+
+    def balance(self) -> FamilyBalance:
+        ready = self.current is not None and self.current.state not in ("rejected", "held")
+        return FamilyBalance(
+            self.turns[0].family_id,
+            sum(len(raw["output_token_ids"]) for _, raw in self.ancestors),
+            len(self.turns) - len(self.ancestors) if ready else 0,
+            bool(self.ancestors or (self.current and self.current.attempts)),
+        )
+
+    def advance(self, shard: Shard, commit: Callable[[], None], deadline: float) -> bool:
+        while len(self.ancestors) < len(self.turns):
+            check_time(deadline)
+            depth = len(self.ancestors)
+            self.current = shard.inspect(self.turns[: depth + 1], self.ancestors, commit)
+            if self.current.state != "committed":
+                # No descendant can have a generation without a committed predecessor.
+                require(
+                    not any(
+                        turn_path(shard.root, shard.queue, t).exists()
+                        for t in self.turns[depth + 1 :]
+                    ),
+                    "Orphaned descendant.",
+                )
+                return self.current.state not in ("rejected", "held")
+            self.ancestors.append(self.current.ancestor())
+        self.current = None
+        return False
+
+    def request(self, shard: Shard, invocation: str) -> Request:
+        if self.current is None or self.current.prompt is None:
+            msg = "No eligible turn to enqueue."
+            raise ValueError(msg)
+        state = self.current
+        prompt = self.current.prompt
+        path = turn_path(shard.root, shard.queue, state.turn)
+        return Request(
+            state.turn,
+            prompt,
+            start_intent(path, source_intent(state.turn, prompt, shard.owner), invocation),
+        )
+
+
+@dataclass
+class _Run:
+    shard: Shard
+    invocation: Path
+    deadline: float
+    commit: Callable[[], None]
+    interrupt_after: int | None
+    accepted: int = 0
+    last_progress: float = 0.0
+    outstanding: dict[str, str] = field(default_factory=dict)
+    engine_progress: Callable[[], Json] = dict
+    peak_spool_bytes: int = 0
+
+    def progress(self, event: str = "decoding") -> None:
+        now = time.monotonic()
+        if event == "decoding" and now - self.last_progress < _HEARTBEAT_SECONDS:
+            return
+        measured = self.engine_progress()
+        self.peak_spool_bytes = max(self.peak_spool_bytes, measured.get("spool_bytes", 0))
+        row = {
+            "event": event,
+            "time_ns": time.time_ns(),
+            "accepted_this_invocation": self.accepted,
+            "invocation_id": self.invocation.name,
+            "outstanding": self.outstanding.copy(),
+            "engine": measured,
+            "observed_peak_spool_bytes": self.peak_spool_bytes,
+            "observed_peak_shard_bytes": observed_peak_shard_bytes(),
+        }
+        put_json(self.invocation / "progress.json", row, replace=True)
+        self.commit()
+        print(canonical(row).decode(), flush=True)  # noqa: T201 - remote watchdog consumes stdout
+        self.last_progress = now
+
+    def _persist(self, request: Request, result: Completion) -> TurnState:
+        path = request.path
+        ack = read_json(path / "enqueued.json")
+        require(
+            result.request_id == ack["external_id"] and result.prompt_ids == request.prompt.ids,
+            "Mismatched final request ID or engine prompt.",
+        )
+        final = {
+            "request_id": result.request_id,
+            "prompt_token_ids": result.prompt_ids,
+            "output_token_ids": result.output_ids,
+            "finish_reason": result.finish,
+            "stop_reason": result.stop,
+            "final_time_ns": time.time_ns(),
+        }
+        if result.finish == "stop":
+            if result.connector is None:
+                msg = "No original connector on stopped request."
+                raise ValueError(msg)
+            size = connector_size(result.connector)
+            final.update(file_sha256=file_sha(result.connector), stored_bytes=size)
+        put_json(path / "final.json", final)
+        self.commit()
+        expected = source_intent(request.turn, request.prompt, self.shard.owner)
+        if result.finish == "stop" and result.connector is not None:
+            inspect_attempt(self.shard.root, path, request.turn, expected)
+            try:
+                copy_connector(result.connector, path, self.deadline)
+            except StorageLimitError as exc:
+                put_json(
+                    path / "storage.json",
+                    {
+                        "final_sha256": file_sha(path / "final.json"),
+                        "connector_bytes": size,
+                        "time_ns": time.time_ns(),
+                        "detail": str(exc),
+                    },
+                )
+                self.commit()
+                raise
+        attempt = inspect_attempt(self.shard.root, path, request.turn, expected)
+        if attempt.state == "recoverable":
+            attempt = admit(self.shard.root, attempt, self.commit)
+        require(attempt.state in ("committed", "rejected"), "Incomplete connector copy.")
+        return TurnState(request.turn, attempt.state, [attempt], request.prompt)
+
+    def batch(self, engine: NativeEngine, families: list[_Family]) -> None:
+        requests = [family.request(self.shard, self.invocation.name) for family in families]
+        self.commit()  # Durable intents do not establish that vLLM accepted a request.
+        check_time(self.deadline)
+        pairs = engine.enqueue(requests)
+        internal = [i for i, _ in pairs]
+        try:
+            self._ack(requests, pairs)
+            for j, result in engine.outputs(internal, self.deadline, self.progress):
+                check_time(self.deadline)
+                require(
+                    0 <= j < len(requests)
+                    and self.outstanding.get(result.request_id) == requests[j].turn.turn_id,
+                    "Unknown or repeated final delivery.",
+                )
+                self._finish(families[j], requests[j], result, engine)
+            if self.outstanding:
+                check_time(self.deadline)
+                msg = "Engine returned without all enqueued results."
+                raise RuntimeError(msg)
+        except (TimeoutError, StorageLimitError) as exc:
+            self._cutoffs(
+                requests, "deadline" if isinstance(exc, TimeoutError) else "storage_limit"
+            )
+            raise
+        finally:
+            engine.abort(internal)
+
+    def _cutoffs(self, requests: list[Request], reason: str) -> None:
+        for request in requests:
+            ack = request.path / "enqueued.json"
+            if ack.exists() and not (request.path / "final.json").exists():
+                put_json(
+                    request.path / "cutoff.json",
+                    {"reason": reason, "time_ns": time.time_ns(), "enqueue_sha256": file_sha(ack)},
+                )
+        self.commit()
+
+    def _finish(
+        self, family: _Family, request: Request, result: Completion, engine: NativeEngine
+    ) -> None:
+        family.current = state = self._persist(request, result)
+        if state.state == "committed":
+            family.ancestors.append(state.ancestor())
+            self.accepted += 1
+        if result.connector is not None:
+            engine.cleanup(result.connector)
+        del self.outstanding[result.request_id]
+        self.progress(state.state)
+
+    def _ack(self, requests: list[Request], pairs: list[tuple[str, str]]) -> None:
+        require(
+            len({i for i, _ in pairs}) == len({e for _, e in pairs}) == len(requests),
+            "Expected distinct internal and external engine request IDs.",
+        )
+        for request, (internal, external) in zip(requests, pairs, strict=True):
+            put_json(
+                request.path / "enqueued.json",
+                {
+                    "internal_id": internal,
+                    "external_id": external,
+                    "enqueue_time_ns": time.time_ns(),
+                    "intent_sha256": file_sha(request.path / "intent.json"),
+                },
+            )
+            self.outstanding[external] = request.turn.turn_id
+        self.progress("enqueued")
+
+    def _window(self, indexed: dict[str, _Family], target: int | None) -> list[_Family]:
+        limit = (
+            BATCH_SIZE
+            if self.interrupt_after is None
+            else min(BATCH_SIZE, self.interrupt_after - self.accepted)
+        )
+        ids = next_families([f.balance() for f in indexed.values()], limit, target)
+        return [indexed[i] for i in ids]
+
+    def _drain(self, indexed: dict[str, _Family], target: int | None, engine: NativeEngine) -> bool:
+        while batch := self._window(indexed, target):
+            check_time(self.deadline)
+            self.batch(engine, batch)
+            if self.accepted == self.interrupt_after:
+                return False
+            for family in batch:
+                family.advance(self.shard, self.commit, self.deadline)
+        return True
+
+    def collect(
+        self,
+        families: list[_Family],
+        weights: Path,
+        assets: Path,
+        target_positions: int | None = None,
+    ) -> str:
+        indexed = {f.turns[0].family_id: f for f in families}
+        for family in families:
+            family.advance(self.shard, self.commit, self.deadline)
+        if any(f.current and f.current.state == "storage_blocked" for f in families):
+            return "storage_limit"
+
+        if self._window(indexed, target_positions):
+            self.progress("starting_engine")
+            check_time(self.deadline)
+            with open_engine(weights, assets) as engine:
+                self.engine_progress = engine.progress
+                self.progress("engine_ready")
+                if not self._drain(indexed, target_positions, engine):
+                    return "interrupted"
+        if (
+            target_positions is not None
+            and sum(f.balance().retained_positions for f in families) >= target_positions
+        ):
+            return "family_boundary"
+        return "blocked" if any(f.current is not None for f in families) else "complete"
+
+
+def _open_shard(root: Path, queue: Queue, assets: Path, commit: Callable[[], None]) -> Shard:
+    entries(root, {*SHARD_NAMES, "calibration-run.json"})
+    owner = shard_owner(root, queue)
+    directory = root / queue.name
+    directory.mkdir(exist_ok=True)
+    if not (directory / "owner.json").exists():
+        entries(directory, set())
+    entries(directory, {"owner.json", "recipe.json", "turns", "invocations"})
+    put_json(directory / "owner.json", owner)
+    put_json(directory / "recipe.json", capture_recipe())
+    for subdir in ("turns", "invocations"):
+        (directory / subdir).mkdir(exist_ok=True)
+    entries(directory / "turns", {t.turn_id for t in queue.turns})
+    commit()
+    return Shard(root, queue, owner, Renderer(assets))
+
+
+def run_calibration_shard(  # noqa: PLR0913 - controller interface
+    *,
+    queue_path: str,
+    output_root: str,
+    weights_path: str,
+    assets_path: str,
+    commit: Callable[[], None],
+    deadline: float,
+    interrupt_after: int | None = None,
+) -> Json:
+    """Resume one shard. Deadline includes cold start; a host watchdog bounds native blocking calls.
+
+    The caller supplies a dedicated output root with a shared calibration-run.json UUID4,
+    an exclusive writer for this shard, the mounted target, pinned assets and weight receipt.
+    Return complete, blocked, interrupted, deadline or storage_limit. Each shard has a
+    fixed 16 GiB logical-byte cap; 1 MiB is reserved for host tracking.
+    Source/engine/storage discrepancies raise and leave the evidence in place.
+    """
+    require(math.isfinite(deadline), "An absolute finite monotonic deadline is required.")
+    require(
+        interrupt_after is None or (type(interrupt_after) is int and interrupt_after > 0),
+        "interrupt_after must be a positive number of new acceptances.",
+    )
+    supplied = Path(queue_path)
+    queue = load_queue(supplied.parent.resolve(strict=True) / supplied.name)
+    root, assets = Path(output_root).resolve(strict=True), Path(assets_path).resolve(strict=True)
+    invocation = root / queue.name / "invocations" / str(uuid4())
+    start = {
+        "invocation_id": invocation.name,
+        **shard_owner(root, queue),
+        "start_time_ns": time.time_ns(),
+        "deadline_monotonic": deadline,
+        "start_monotonic": time.monotonic(),
+        "interrupt_after": interrupt_after,
+    }
+    with bound_shard_writes(root / queue.name):
+        try:
+            shard = _open_shard(root, queue, assets, commit)
+            invocation.mkdir()
+            put_json(invocation / "start.json", start)
+            commit()
+        except StorageLimitError as exc:
+            # Even a new receipt may not fit on an externally filled mount.
+            return {
+                **start,
+                "status": "storage_limit",
+                "detail": str(exc),
+                "end_time_ns": time.time_ns(),
+                "durable_end": False,
+                "accepted_this_invocation": 0,
+                "observed_committed_turns": 0,
+            }
+        return _invoke(
+            _Run(shard, invocation, deadline, commit, interrupt_after),
+            Path(weights_path),
+            assets,
+            start,
+        )
+
+
+def _invoke(run: _Run, weights: Path, assets: Path, start: Json) -> Json:
+    invocation, commit = run.invocation, run.commit
+    families = [_Family(family) for family in run.shard.queue.families]
+    detail = None
+    try:
+        status = run.collect(families, weights, assets)
+    except TimeoutError:
+        status = "deadline"
+    except StorageLimitError as exc:
+        status, detail = "storage_limit", str(exc)
+    except Exception as exc:
+        put_json(
+            invocation / "error.json",
+            {"type": type(exc).__name__, "detail": str(exc), "time_ns": time.time_ns()},
+        )
+        commit()
+        raise
+    result = {
+        **start,
+        "status": status,
+        "detail": detail,
+        "durable_end": True,
+        "end_time_ns": time.time_ns(),
+        "accepted_this_invocation": run.accepted,
+        "observed_peak_spool_bytes": run.peak_spool_bytes,
+        "observed_peak_shard_bytes": observed_peak_shard_bytes(),
+        "observed_committed_turns": sum(len(f.ancestors) for f in families),
+        "observed_turn_states": dict(Counter(f.current.state for f in families if f.current)),
+    }
+    put_json(invocation / "end.json", result)
+    commit()
+    return result
