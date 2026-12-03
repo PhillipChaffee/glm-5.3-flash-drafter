@@ -1,6 +1,6 @@
 # Arm A native capture and exact checkpoint qualification
 
-Arm A trained on a saved GLM reply and resumed in a fresh process with identical results. The reply contained 5,123 tokens. The worker held the follow-up, so the 200-family calibration has not started.
+Arm A trained on a saved GLM reply and resumed in a fresh process with identical results. A second worker continued from that same reply and saved 3,480 new tokens. Both turns belong to the diagnostic, outside the production queues.
 
 ## First attempt: no reply to train on
 
@@ -18,7 +18,7 @@ The diagnostic volume contains 4,444 bytes of metadata. Its approved 30-day rete
 
 The [retry][retry] used the same 97 opening IDs, generation seed, and capture settings. It had a 50-minute worker limit and a $20 cap. The engine took 11 minutes 29 seconds to start. After it accepted the request, it reported the first token at 10.2 seconds and the final output at 11 minutes 26 seconds.
 
-The worker finished in 23 minutes 30 seconds. Modal reported $8.27 for the retry, bringing published verification spend to $33.69. The GPUs stopped and the reservation closed.
+The worker finished in 23 minutes 30 seconds. The GPUs stopped and the reservation closed. Modal initially reported $8.27 for the retry. The next billing report added $0.04929425, bringing the retry to $8.32 and cumulative verification spend at that point to $33.74. The earlier receipt retains the amounts available when the worker stopped.
 
 An independent readback found one immutable tensor with 5,219 rows. The trainer matched all 5,123 reply positions to their preceding feature rows, including the final stop token. These positions belong to the diagnostic. The production reserve still counts zero.
 
@@ -34,7 +34,13 @@ An uninterrupted CPU run applied the same two optimizer updates. The final weigh
 
 The reply contained one Fortran program and a separate sample of its printed output. The checker counted both fenced blocks as candidate programs and held the second turn. It did not reach the time limit.
 
-On local review, the program passed the existing checks for generating and printing 50 numbers. The 5,245-token follow-up input preserves the entire original reply, including the sample output. It fits the engine's context limit with the full output allowance. The target has not generated a reply to it.
+On local review, the program passed the existing checks for generating and printing 50 numbers. The 5,245-token follow-up input preserves the entire original reply, including the sample output. It fits the engine's context limit with the full output allowance.
+
+### The successor-only run
+
+A separate four-H200 worker used the saved 5,245 prompt IDs and the frozen seed. It generated only the follow-up. The reply stopped naturally after 3,480 tokens. Independent readback verified its predecessor hashes and all 8,724 feature rows.
+
+The trainer counted positions 5,245 through 8,724 inclusive, including the new terminal token. It counted zero positions from the earlier conversation. The production teacher reproduced the engine's top choice on all nine probes, with a maximum log-probability error of 0.000014. Modal initially posted $6.81 for this allocation and reported zero remaining tasks. [Multi-turn readback][successor]
 
 ## Capture contract
 
@@ -76,7 +82,7 @@ The CPU suite passed 255 tests with the pinned vLLM source available. The projec
 
 The earlier [vLLM probe][capture] matched all three layers at 70 positions. The retry also retained a naturally stopped native record. The older Transformers capture failed the compatibility check and remains separate.
 
-The remaining capture check is the prepared follow-up. A separately authorized worker can use its exact prompt IDs without regenerating the opening. Qualification requires a natural stop, a durable feature file, and an independent readback on this second turn.
+The multi-turn diagnostic passed. For production, the two-shard collector must also preserve its first committed records across an interruption, independently verify the mixed batch, and measure yield and cost on the fixed 200 families.
 
 ## Local evidence
 
@@ -93,3 +99,4 @@ The local files are under `artifacts/runs/glm53-arm-a-native-trainer-qualificati
 [boundary]: ../../tests/test_exact_training_ceiling.py
 [receipt]: arm-a-native-trainer-qualification.json
 [retry]: arm-a-native-trainer-retry.json
+[successor]: arm-a-native-trainer-successor.json

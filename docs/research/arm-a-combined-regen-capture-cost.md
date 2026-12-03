@@ -44,7 +44,7 @@ Consequently the batch supplies no denominator for dollars per million usable to
 The [corrected collector][collector] uses the live request map and aborts only unfinished internal IDs. Local tests cover out-of-order completions, cancellation, and unknown output IDs. It has not run on a paid GPU.
 
 The three original attempts stopped. Modal reported **$17.64** against the original **$20** verification cap.
-A later [diagnostic and its retry](arm-a-native-trainer-qualification.md) retained one 5,123-token reply. The retry cost $8.27 with a cold start. The 200-family calibration still needs to measure the price per million across retained and rejected replies.
+A later [diagnostic and its retry](arm-a-native-trainer-qualification.md) retained one 5,123-token reply. After a provider billing adjustment, the retry cost $8.32 with a cold start. The price per million across retained and rejected replies depends on the 200-family calibration.
 
 The native verification run was `ap-IhDEIU3wuW78cUJ1hiOkEA`. The local directory `artifacts/runs/glm53-arm-a-combined-capture/` contains the evidence.
 Use `native_gate_readback.json` for correctness, `raw-a-v3.json` for the failed timing result, `planning_scenarios.json` for the arithmetic, and `billing_closeout.json` for costs.
