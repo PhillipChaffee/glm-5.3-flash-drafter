@@ -43,8 +43,8 @@ The driver keyed its pending records by [internal queue IDs][queue] but compared
 Consequently the batch supplies no denominator for dollars per million usable tokens. It does **not** show that the model produced no responses.
 The [corrected collector][collector] uses the live request map and aborts only unfinished internal IDs. Local tests cover out-of-order completions, cancellation, and unknown output IDs. It has not run on a paid GPU.
 
-All three attempts stopped. Modal reported **$17.64** against the **$20** verification cap.
-To replace the scenarios with an observed price, run the corrected collector once, retain each completed response immediately, and divide the full batch cost by the supervised tokens read back from storage.
+The three original attempts stopped. Modal reported **$17.64** against the original **$20** verification cap.
+A later [two-turn diagnostic](arm-a-native-trainer-qualification.md) also reached its deadline without retaining a training record. The price per million still needs a batch that saves complete training replies and an independent count of the supervised tokens in those files.
 
 The native verification run was `ap-IhDEIU3wuW78cUJ1hiOkEA`. The local directory `artifacts/runs/glm53-arm-a-combined-capture/` contains the evidence.
 Use `native_gate_readback.json` for correctness, `raw-a-v3.json` for the failed timing result, `planning_scenarios.json` for the arithmetic, and `billing_closeout.json` for costs.

@@ -1,0 +1,55 @@
+{
+  "billing": {
+    "active_reservations": 0,
+    "attempt_usd": "7.78622767",
+    "cap_usd": 28.39,
+    "cumulative_usd": "25.42177891",
+    "prior_usd": "17.63555124",
+    "remaining_after_estimated_storage_usd": 2.9682181501312854
+  },
+  "calibration": "blocked; no naturally stopped native record available for training",
+  "cpu": {
+    "activation_source": "synthetic-format-fixture",
+    "matched_updates": 2,
+    "model_optimizer_rng_loss_and_positions_match": true,
+    "resume_to": 11,
+    "stop": 3,
+    "teacher_differs_from_sample_at_positions": 11,
+    "trainable_parameters": 1220203393
+  },
+  "diagnostic": {
+    "app": "ap-4eBVCblyxqO3mZtxIokyWT",
+    "complete_replies": 0,
+    "fresh_training_tokens": 0,
+    "live_teacher_check": "not_run",
+    "live_training_update": "not_run",
+    "partial_generated_token_count": null,
+    "setup_seconds": 726.097665364,
+    "status": "deadline_no_accepted_turn",
+    "worker_elapsed_seconds": 1320.123918662
+  },
+  "evidence_file_sha256": {
+    "cpu-proof/all.json": "78efe4c13fae33e7d8c84e7350a466925357eaa5246d98d68576dc790cbcb67b",
+    "cpu-proof/control.json": "f3e01cb5e22a69009031c6e03086e04e469e724fee4016b4c018801fad485b62",
+    "cpu-proof/evaluation-milestones.json": "c1602a8c3b56090754e39bc103e381043e03dc7dbce32acf40226f2f1a5f26cb",
+    "cpu-proof/fingerprint.json": "dca299eec6a38b3f285935d3accee9635f31697c295d76a62a6be1f06aa61a6a",
+    "cpu-proof/fixture-native-manifest.json": "05efe9a0b7b25763bb6aac7042ed9451e697f6b1d070a313763a1067a428ac1f",
+    "cpu-proof/fixture-teacher-readback.json": "1bc969d69cb0b65e39cddebcb5ef01acc3dcde39213bd03076494924459884a5",
+    "cpu-proof/immutable-readback.json": "af5cc32ae32d5cf95ee90309d803ed4c36cd6b19c89ceb240c220e6f2ec8e6d9",
+    "cpu-proof/initial.json": "f1b75d438daca72c33ce8a81892cdbf049329aa42a15db5d2c77f242373f8ee0",
+    "cpu-proof/restart.json": "c222c1c5914e6e03136aef9a170620e9b5c033991ad527663a609cfed7b5d934",
+    "evidence/ledger-at-closeout.json": "9b38d143c75a829fe6ea062c1e98da53dff2a92236ba2db18f384989d2af7925",
+    "evidence/reserve-at-closeout.json": "a23252129ef86c125a83289fe2f763064362862e9918352347db5e7940bb05e4",
+    "evidence/stopped-app.json": "38d49c3d6571540d13076b58da664857f2ee30ae8420eb6f7754e5783da022c8",
+    "live-billing.json": "f509526a8d0554ddd639f848081fc910ab4609fe0f6b3421411751788670afc6",
+    "live-control/call.json": "3a9e5e0a4f3bab01db0798c8fff117d3a87d9f9a82f0b6d74c848f8e4adac306",
+    "live-control/closed.json": "f17ca42cccccd37bfb4302ab4b6f45c027a578c977cd07c42132418045af2456",
+    "live-control/worker-result.json": "2b56b7d188ccba39d7bef23be2a278254427bab646b516eb12620041ffa62327",
+    "live-preflight.json": "c1cc3bf73de7878ca4e05a617db2ed339ca83c0ee8a2ae43f75fde0081e0b6b5",
+    "live-readback/independent-copy.json": "f0deb8826274020392fc2f59bd265ce368a0d8f31f7c7bc111be34d84c3c0739",
+    "live-readback/result.json": "01e46fc1899ce66783f1b4b9a15e606c56004befea4bdac379a766b15712f1f3",
+    "live-readback/runtime.json": "867f2a02a87dd18dbc53f08b68f2387bba2c7dafa40c60425cb50fbaa85ee4c5",
+    "live-readback/volume-get.json": "39cd3aacc5192f7de515194e93909ac12e0c5c1fe67875b78d577c572e1efca5",
+    "preflight/stage.json": "7b293ad89c8901d20f2b701404a33078d50a1ffef7f0e9b35b65cbddd5bf1ec4"
+  }
+}
