@@ -1,0 +1,83 @@
+{
+  "app": "ap-6YK21ap5DTPMUHLelRObQS",
+  "budget": {
+    "cumulative_published_usd": "33.68904444",
+    "monthly_volume_list_price_usd": "0.01075703781098127365112304688",
+    "published_attempt_usd": "8.26726553",
+    "reservation_closed": true,
+    "run_cap_usd": "20.00"
+  },
+  "diagnostic_only": true,
+  "engine_setup_seconds": 689.2024851030001,
+  "evidence_sha256": {
+    "billing-settled.json": "8b86387fbaf8ac02e45896c0a7bbda655b97e838364f4c74fd1949bc3b7f282c",
+    "decode-progress.json": "317e35e6138e03bab05eb4718f9f92a1a627f59d08a664def2b53d8701430acf",
+    "followup-review.json": "a19cbf8626698a300bda48b9638ea08c7a2515a004b5ea28ed234ec1a410d67e",
+    "held-followup-receipt.json": "976ec5ac97936683ebdef8da6fd1dcb168525e4fcac5f985456600a9dacd00af",
+    "live-readback/dc69ebcfbf9ab59df602c2fba2863742fda4c1717af2416ce3e5f0d396c5020a-t0.json": "a1b02489180871c4d84ff6aeebc62f54df7e27a20aad6a0a0bac9505c7092718",
+    "live-readback/result.json": "76bc55d4af545958fc4ce26e2c7b7b3dfaee0c28e927d360790fbcd4b3ec0fbb",
+    "live-readback/runtime.json": "a171acf3ce76099d789e6117b4003e75572ea0b753b900be9afc3e40adcfed74",
+    "live-readback/seal-readback.json": "5929d52d2cc76b9d88fede6ed8a63af92b3396e38dd310aeafde4dd940926cad",
+    "live-readback/teacher-cpu.json": "6a9b70a4f8f934ae74d085f5f43c344a715094a1da57a3a4cce98f73d8759d07",
+    "live-readback/volume-get.json": "6b8583b15af6a83c795e5026ae2c0dd4573177f2b3bb5cdc1f722c1711eb4c03",
+    "optimizer-all.json": "8b91bd55f83fd30947c8c4e8d6dc17216776551d20e6e5612eef0c1c18af551d",
+    "optimizer-control.json": "522d66269f823ada9be700ae4dc7be014af6184899eb9f871547586c26c6042f",
+    "optimizer-fingerprint.json": "59b698773115ae0dcd2c9cf2e061354c0d553b5da40dd7ec71a63633d84e916a",
+    "optimizer-immutable.json": "f868d404ef9d416aaf79c5ee4fc766caa6f72994262f17233cb21c1e9cbde007",
+    "optimizer-initial.json": "9abbc1db79fe012e1d41172eae5d9a324c14a8501fe425e507bff6512896c938",
+    "optimizer-restart.json": "66968207e4ca0c8fcac9a3b0cb73746955864c357efb0ea636c99d4aecac124e",
+    "plan.json": "5c9de1aab3d9b887500f04f1453d2e0ce793d73b305b17048ae28cc232b38e38",
+    "position-readback.json": "3af94255dd665242232691be46a8aaf12faf5da4a5d03223699aca025bbc0dd1",
+    "production-teacher.json": "26dde1296221c91acfe64399a4162e1ba85edc6ce55ede8db22d56ff6406ceb8"
+  },
+  "followup": {
+    "hold_reason": "no single Fortran program to extend",
+    "offline_prompt_tokens": 5245,
+    "prompt_ids_sha256": "13ed56bda6b3622271012857741d926c0ea089f48c05e31f157289773f596822",
+    "sample_output_mistaken_for_second_program": true,
+    "submitted": false
+  },
+  "native_feature_rows": 5219,
+  "native_feature_sha256": "c0466b30f14e1248ca56b4e15273394f87e52b341406308409f847a9d18b478c",
+  "native_manifest_sha256": "83ffbb9c24c23e4760fbbda5605017a19d38e5d533866b880c724be83fb84a49",
+  "native_optimizer": {
+    "final_loss": 0.9357028007507324,
+    "frozen_tensors_unchanged": true,
+    "full_check_seconds": 14046.35968675022,
+    "in_memory_control_seconds": 6856.394575209124,
+    "initial_seconds": 2425.4547045410145,
+    "matched_reference_bitwise": true,
+    "model_sha256": "8137cf675bf07d444f2e85f04e7f7a8a680cb43bb40e26e5d3a939c1e2f0e2ca",
+    "resume_seconds": 4752.9497880830895,
+    "resume_to": 11,
+    "stop": 3,
+    "trainable_parameters": 1220203393,
+    "updates": 2
+  },
+  "production_admissions": 0,
+  "production_teacher_checks": {
+    "exact_top1": 9,
+    "first_sampled_non_top1": {
+      "chosen": 10997,
+      "engine_top1": 279,
+      "max_logprob_error": 6.318092346191406e-06,
+      "native_top_two_gap": 1.9999999850988388,
+      "near_tie_swap": false,
+      "output_offset": 34,
+      "reconstructed_top1": 279,
+      "row": 130
+    },
+    "max_logprob_error": 9.512901306152344e-05,
+    "probes": 9
+  },
+  "prompt_tokens": 97,
+  "request_limit_seconds": 3000,
+  "retained_reply_tokens": 5123,
+  "run_id": "batch001-row1067826-qualification-v2",
+  "seconds_to_final_output_after_enqueue": 686.411,
+  "seconds_to_first_token_after_enqueue": 10.2,
+  "source_row": 1067826,
+  "terminal_token_id": 154827,
+  "volume_id": "vo-oNUuTTYJ2rwV549vZgsmjj",
+  "worker_elapsed_seconds": 1410.394411887
+}
