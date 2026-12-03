@@ -9,7 +9,7 @@ import math
 import os
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -30,6 +30,11 @@ from gpu.modal_workers.common import (
     build_run_receipt,
     execute_budgeted_wave,
     modal_gpu_spec,
+)
+from gpu.modal_workers.native_capture import (
+    NATIVE_CAPTURE_MANIFEST,
+    NativeCaptureReader,
+    NativeCaptureSample,
 )
 from gpu.modal_workers.stage3_specs import (
     deserialize_feature_set,
@@ -54,6 +59,8 @@ RANKINGS_FILENAME = "stage3_arm_rankings.json"
 FINALISTS_FILENAME = "top2_finalists.json"
 
 _BYTES_PER_GIB = 1024.0**3
+type _TrainingSample = CachedSampleView | NativeCaptureSample
+type _TrainingReader = FeatureCacheReader | NativeCaptureReader
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,7 @@ class _WorkerRuntime:
     device: str
     read_feature_set: FeatureSet | None = None
     reduce_flags: tuple[bool, ...] = ()
+    training_stream_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -184,8 +192,11 @@ def _assert_teacher_norm_frozen(drafter: object) -> None:
 
 
 def _decode_sample_tensors(
-    runtime: _WorkerRuntime, sample: CachedSampleView, width_units: int
+    runtime: _WorkerRuntime, sample: _TrainingSample, width_units: int
 ) -> tuple[object, object]:
+    if isinstance(sample, NativeCaptureSample):
+        states = sample.hidden_states.to(device=runtime.device)
+        return states.flatten(1).unsqueeze(0), states[:, -1, :].unsqueeze(0)
     t, seq_len = cast("Any", runtime.torch_mod), len(sample.token_ids)
     if runtime.read_feature_set is not None and any(runtime.reduce_flags):
         decoded = cast(
@@ -224,7 +235,7 @@ def _build_rng_state_hash(torch_mod: types.ModuleType, step: int, seed: int) -> 
 
 
 def _extract_anchor_blocks(
-    sample: CachedSampleView,
+    sample: _TrainingSample,
     block_size: int = _drafter.DEFAULT_BLOCK_SIZE,
     mask_token_id: int = _drafter.DEFAULT_MASK_TOKEN_ID,
 ) -> list[_AnchorBlock]:
@@ -315,10 +326,10 @@ def _compute_block_loss_tensor(
     draft_raw, teacher_raw, conf_logits = _forward_block_logits(
         runtime, context_features, teacher_m45, block
     )
-    draft_logits = cast("Any", draft_raw)
-    teacher_probs = functional.softmax(teacher_raw, dim=-1)
+    draft_logits, teacher_logits = cast("Any", draft_raw), cast("Any", teacher_raw)
+    teacher_probs = functional.softmax(teacher_logits, dim=-1)
     draft_probs = functional.softmax(draft_logits, dim=-1)
-    target_ids = t_mod.tensor([block.target_token_ids], dtype=t_mod.long, device=runtime.device)
+    target_ids = teacher_logits.argmax(dim=-1)
     valid_t = t_mod.tensor([block.valid_mask], dtype=t_mod.float32, device=runtime.device)
     ce = functional.cross_entropy(
         draft_logits.reshape(-1, draft_logits.shape[-1]), target_ids.reshape(-1), reduction="none"
@@ -425,8 +436,11 @@ def _maybe_resume_checkpoint(
 
 
 def _stream_split_samples(
-    reader: FeatureCacheReader, split: str, start_index: int = 0
-) -> Iterator[tuple[int, CachedSampleView]]:
+    reader: _TrainingReader, split: str, start_index: int = 0
+) -> Iterator[tuple[int, _TrainingSample]]:
+    if isinstance(reader, NativeCaptureReader):
+        yield from reader.iter_split(split, start_index)
+        return
     index = start_index
     while True:
         try:
@@ -441,7 +455,7 @@ def _stream_split_samples(
 def _run_optimizer_step(
     runtime: _WorkerRuntime,
     optimizer: object,
-    step_items: Sequence[tuple[CachedSampleView, _AnchorBlock]],
+    step_items: Sequence[tuple[_TrainingSample, _AnchorBlock]],
     width_units: int,
     max_grad_norm: float,
 ) -> float:
@@ -459,7 +473,9 @@ def _run_optimizer_step(
         step_pairs.append((loss_sum, valid_count))
     mean_loss = _trainer.accumulate_valid_count_loss(step_pairs)
     trainable = [p for p in cast("Any", runtime.drafter).parameters() if p.requires_grad]
-    cast("Any", runtime.torch_mod).nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+    cast("Any", runtime.torch_mod).nn.utils.clip_grad_norm_(
+        trainable, max_grad_norm, error_if_nonfinite=True
+    )
     cast("Any", optimizer).step()
     cast("Any", optimizer).zero_grad()
     return mean_loss
@@ -492,7 +508,7 @@ def _advance_block_cursor(
 
 def _apply_pending_step(
     ctx: _TrainingStepContext,
-    pending: list[tuple[CachedSampleView, _AnchorBlock]],
+    pending: list[tuple[_TrainingSample, _AnchorBlock]],
     *,
     checkpoint: bool,
 ) -> None:
@@ -510,8 +526,8 @@ def _apply_pending_step(
 def _consume_sample_blocks(
     ctx: _TrainingStepContext,
     sample_idx: int,
-    sample: CachedSampleView,
-    pending: list[tuple[CachedSampleView, _AnchorBlock]],
+    sample: _TrainingSample,
+    pending: list[tuple[_TrainingSample, _AnchorBlock]],
 ) -> bool:
     blocks = _extract_anchor_blocks(sample)
     start_b = ctx.state.block_idx if sample_idx == ctx.state.cursor_idx else 0
@@ -536,7 +552,7 @@ def _consume_sample_blocks(
 def _run_training_samples(  # noqa: PLR0913, PLR0917 - bundles training loop state and dependencies
     runtime: _WorkerRuntime,
     optimizer: object,
-    sample_stream: Iterator[tuple[int, CachedSampleView]],
+    sample_stream: Iterator[tuple[int, _TrainingSample]],
     train_cfg: _trainer.TrainingRunConfig,
     checkpoint_dir: Path,
     state: _TrainLoopState,
@@ -551,7 +567,7 @@ def _run_training_samples(  # noqa: PLR0913, PLR0917 - bundles training loop sta
         width_units=train_cfg.feature_set.total_width_units,
         step_block_limit=train_cfg.batch_size * train_cfg.grad_accum_steps,
     )
-    pending: list[tuple[CachedSampleView, _AnchorBlock]] = []
+    pending: list[tuple[_TrainingSample, _AnchorBlock]] = []
     seen_samples = 0
 
     for sample_idx, sample in sample_stream:
@@ -564,6 +580,93 @@ def _run_training_samples(  # noqa: PLR0913, PLR0917 - bundles training loop sta
     if pending:
         _apply_pending_step(ctx, pending, checkpoint=False)
     return seen_samples
+
+
+def _open_training_data(
+    cache_dir: Path, feature_set: FeatureSet, runtime: _WorkerRuntime
+) -> tuple[_TrainingReader, _WorkerRuntime]:
+    if (cache_dir / NATIVE_CAPTURE_MANIFEST).exists():
+        if (cache_dir / "manifest.json").exists():
+            message = "Ambiguous cache directory: contains both native and v3 manifests."
+            raise ValueError(message)
+        native = NativeCaptureReader(cache_dir, feature_set)
+        return native, runtime
+    read_set, flags = _common.resolve_fast_read_plan(cache_dir, feature_set)
+    return FeatureCacheReader(cache_dir, read_set), replace(
+        runtime, read_feature_set=read_set, reduce_flags=flags
+    )
+
+
+def _native_training_stream_sha256(
+    reader: NativeCaptureReader, config: _trainer.TrainingRunConfig, split: str
+) -> str:
+    # An explicit continuation changes the endpoint, not the data order or optimizer recipe.
+    recipe = asdict(config)
+    del recipe["total_tokens"], recipe["checkpoint_every_steps"]
+    encoded = json.dumps(
+        [reader.manifest_sha256, split, "teacher-argmax-ce-v1", recipe],
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _train_worker_to_checkpoint(  # noqa: PLR0913 - worker, optimizer, data and checkpoint contract
+    runtime: _WorkerRuntime,
+    optimizer: object,
+    train_cfg: _trainer.TrainingRunConfig,
+    cache_dir: Path,
+    checkpoint_dir: Path,
+    *,
+    split: str,
+    verify_resume: bool,
+) -> tuple[_TrainLoopState, bool]:
+    reader, runtime = _open_training_data(cache_dir, train_cfg.feature_set, runtime)
+    try:
+        if isinstance(reader, NativeCaptureReader):
+            runtime = replace(
+                runtime,
+                training_stream_sha256=_native_training_stream_sha256(reader, train_cfg, split),
+            )
+        state = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg)
+        if state.tokens_seen > train_cfg.total_tokens:
+            message = "Requested training ceiling is below the committed checkpoint."
+            raise ValueError(message)
+        if state.tokens_seen < train_cfg.total_tokens:
+            stream = _stream_split_samples(reader, split, start_index=state.cursor_idx)
+            _run_training_samples(runtime, optimizer, stream, train_cfg, checkpoint_dir, state)
+            _save_training_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg, state)
+        if state.tokens_seen != train_cfg.total_tokens:
+            message = (
+                f"Training did not reach its checkpoint: {state.tokens_seen} of "
+                f"{train_cfg.total_tokens} supervised exposures."
+            )
+            raise RuntimeError(message)
+        if verify_resume:
+            _verify_worker_reload(runtime, optimizer, checkpoint_dir, train_cfg, state)
+        return state, verify_resume
+    finally:
+        reader.close()
+        _commit_volume(_EXPERIMENT_VOLUME)
+
+
+def _verify_worker_reload(
+    runtime: _WorkerRuntime,
+    optimizer: object,
+    checkpoint_dir: Path,
+    config: _trainer.TrainingRunConfig,
+    state: _TrainLoopState,
+) -> None:
+    rng_before = _build_rng_state_hash(runtime.torch_mod, state.step, config.seed)
+    restored = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, config)
+    expected = (state.step, state.tokens_seen, state.cursor_idx, state.block_idx)
+    actual = (restored.step, restored.tokens_seen, restored.cursor_idx, restored.block_idx)
+    if (
+        actual != expected
+        or _build_rng_state_hash(runtime.torch_mod, restored.step, config.seed) != rng_before
+    ):
+        message = "Exact-resume verification mismatch after reloading checkpoint.pt."
+        raise RuntimeError(message)
 
 
 def _execute_stage3_train_arm(  # noqa: PLR0913 - GPU worker configuration surface
@@ -618,36 +721,15 @@ def _execute_stage3_train_arm(  # noqa: PLR0913 - GPU worker configuration surfa
 
     checkpoint_dir = Path(checkpoints_root) / arm_name
     before_gib = _directory_size_gib(checkpoint_dir)
-    read_fs, reduce_flags = _common.resolve_fast_read_plan(Path(cache_dir), feature_set)
-    runtime = _WorkerRuntime(
-        torch_mod=torch_mod,
-        drafter=drafter,
-        device=device,
-        read_feature_set=read_fs,
-        reduce_flags=reduce_flags,
+    state, resume_verified = _train_worker_to_checkpoint(
+        runtime,
+        optimizer,
+        train_cfg,
+        Path(cache_dir),
+        checkpoint_dir,
+        split=split,
+        verify_resume=verify_resume,
     )
-    state = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg)
-    reader = FeatureCacheReader(Path(cache_dir), read_fs)
-    resume_verified = False
-    try:
-        stream = _stream_split_samples(reader, split, start_index=state.cursor_idx)
-        seen = _run_training_samples(runtime, optimizer, stream, train_cfg, checkpoint_dir, state)
-        if seen == 0 and state.step == 0:
-            message = f"No cached samples found for split {split!r} in {cache_dir}."
-            raise ValueError(message)
-        final_meta = _save_training_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg, state)
-        if verify_resume:
-            rel = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg)
-            rel_rng = _build_rng_state_hash(torch_mod, rel.step, train_cfg.seed)
-            expected_cursor = (state.step, state.tokens_seen, state.cursor_idx, state.block_idx)
-            actual_cursor = (rel.step, rel.tokens_seen, rel.cursor_idx, rel.block_idx)
-            if actual_cursor != expected_cursor or rel_rng != final_meta.rng_state_hash:
-                message = "Exact-resume verification mismatch after reloading checkpoint.pt."
-                raise RuntimeError(message)
-            resume_verified = True
-    finally:
-        reader.close()
-        _commit_volume(_EXPERIMENT_VOLUME)
 
     after_gib = _directory_size_gib(checkpoint_dir)
     receipt = build_run_receipt(
@@ -680,12 +762,16 @@ def _finite_overlaps(
 
 
 def _evaluate_sample_blocks(
-    runtime: _WorkerRuntime, sample: CachedSampleView, width_units: int
+    runtime: _WorkerRuntime, sample: _TrainingSample, width_units: int
 ) -> list[_offline.AnchorEvalRecord]:
     functional = cast("Any", runtime.torch_mod).nn.functional
     ctx, teacher = _decode_sample_tensors(runtime, sample, width_units)
     block_size = cast("Any", runtime.drafter).config.block_size
-    domain = sample.family.split("_", maxsplit=1)[0]
+    domain = (
+        sample.domain
+        if isinstance(sample, NativeCaptureSample)
+        else sample.family.split("_", maxsplit=1)[0]
+    )
     records: list[_offline.AnchorEvalRecord] = []
     for block in _extract_anchor_blocks(sample, block_size=block_size):
         draft_logits, teacher_logits, _ = _forward_block_logits(runtime, ctx, teacher, block)
@@ -732,16 +818,11 @@ def _execute_stage3_offline_eval_arm(  # noqa: PLR0913 - remote GPU worker confi
     drafter.load_state_dict(payload["model_state_dict"])
     _assert_teacher_norm_frozen(drafter)
     drafter.eval()
-    read_fs, reduce_flags = _common.resolve_fast_read_plan(Path(cache_dir), feature_set)
-    runtime = _WorkerRuntime(
-        torch_mod=torch_mod,
-        drafter=drafter,
-        device=device,
-        read_feature_set=read_fs,
-        reduce_flags=reduce_flags,
+    reader, runtime = _open_training_data(
+        Path(cache_dir),
+        feature_set,
+        _WorkerRuntime(torch_mod=torch_mod, drafter=drafter, device=device),
     )
-
-    reader = FeatureCacheReader(Path(cache_dir), read_fs)
     records: list[_offline.AnchorEvalRecord] = []
     try:
         seen_samples = 0

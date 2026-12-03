@@ -578,6 +578,11 @@ class _MiniTensor:
     def abs(self) -> "_MiniTensor":
         return _MiniTensor(self.shape, value=abs(self.value))
 
+    def argmax(self, dim: int) -> "_MiniTensor":
+        shape = list(self.shape)
+        shape.pop(dim)
+        return _MiniTensor(tuple(shape), dtype="long")
+
     def clamp(self, lo: float, hi: float) -> "_MiniTensor":
         return _MiniTensor(self.shape, value=max(lo, min(hi, self.value)))
 
@@ -737,7 +742,7 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
             logits.shape, value=0.1
         ),
     )
-    fake_utils = types.SimpleNamespace(clip_grad_norm_=lambda _params, _max_norm: 1.0)
+    fake_utils = types.SimpleNamespace(clip_grad_norm_=lambda _params, _max_norm, **_kw: 1.0)
     fake_torch.nn = types.SimpleNamespace(functional=fake_functional, utils=fake_utils)  # type: ignore[attr-defined]
     fake_torch.optim = types.SimpleNamespace(AdamW=_FakeOptimizer)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
