@@ -8,7 +8,7 @@ import types
 import typing
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 
@@ -30,7 +30,6 @@ from glm_flash_drafter.features import CANONICAL_ARMS, HIDDEN_SIZE, FeatureSlot
 from glm_flash_drafter.offline_eval import AnchorEvalRecord, summarize_offline_arm
 from glm_flash_drafter.trainer import RESUME_METADATA_FILENAME, assert_matched_shared_init
 from gpu.modal_workers.stage3_train import (
-    CHECKPOINT_WEIGHTS_FILENAME,
     FINALISTS_FILENAME,
     RANKINGS_FILENAME,
     deserialize_feature_set,
@@ -672,9 +671,10 @@ def _make_stage3_tensor(data: object, **_kw: object) -> _MiniTensor:
 
 
 def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    saved_payloads: dict[Path, dict[str, Any]] = {}
-    counters = {"opt_steps": 0, "opt_loads": 0, "rng_restores": 0}
+    saved_payloads: dict[bytes, dict[str, Any]] = {}
+    counters = {"opt_steps": 0, "opt_loads": 0, "rng_restores": 0, "cuda_rng_restores": 0}
     rng_state_holder = {"val": _MiniTensor((4,), value=0.777)}
+    cuda_rng = [_MiniTensor((2,), value=0.125), _MiniTensor((2,), value=0.875)]
 
     class _FakeOptimizer:
         def __init__(self, params: list[Any], **_kwargs: object) -> None:
@@ -709,17 +709,31 @@ def _install_fake_torch_for_stage3(monkeypatch: pytest.MonkeyPatch) -> dict[str,
         rng_state_holder["val"] = state
 
     fake_torch.set_rng_state = _set_rng_state  # type: ignore[attr-defined]
-    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: True)  # type: ignore[attr-defined]
+
+    def _set_cuda_rng_states(states: list[_MiniTensor]) -> None:
+        assert [s.value for s in states] == [0.125, 0.875]
+        assert all(s.device == "cpu" for s in states)
+        counters["cuda_rng_restores"] += 1
+
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: True,
+        device_count=lambda: len(cuda_rng),
+        get_rng_state_all=cuda_rng.copy,
+        set_rng_state_all=_set_cuda_rng_states,
+    )
     fake_torch.empty = lambda shape, **_kw: _MiniTensor(tuple(shape))  # type: ignore[attr-defined]
     fake_torch.frombuffer = lambda buf, **_kw: _MiniTensor((len(buf) // 2,))  # type: ignore[attr-defined]
 
     def _fake_save(obj: dict[str, Any], path: Path) -> None:
-        raw_path = Path(path)
-        raw_path.write_bytes(b"ckpt")
-        saved_payloads[raw_path.parent / CHECKPOINT_WEIGHTS_FILENAME] = obj
+        key = str(len(saved_payloads)).encode()
+        path.write_bytes(key)
+        saved_payloads[key] = obj
 
-    def _fake_load(path: Path, map_location: str = "cpu", **_kw: object) -> dict[str, Any]:
-        loaded = dict(saved_payloads[Path(path)])
+    def _fake_load(
+        path: Path | IO[bytes], map_location: str = "cpu", **_kw: object
+    ) -> dict[str, Any]:
+        key = path.read_bytes() if isinstance(path, Path) else path.read()
+        loaded = dict(saved_payloads[key])
         if isinstance(loaded.get("rng_state"), _MiniTensor):
             loaded["rng_state"] = loaded["rng_state"].to(device=map_location)
         return loaded
@@ -919,6 +933,7 @@ def test_execute_stage3_train_and_offline_eval_end_to_end_with_mocked_torch(
     assert _MiniTensor.backward_calls == 2  # O(1) VRAM: backward called once per block!
     assert torch_state["counters"]["opt_loads"] == 1
     assert torch_state["counters"]["rng_restores"] == 1
+    assert torch_state["counters"]["cuda_rng_restores"] == 1
     assert created_drafters[0].model_loads == 1
     assert created_drafters[0].to_calls == [("cuda", "bfloat16")]
 
