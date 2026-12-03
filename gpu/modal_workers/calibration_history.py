@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import re
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from gpu.modal_workers.calibration_continuity import visible_witness
 from gpu.modal_workers.calibration_contract import (
     ASSETS,
     MAX_PROMPT,
@@ -29,17 +29,6 @@ _ASSISTANT_THINK = [154828, 154841]
 _END_THINK = 154842
 _OBSERVATION = 154829
 _REVIEW_BYTES = 4096
-_STANDALONE = {
-    "What is a proton made of?",
-    "What is the electric charge of down quark?",
-}
-_LINE_COUNT = (
-    "Use Unix shell to write a program that counts the number of lines in a given text file."
-)
-_REDIRECT = (
-    "Can you also show me how to write the count into a new file, "
-    "instead of just displaying it in the terminal?"
-)
 
 
 class HistoryHoldError(ValueError):
@@ -189,17 +178,9 @@ class Renderer:
 
 
 def _continuity(packet: Json, decision: Json | None) -> str:
-    messages = packet["messages"]
-    user, prior = messages[-1]["content"], messages[-2]["content"].strip()
-    # Both whole questions were reviewed as standalone: neither asserts a fact about the reply.
-    if user in _STANDALONE:
-        return "reviewed-self-contained-question"
-    if (
-        messages[-3]["content"] == _LINE_COUNT
-        and user == _REDIRECT
-        and re.fullmatch(r'```(?:sh|bash)?\nwc -l (?:< )?"\$1"\n```', prior)
-    ):
-        return "visible-program-counts-lines-to-stdout"
+    witness = visible_witness(packet["address"], packet["messages"])
+    if witness is not None:
+        return witness
     if decision is None:
         msg = "Semantic continuity needs offline review."
         raise HistoryHoldError(msg, packet)

@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from gpu.modal_workers.calibration_contract import (
-    BATCH_SIZE,
     GENERATION_RECIPE,
+    MAX_CONCURRENT_FAMILIES,
     RELEASE,
     ROOT_SEED,
     Json,
@@ -92,7 +92,7 @@ def _shard_plan(families: list[Json], name: str) -> Json:
         "target_positions": _SHARD_TARGET,
         "verified_pilot_positions": credit,
         "remaining_position_target": max(0, _SHARD_TARGET - credit),
-        "next_family_window": next_families(balances, BATCH_SIZE, _SHARD_TARGET),
+        "next_family_window": next_families(balances, MAX_CONCURRENT_FAMILIES, _SHARD_TARGET),
         "families": families,
     }
 

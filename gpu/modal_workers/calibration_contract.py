@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID
 
 from glm_flash_drafter.features import VOCAB_SIZE
+from gpu.modal_workers.calibration_continuity import CONTINUITY_POLICY
 from gpu.modal_workers.calibration_storage import json_write
 
 type Json = dict[str, Any]
@@ -37,7 +38,7 @@ CONTEXT = 40960
 MAX_OUTPUT = 32768
 MAX_PROMPT = CONTEXT - MAX_OUTPUT
 STOPS = (154820, 154827, 154829)
-BATCH_SIZE = 4
+MAX_CONCURRENT_FAMILIES = 16
 SHARD_NAMES = ("shard-00", "shard-01")
 FAMILIES_PER_SHARD = 100
 PILOT_FAMILIES = 200
@@ -137,7 +138,7 @@ def engine_settings() -> Json:
         "dtype": "auto",
         "max_model_len": CONTEXT,
         "max_num_batched_tokens": BATCH_TOKENS,
-        "max_num_seqs": 16,
+        "max_num_seqs": MAX_CONCURRENT_FAMILIES,
         "enforce_eager": True,
         "enable_chunked_prefill": True,
         "enable_prefix_caching": False,
@@ -199,7 +200,9 @@ def capture_recipe() -> Json:
         "connector": connector_settings("<private spool>"),
         "sampling": sampling_settings(),
         "output_kind": "FINAL_ONLY",
-        "max_concurrent_families": BATCH_SIZE,
+        "max_concurrent_families": MAX_CONCURRENT_FAMILIES,
+        "admission_policy": "rolling-frozen-family-order-after-durable-turn-v1",
+        "continuity_policy": CONTINUITY_POLICY,
         "reasoning_effort": "max",
         "clear_thinking": False,
         "split": "train",

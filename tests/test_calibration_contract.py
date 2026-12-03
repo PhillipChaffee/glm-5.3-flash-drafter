@@ -80,8 +80,10 @@ def test_native_adapter_pairs_external_ids_before_accepting_out_of_order_complet
     )
     engine.has_unfinished_requests.return_value = True
     engine.step.side_effect = lambda: [next(events)]
-    outputs = list(native.outputs(ids, time.monotonic() + 5, lambda: None))
-    assert [(j, r.request_id, r.prompt_ids) for j, r in outputs] == [(1, "18", [2]), (0, "17", [1])]
+    first = native.next_completions(time.monotonic() + 5, lambda: None)
+    second = native.next_completions(time.monotonic() + 5, lambda: None)
+    assert [(r.request_id, r.prompt_ids) for r in first] == [("18", [2])]
+    assert [(r.request_id, r.prompt_ids) for r in second] == [("17", [1])]
     engine.abort_request.assert_not_called()
 
 
