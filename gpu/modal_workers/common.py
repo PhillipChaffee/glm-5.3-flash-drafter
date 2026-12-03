@@ -6,6 +6,7 @@ import importlib
 import json
 import math
 import os
+import stat
 import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -409,12 +410,20 @@ def decode_sample_features(  # noqa: PLR0913, PLR0917 - slot-major bf16 decode &
 
 
 def directory_size_gib(path: Path) -> float:
-    """Return total size in GiB of all regular files under ``path``."""
-    return (
-        sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / float(1024**3)
-        if path.exists()
-        else 0.0
-    )
+    """Count each regular file once, including weights shared with a sealed milestone."""
+    total = 0
+    linked: set[tuple[int, int]] = set()
+    for item in path.rglob("*"):
+        entry = item.lstat()
+        if not stat.S_ISREG(entry.st_mode):
+            continue
+        inode = (entry.st_dev, entry.st_ino)
+        if entry.st_nlink > 1:
+            if inode in linked:
+                continue
+            linked.add(inode)
+        total += entry.st_size
+    return total / 1024**3
 
 
 def commit_volume(volume: object | None) -> None:

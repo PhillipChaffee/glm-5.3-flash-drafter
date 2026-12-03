@@ -35,6 +35,7 @@ from gpu.modal_workers.common import (
     RunReceipt,
     build_modal_image,
     build_run_receipt,
+    directory_size_gib,
     execute_budgeted_wave,
     get_experiment_volume,
     get_weights_volume,
@@ -46,6 +47,17 @@ from gpu.modal_workers.stage1_capture import (
     run_stage1a_regen,
     run_stage1b_capture,
 )
+
+
+def test_storage_receipt_counts_a_hardlinked_milestone_only_once(tmp_path: Path) -> None:
+    weights = tmp_path / "checkpoint.pt"
+    weights.write_bytes(b"verified weights")
+    endpoint = tmp_path / "milestones" / "3"
+    endpoint.mkdir(parents=True)
+    (endpoint / weights.name).hardlink_to(weights)
+    meta = endpoint / "resume_metadata.json"
+    meta.write_bytes(b"{}")
+    assert directory_size_gib(tmp_path) == (weights.stat().st_size + meta.stat().st_size) / 1024**3
 
 
 def test_execute_budgeted_wave_reserves_atomically_and_commits_receipts(tmp_path: Path) -> None:

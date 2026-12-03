@@ -25,11 +25,18 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from types import ModuleType
 
+    from glm_flash_drafter.features import FeatureSet
+
 CHECKPOINT_WEIGHTS_FILENAME = "checkpoint.pt"
 _FORMAT_VERSION = 1
 _ROLLING_FILES = (CHECKPOINT_WEIGHTS_FILENAME, RESUME_METADATA_FILENAME)
 _PENDING_SAVE = ".pending-checkpoint"
 _SEALED_ENDPOINT = ".sealed-endpoint"
+
+
+def is_sealed_endpoint(directory: Path) -> bool:
+    """Return whether publication of this immutable checkpoint finished."""
+    return (directory / _SEALED_ENDPOINT).is_file()
 
 
 @dataclass
@@ -151,6 +158,70 @@ def _link_or_copy(source: Path, target: Path) -> None:
             os.fsync(handle.fileno())
 
 
+def _read_checkpoint_payload(
+    directory: Path, torch_mod: ModuleType, metadata: ExactResumeMetadata, *, allow_legacy: bool
+) -> tuple[dict[str, Any], TrainLoopState]:
+    with (directory / CHECKPOINT_WEIGHTS_FILENAME).open("rb") as handle:
+        checksum = hashlib.file_digest(handle, "sha256").hexdigest()
+        handle.seek(0)
+        payload = cast("Any", torch_mod).load(handle, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict):
+        message = "Invalid training checkpoint payload."
+        raise TypeError(message)
+    state = TrainLoopState(
+        step=payload["step"],
+        tokens_seen=payload["tokens_seen"],
+        cursor_idx=payload["sample_index"],
+        block_idx=payload["block_index"],
+        block_offset=payload.get("block_offset", 0),
+        final_loss=payload.get("final_loss", 0.0),
+    )
+    if metadata.step != state.step or metadata.tokens_seen != state.tokens_seen:
+        message = "Training checkpoint counts do not match resume metadata."
+        raise ValueError(message)
+    if allow_legacy and "format_version" not in payload:
+        return payload, state
+    if payload.get("format_version") != _FORMAT_VERSION or "block_offset" not in payload:
+        message = "Unversioned or unsupported training checkpoint for this objective."
+        raise ValueError(message)
+    fields = _checkpoint_fields(
+        state, payload["training_stream_sha256"], payload["training_recipe_sha256"]
+    )
+    if metadata.data_cursor_hash != _checkpoint_digest(
+        fields, checksum
+    ) or metadata.rng_state_hash != rng_state_hash(
+        payload["rng_state"], payload["cuda_rng_states"]
+    ):
+        message = "Training checkpoint weights, RNG or cursor do not match resume metadata."
+        raise ValueError(message)
+    return payload, state
+
+
+def evaluation_checkpoint_weights(
+    directory: Path,
+    torch_mod: ModuleType,
+    feature_set: FeatureSet,
+    norm: str,
+    milestone: int | None,
+) -> tuple[Path, ExactResumeMetadata, dict[str, Any]]:
+    """Verify a named milestone, or read the legacy evaluation pair when none is requested."""
+    if milestone is not None:
+        directory = directory / "milestones" / str(milestone)
+        if milestone < 1 or not is_sealed_endpoint(directory):
+            message = f"Missing or invalid sealed evaluation milestone: {directory}."
+            raise ValueError(message)
+    metadata = load_and_verify_resume_metadata(directory, feature_set, norm)
+    if metadata.arm_name != feature_set.name or (
+        milestone is not None and metadata.tokens_seen != milestone
+    ):
+        message = "Evaluation checkpoint does not match the requested arm and exposure milestone."
+        raise ValueError(message)
+    payload, _ = _read_checkpoint_payload(
+        directory, torch_mod, metadata, allow_legacy=milestone is None
+    )
+    return directory, metadata, cast("dict[str, Any]", payload["model_state_dict"])
+
+
 @dataclass(frozen=True)
 class TrainingCheckpoint:
     """Bind the model, optimizer, generators and cursor to this training recipe and stream."""
@@ -212,24 +283,13 @@ class TrainingCheckpoint:
         _finish_pending_save(directory)
         return metadata
 
-    def _read_state(self, payload: Mapping[str, Any]) -> TrainLoopState:
-        if payload.get("format_version") != _FORMAT_VERSION:
-            message = "Unversioned or unsupported training checkpoint for this objective."
-            raise ValueError(message)
+    def _check_resume_contract(self, payload: Mapping[str, Any]) -> None:
         if payload["training_recipe_sha256"] != self.recipe_sha256:
             message = "Training recipe differs from the checkpoint."
             raise ValueError(message)
         if payload["training_stream_sha256"] != self.stream_sha256:
             message = "Training stream differs from the checkpoint."
             raise ValueError(message)
-        return TrainLoopState(
-            step=payload["step"],
-            tokens_seen=payload["tokens_seen"],
-            cursor_idx=payload["sample_index"],
-            block_idx=payload["block_index"],
-            block_offset=payload["block_offset"],
-            final_loss=payload["final_loss"],
-        )
 
     def _read_pair(
         self, directory: Path, *, expected: ExactResumeMetadata | None = None
@@ -240,18 +300,13 @@ class TrainingCheckpoint:
         if expected is not None and metadata != expected:
             message = "Training checkpoint differs from the requested immutable endpoint."
             raise ValueError(message)
-        with (directory / CHECKPOINT_WEIGHTS_FILENAME).open("rb") as handle:
-            checksum = hashlib.file_digest(handle, "sha256").hexdigest()
-            handle.seek(0)
-            payload = cast("Any", self.torch_mod).load(
-                handle, map_location="cpu", weights_only=True
-            )
-        state = self._read_state(payload)
-        fields = _checkpoint_fields(state, self.stream_sha256, self.recipe_sha256)
-        cpu_rng, cuda_rng = payload["rng_state"], payload["cuda_rng_states"]
-        if metadata != self._metadata(state, fields, checksum, rng_state_hash(cpu_rng, cuda_rng)):
-            message = "Training checkpoint weights, RNG or cursor do not match resume metadata."
+        if metadata.arm_name != self.cfg.arm_name:
+            message = "Training checkpoint arm does not match the training recipe."
             raise ValueError(message)
+        payload, state = _read_checkpoint_payload(
+            directory, self.torch_mod, metadata, allow_legacy=False
+        )
+        self._check_resume_contract(payload)
         state.remaining_exposures(self.cfg.total_tokens)
         return state, payload
 
@@ -260,6 +315,9 @@ class TrainingCheckpoint:
         _finish_pending_save(directory)
         files = [(directory / name).is_file() for name in _ROLLING_FILES]
         if not any(files) and not (directory / _SEALED_ENDPOINT).exists():
+            if (directory / "milestones").exists():
+                message = "Missing rolling checkpoint in a run that already published a milestone."
+                raise ValueError(message)
             return TrainLoopState(0, 0, 0)
         if not all(files):
             message = f"Found an incomplete training checkpoint in {directory}."
@@ -277,6 +335,17 @@ class TrainingCheckpoint:
             torch.cuda.set_rng_state_all(cuda_rng)
         return state
 
+    def resume_endpoint(self, directory: Path) -> TrainLoopState:
+        """Load only an immutable milestone at the exact requested exposure count."""
+        if not is_sealed_endpoint(directory):
+            message = f"Training milestone is not sealed: {directory}."
+            raise ValueError(message)
+        state = self.resume(directory)
+        if state.tokens_seen != self.cfg.total_tokens:
+            message = f"Training milestone does not match the requested ceiling: {directory}."
+            raise ValueError(message)
+        return state
+
     def snapshot_endpoint(
         self, directory: Path, endpoint_dir: Path, expected: ExactResumeMetadata
     ) -> Path:
@@ -287,7 +356,7 @@ class TrainingCheckpoint:
             )
             raise ValueError(message)
         if endpoint_dir.exists():
-            if not (endpoint_dir / _SEALED_ENDPOINT).is_file():
+            if not is_sealed_endpoint(endpoint_dir):
                 message = f"Endpoint destination already exists: {endpoint_dir}."
                 raise FileExistsError(message)
             self._read_pair(endpoint_dir, expected=expected)

@@ -48,7 +48,7 @@ from gpu.modal_workers.stage3_specs import resolve_single_arm as _resolve_single
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 APP_NAME = "glm53-layer-stream-exp1-stage3"
 DEFAULT_ARTIFACTS_DIR = "artifacts/runs"
@@ -59,6 +59,7 @@ RANKINGS_FILENAME = "stage3_arm_rankings.json"
 FINALISTS_FILENAME = "top2_finalists.json"
 
 _BYTES_PER_GIB = 1024.0**3
+_EXPOSURES_PER_NATIVE_MILESTONE = 10_000_000
 type _TrainingSample = CachedSampleView | NativeCaptureSample
 type _TrainingReader = FeatureCacheReader | NativeCaptureReader
 _TrainLoopState = _checkpoint.TrainLoopState
@@ -344,8 +345,14 @@ def _compute_block_loss_tensor(
 
 
 def _objective_sha256() -> str:
-    """Bind training resumes to the loss implementation used to write the checkpoint."""
-    return hashlib.sha256(inspect.getsource(_compute_block_loss_tensor).encode()).hexdigest()
+    """Bind resume to sampled history, teacher alignment, masks and the training objective."""
+    parts: tuple[Callable[..., object], ...] = (
+        _extract_anchor_blocks,
+        _forward_block_logits,
+        _compute_block_loss_tensor,
+        _mask_block_to_ceiling,
+    )
+    return hashlib.sha256("\n".join(map(inspect.getsource, parts)).encode()).hexdigest()
 
 
 def _training_checkpoint(
@@ -577,17 +584,8 @@ def _open_training_data(
     )
 
 
-def _native_training_stream_sha256(
-    reader: NativeCaptureReader, config: _trainer.TrainingRunConfig, split: str
-) -> str:
-    # An explicit continuation changes the endpoint, not the data order or optimizer recipe.
-    recipe = asdict(config)
-    del recipe["total_tokens"], recipe["checkpoint_every_steps"]
-    encoded = json.dumps(
-        [reader.manifest_sha256, split, "teacher-argmax-ce-v1", recipe],
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
+def _native_training_stream_sha256(reader: NativeCaptureReader, split: str) -> str:
+    encoded = json.dumps([reader.manifest_sha256, split], separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -601,33 +599,64 @@ def _train_worker_to_checkpoint(  # noqa: PLR0913 - worker, optimizer, data and 
     split: str,
     verify_resume: bool,
 ) -> tuple[_TrainLoopState, bool]:
+    if split != "train":
+        message = "Only the training split may enter the optimizer."
+        raise ValueError(message)
     reader, runtime = _open_training_data(cache_dir, train_cfg.feature_set, runtime)
+    endpoint = checkpoint_dir / "milestones" / str(train_cfg.total_tokens)
     try:
         if isinstance(reader, NativeCaptureReader):
             runtime = replace(
                 runtime,
-                training_stream_sha256=_native_training_stream_sha256(reader, train_cfg, split),
+                training_stream_sha256=_native_training_stream_sha256(reader, split),
             )
+        if endpoint.exists():
+            state = _training_checkpoint(runtime, optimizer, train_cfg).resume_endpoint(endpoint)
+            return state, verify_resume
         state = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg)
-        if state.tokens_seen > train_cfg.total_tokens:
-            message = "Requested training ceiling is below the committed checkpoint."
-            raise ValueError(message)
+        if isinstance(reader, NativeCaptureReader):
+            _check_next_native_ceiling(checkpoint_dir, state, train_cfg.total_tokens)
         if state.tokens_seen < train_cfg.total_tokens:
+            starting_count = state.tokens_seen
             stream = _stream_split_samples(reader, split, start_index=state.cursor_idx)
             _run_training_samples(runtime, optimizer, stream, train_cfg, checkpoint_dir, state)
-            _save_training_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg, state)
-        if state.tokens_seen != train_cfg.total_tokens:
-            message = (
-                f"Training did not reach its checkpoint: {state.tokens_seen} of "
-                f"{train_cfg.total_tokens} supervised exposures."
-            )
-            raise RuntimeError(message)
+            if state.tokens_seen > starting_count:
+                _save_training_checkpoint(runtime, optimizer, checkpoint_dir, train_cfg, state)
+        _require_exact_ceiling(state, train_cfg)
+        # A restarted worker can seal an exact rolling save even if it crashed before publication.
+        metadata = _trainer.load_and_verify_resume_metadata(
+            checkpoint_dir, train_cfg.feature_set, train_cfg.pre_fc_slot_norm
+        )
+        _snapshot_training_endpoint(
+            runtime, optimizer, checkpoint_dir, train_cfg, endpoint_dir=endpoint, expected=metadata
+        )
         if verify_resume:
-            _verify_worker_reload(runtime, optimizer, checkpoint_dir, train_cfg, state)
+            _verify_worker_reload(runtime, optimizer, endpoint, train_cfg, state)
         return state, verify_resume
     finally:
         reader.close()
         _commit_volume(_EXPERIMENT_VOLUME)
+
+
+def _require_exact_ceiling(state: _TrainLoopState, config: _trainer.TrainingRunConfig) -> None:
+    if state.tokens_seen != config.total_tokens:
+        message = (
+            f"Training did not reach its checkpoint: {state.tokens_seen} of "
+            f"{config.total_tokens} supervised exposures."
+        )
+        raise RuntimeError(message)
+
+
+def _check_next_native_ceiling(directory: Path, state: _TrainLoopState, requested: int) -> None:
+    interval = _EXPOSURES_PER_NATIVE_MILESTONE
+    boundary = (state.tokens_seen // interval + 1) * interval
+    if state.tokens_seen and state.tokens_seen % interval == 0:
+        previous = directory / "milestones" / str(state.tokens_seen)
+        if not _checkpoint.is_sealed_endpoint(previous):
+            boundary = state.tokens_seen
+    if requested > boundary:
+        message = f"Stop and seal the native training milestone at {boundary} before continuing."
+        raise ValueError(message)
 
 
 def _verify_worker_reload(
@@ -639,10 +668,8 @@ def _verify_worker_reload(
 ) -> None:
     rng_before = _build_rng_state_hash(runtime.torch_mod, state.step, config.seed)
     restored = _maybe_resume_checkpoint(runtime, optimizer, checkpoint_dir, config)
-    expected = (state.step, state.tokens_seen, state.cursor_idx, state.block_idx)
-    actual = (restored.step, restored.tokens_seen, restored.cursor_idx, restored.block_idx)
     if (
-        actual != expected
+        restored != state
         or _build_rng_state_hash(runtime.torch_mod, restored.step, config.seed) != rng_before
     ):
         message = "Exact-resume verification mismatch after reloading checkpoint.pt."
@@ -721,10 +748,17 @@ def _execute_stage3_train_arm(  # noqa: PLR0913 - GPU worker configuration surfa
     return {
         "receipt": asdict(receipt),
         "arm_name": arm_name,
+        "status": "stopped_at_ceiling",
         "step": state.step,
         "tokens_seen": state.tokens_seen,
+        "next_cursor": {
+            "sample_index": state.cursor_idx,
+            "block_index": state.block_idx,
+            "block_offset": state.block_offset,
+        },
         "final_loss": state.final_loss,
         "checkpoint_dir": str(checkpoint_dir),
+        "milestone_dir": str(checkpoint_dir / "milestones" / str(state.tokens_seen)),
         "resume_verified": resume_verified,
         "teacher_norm_frozen": True,
         "trunk_hashes": trunk_hashes,
@@ -779,23 +813,27 @@ def _execute_stage3_offline_eval_arm(  # noqa: PLR0913 - remote GPU worker confi
     pre_fc_slot_norm: str = "none",
     split: str = "val",
     long_context_threshold: int = 2048,
+    milestone_exposures: int | None = None,
 ) -> dict[str, Any]:
     """GPU-only Stage 3 held-out offline evaluator for one trained drafter arm."""
     started = time.monotonic()
     norm_mode = _parse_pre_fc_norm(pre_fc_slot_norm)
     feature_set = deserialize_feature_set(arm_name, serialized_slots)
-    checkpoint_dir = Path(checkpoints_root) / arm_name
-    _trainer.load_and_verify_resume_metadata(checkpoint_dir, feature_set, norm_mode)
-
     torch_mod = importlib.import_module("torch")
+    if milestone_exposures is None and (Path(cache_dir) / NATIVE_CAPTURE_MANIFEST).exists():
+        message = "Native checkpoint evaluation requires an explicit milestone_exposures."
+        raise ValueError(message)
+    checkpoint_dir, checkpoint_meta, weights = _checkpoint.evaluation_checkpoint_weights(
+        Path(checkpoints_root) / arm_name, torch_mod, feature_set, norm_mode, milestone_exposures
+    )
     t_mod = cast("Any", torch_mod)
     device = _select_device(torch_mod)
     frozen = _load_drafter_frozen_tensors(model_path, device=device)
     drafter = build_glm_dspark_drafter(
         GlmDrafterConfig(feature_set=feature_set, pre_fc_slot_norm=norm_mode), frozen
     ).to(device=device, dtype=t_mod.bfloat16)
-    payload = t_mod.load(checkpoint_dir / CHECKPOINT_WEIGHTS_FILENAME, map_location=device)
-    drafter.load_state_dict(payload["model_state_dict"])
+    drafter.load_state_dict(weights)
+    del weights
     _assert_teacher_norm_frozen(drafter)
     drafter.eval()
     reader, runtime = _open_training_data(
@@ -827,6 +865,7 @@ def _execute_stage3_offline_eval_arm(  # noqa: PLR0913 - remote GPU worker confi
         "receipt": asdict(receipt),
         "arm_name": arm_name,
         "checkpoint_dir": str(checkpoint_dir),
+        "checkpoint_exposures": checkpoint_meta.tokens_seen,
         "report": asdict(report),
     }
 
@@ -1044,6 +1083,7 @@ def run_stage3_parallel_offline_eval(  # noqa: PLR0913, PLR0917 - Modal CLI loca
     split: str = "val",
     long_context_threshold: int = 2048,
     bootstrap_seed: int = _trainer.DEFAULT_SEED,
+    milestone_exposures: int | None = None,
 ) -> dict[str, Any]:
     """Local controller: evaluate all Stage 3 arms in parallel, rank, and record Gate 3b."""
     _budget.GateLedger(Path(gates_file)).assert_prerequisite_passed("gate_3b_all_arms_ranked")
@@ -1072,6 +1112,7 @@ def run_stage3_parallel_offline_eval(  # noqa: PLR0913, PLR0917 - Modal CLI loca
                 "pre_fc_slot_norm": pre_fc_slot_norm,
                 "split": split,
                 "long_context_threshold": long_context_threshold,
+                "milestone_exposures": milestone_exposures,
             },
             gpu_spec=gpu_spec,
         )

@@ -15,6 +15,7 @@ from glm_flash_drafter.feature_cache import CachedSampleView
 from glm_flash_drafter.features import CANONICAL_ARMS
 from glm_flash_drafter.trainer import RESUME_METADATA_FILENAME, TrainingRunConfig
 from gpu.modal_workers import stage3_train as train
+from gpu.modal_workers.stage3_checkpoint import evaluation_checkpoint_weights
 
 
 def _config(ceiling: int) -> TrainingRunConfig:
@@ -190,6 +191,69 @@ def test_half_checkpoint_does_not_restart_at_zero(
     (tmp_path / missing).unlink()
     with pytest.raises(ValueError, match="incomplete"):
         train._maybe_resume_checkpoint(runtime, optimizer, tmp_path, cfg)
+
+
+def test_missing_rolling_pair_with_a_milestone_cannot_start_again_from_zero(
+    cpu_trainer: tuple[train._WorkerRuntime, Any], tmp_path: Path
+) -> None:
+    runtime, optimizer = cpu_trainer
+    config, state = _config(3), train._TrainLoopState(1, 3, 0, block_offset=3)
+    meta = train._save_training_checkpoint(runtime, optimizer, tmp_path, config, state)
+    train._snapshot_training_endpoint(
+        runtime, optimizer, tmp_path, config, endpoint_dir=tmp_path / "milestones/3", expected=meta
+    )
+    (tmp_path / train.CHECKPOINT_WEIGHTS_FILENAME).unlink()
+    (tmp_path / RESUME_METADATA_FILENAME).unlink()
+    with pytest.raises(ValueError, match="rolling checkpoint"):
+        train._maybe_resume_checkpoint(runtime, optimizer, tmp_path, _config(9))
+
+
+def test_changed_markov_history_invalidates_the_resume_recipe(
+    cpu_trainer: tuple[train._WorkerRuntime, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, optimizer = cpu_trainer
+    cfg = _config(3)
+    train._save_training_checkpoint(
+        runtime, optimizer, tmp_path, cfg, train._TrainLoopState(1, 3, 0)
+    )
+    monkeypatch.setattr(train, "_extract_anchor_blocks", lambda *_args: [])
+    with pytest.raises(ValueError, match="recipe"):
+        train._maybe_resume_checkpoint(runtime, optimizer, tmp_path, cfg)
+
+
+def test_evaluation_reopens_the_requested_weights_and_rejects_a_mixed_pair(
+    cpu_trainer: tuple[train._WorkerRuntime, Any], tmp_path: Path
+) -> None:
+    runtime, optimizer = cpu_trainer
+    model = cast("Any", runtime.drafter)
+    arm = CANONICAL_ARMS["A"]
+    original = model.weight.detach().clone()
+    for n in (3, 9):
+        if n == 9:
+            model.weight.detach().add_(1)
+        cfg = _config(n)
+        meta = train._save_training_checkpoint(
+            runtime, optimizer, tmp_path, cfg, train._TrainLoopState(n, n, 0)
+        )
+        train._snapshot_training_endpoint(
+            runtime,
+            optimizer,
+            tmp_path,
+            cfg,
+            endpoint_dir=tmp_path / "milestones" / str(n),
+            expected=meta,
+        )
+    path, meta, weights = evaluation_checkpoint_weights(tmp_path, runtime.torch_mod, arm, "none", 3)
+    assert path == tmp_path / "milestones/3"
+    assert meta.tokens_seen == 3
+    assert weights["weight"].equal(original)
+    with pytest.raises(ValueError, match="milestone"):
+        evaluation_checkpoint_weights(tmp_path, runtime.torch_mod, arm, "none", 7)
+    first_meta = path / RESUME_METADATA_FILENAME
+    first_meta.unlink()
+    first_meta.write_bytes((tmp_path / RESUME_METADATA_FILENAME).read_bytes())
+    with pytest.raises(ValueError, match="milestone"):
+        evaluation_checkpoint_weights(tmp_path, runtime.torch_mod, arm, "none", 3)
 
 
 def test_real_optimizer_flush_and_replay_keep_horizon_weights(
