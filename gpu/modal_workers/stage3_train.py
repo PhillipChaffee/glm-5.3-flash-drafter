@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import json
 import math
-import os
-import tempfile
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -23,6 +22,7 @@ from glm_flash_drafter.feature_cache import CachedSampleView, FeatureCacheReader
 from glm_flash_drafter.features import HIDDEN_SIZE, FeatureSet
 from glm_flash_drafter.target_adapter import load_frozen_target_tensors
 from gpu.modal_workers import common as _common
+from gpu.modal_workers import stage3_checkpoint as _checkpoint
 from gpu.modal_workers.common import (
     DEFAULT_TARGET_MODEL_PATH,
     EXPERIMENT_MOUNT_PATH,
@@ -36,6 +36,7 @@ from gpu.modal_workers.native_capture import (
     NativeCaptureReader,
     NativeCaptureSample,
 )
+from gpu.modal_workers.stage3_checkpoint import CHECKPOINT_WEIGHTS_FILENAME
 from gpu.modal_workers.stage3_specs import (
     deserialize_feature_set,
     load_candidate_c_feature_set,
@@ -54,13 +55,13 @@ DEFAULT_ARTIFACTS_DIR = "artifacts/runs"
 DEFAULT_EVAL_OUT_DIR = "artifacts/runs/stage3_eval"
 DEFAULT_TRAIN_ESTIMATED_USD = 40.0
 DEFAULT_EVAL_ESTIMATED_USD = 8.0
-CHECKPOINT_WEIGHTS_FILENAME = "checkpoint.pt"
 RANKINGS_FILENAME = "stage3_arm_rankings.json"
 FINALISTS_FILENAME = "top2_finalists.json"
 
 _BYTES_PER_GIB = 1024.0**3
 type _TrainingSample = CachedSampleView | NativeCaptureSample
 type _TrainingReader = FeatureCacheReader | NativeCaptureReader
+_TrainLoopState = _checkpoint.TrainLoopState
 
 
 @dataclass(frozen=True)
@@ -81,15 +82,6 @@ class _AnchorBlock:
     prev_token_ids: tuple[int, ...]
     valid_mask: tuple[int, ...]
     full_eight_eligible: bool
-
-
-@dataclass
-class _TrainLoopState:
-    step: int
-    tokens_seen: int
-    cursor_idx: int
-    block_idx: int = 0
-    final_loss: float = 0.0
 
 
 def _try_import_modal() -> types.ModuleType | None:
@@ -227,11 +219,8 @@ def _decode_sample_tensors(
     )
 
 
-def _build_rng_state_hash(torch_mod: types.ModuleType, step: int, seed: int) -> str:
-    get_rng = getattr(torch_mod, "get_rng_state", None)
-    if callable(get_rng):
-        return hashlib.sha256(bytes(cast("Any", get_rng()).numpy().tobytes())).hexdigest()
-    return hashlib.sha256(f"{seed}:{step}".encode()).hexdigest()
+def _build_rng_state_hash(torch_mod: types.ModuleType, _step: int, _seed: int) -> str:
+    return _checkpoint.rng_state_hash(*_checkpoint.capture_rng_states(torch_mod))
 
 
 def _extract_anchor_blocks(
@@ -354,6 +343,24 @@ def _compute_block_loss_tensor(
     )
 
 
+def _objective_sha256() -> str:
+    """Bind training resumes to the loss implementation used to write the checkpoint."""
+    return hashlib.sha256(inspect.getsource(_compute_block_loss_tensor).encode()).hexdigest()
+
+
+def _training_checkpoint(
+    runtime: _WorkerRuntime, optimizer: object, train_cfg: _trainer.TrainingRunConfig
+) -> _checkpoint.TrainingCheckpoint:
+    return _checkpoint.TrainingCheckpoint(
+        runtime.torch_mod,
+        runtime.drafter,
+        optimizer,
+        train_cfg,
+        runtime.training_stream_sha256,
+        _checkpoint.training_recipe_sha256(train_cfg, objective_sha256=_objective_sha256()),
+    )
+
+
 def _save_training_checkpoint(
     runtime: _WorkerRuntime,
     optimizer: object,
@@ -362,46 +369,7 @@ def _save_training_checkpoint(
     state: _TrainLoopState,
 ) -> _trainer.ExactResumeMetadata:
     _assert_teacher_norm_frozen(runtime.drafter)
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    cursor_str = (
-        f"sample={state.cursor_idx}:block={state.block_idx}:"
-        f"step={state.step}:tokens={state.tokens_seen}"
-    )
-    get_rng = getattr(runtime.torch_mod, "get_rng_state", None)
-    rng_state = get_rng() if callable(get_rng) else None
-    metadata = _trainer.ExactResumeMetadata(
-        arm_name=train_cfg.arm_name,
-        step=state.step,
-        tokens_seen=state.tokens_seen,
-        feature_slot_ids=tuple(slot.slot_id for slot in train_cfg.feature_set.slots),
-        pre_fc_slot_norm=train_cfg.pre_fc_slot_norm,
-        data_cursor_hash=hashlib.sha256(cursor_str.encode()).hexdigest(),
-        teacher_norm_frozen=True,
-        rng_state_hash=_build_rng_state_hash(runtime.torch_mod, state.step, train_cfg.seed),
-    )
-    weights_path = checkpoint_dir / CHECKPOINT_WEIGHTS_FILENAME
-    fd, tmp_name = tempfile.mkstemp(dir=checkpoint_dir, prefix=".checkpoint.", suffix=".tmp")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        cast("Any", runtime.torch_mod).save(
-            {
-                "model_state_dict": cast("Any", runtime.drafter).state_dict(),
-                "optimizer_state_dict": cast("Any", optimizer).state_dict(),
-                "rng_state": rng_state,
-                "step": state.step,
-                "tokens_seen": state.tokens_seen,
-                "sample_index": state.cursor_idx,
-                "block_index": state.block_idx,
-            },
-            tmp_path,
-        )
-        tmp_path.replace(weights_path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    _trainer.save_resume_metadata(checkpoint_dir, metadata)
-    return metadata
+    return _training_checkpoint(runtime, optimizer, train_cfg).save(checkpoint_dir, state)
 
 
 def _maybe_resume_checkpoint(
@@ -410,28 +378,23 @@ def _maybe_resume_checkpoint(
     checkpoint_dir: Path,
     train_cfg: _trainer.TrainingRunConfig,
 ) -> _TrainLoopState:
-    meta_path = checkpoint_dir / _trainer.RESUME_METADATA_FILENAME
-    weights_path = checkpoint_dir / CHECKPOINT_WEIGHTS_FILENAME
-    if not meta_path.is_file() or not weights_path.is_file():
-        return _TrainLoopState(step=0, tokens_seen=0, cursor_idx=0, block_idx=0)
-    metadata = _trainer.load_and_verify_resume_metadata(
-        checkpoint_dir, train_cfg.feature_set, train_cfg.pre_fc_slot_norm
-    )
-    payload = cast("Any", runtime.torch_mod).load(weights_path, map_location=runtime.device)
-    cast("Any", runtime.drafter).load_state_dict(payload["model_state_dict"])
-    cast("Any", optimizer).load_state_dict(payload["optimizer_state_dict"])
-    set_rng = getattr(runtime.torch_mod, "set_rng_state", None)
-    rng_state = payload.get("rng_state")
-    if rng_state is not None and callable(set_rng):
-        set_rng(
-            rng_state.to(device="cpu") if callable(getattr(rng_state, "to", None)) else rng_state
-        )
+    state = _training_checkpoint(runtime, optimizer, train_cfg).resume(checkpoint_dir)
     _assert_teacher_norm_frozen(runtime.drafter)
-    return _TrainLoopState(
-        metadata.step,
-        metadata.tokens_seen,
-        int(payload.get("sample_index", 0)),
-        int(payload.get("block_index", 0)),
+    return state
+
+
+def _snapshot_training_endpoint(  # noqa: PLR0913 - save context plus immutable destination and receipt
+    runtime: _WorkerRuntime,
+    optimizer: object,
+    checkpoint_dir: Path,
+    train_cfg: _trainer.TrainingRunConfig,
+    *,
+    endpoint_dir: Path,
+    expected: _trainer.ExactResumeMetadata,
+) -> Path:
+    """Seal a verified rolling checkpoint at the requested cumulative ceiling."""
+    return _training_checkpoint(runtime, optimizer, train_cfg).snapshot_endpoint(
+        checkpoint_dir, endpoint_dir, expected
     )
 
 
@@ -492,18 +455,32 @@ class _TrainingStepContext:
     step_block_limit: int
 
 
+def _mask_block_to_ceiling(
+    block: _AnchorBlock, offset: int, remaining: int
+) -> tuple[_AnchorBlock, int | None]:
+    """Keep original draft offsets; the cursor names the first valid row still owed."""
+    if not 0 <= offset < len(block.valid_mask) or not block.valid_mask[offset]:
+        message = f"Training cursor offset {offset} does not name a supervised row."
+        raise ValueError(message)
+    valid = [i for i in range(offset, len(block.valid_mask)) if block.valid_mask[i]]
+    next_offset = valid[remaining] if remaining < len(valid) else None
+    if offset == 0 and next_offset is None:
+        return block, None
+    end = next_offset if next_offset is not None else len(block.valid_mask)
+    mask = tuple(flag if offset <= i < end else 0 for i, flag in enumerate(block.valid_mask))
+    return replace(block, valid_mask=mask), next_offset
+
+
 def _advance_block_cursor(
-    state: _TrainLoopState,
-    sample_idx: int,
-    b_idx: int,
-    total_blocks: int,
+    state: _TrainLoopState, sample_idx: int, b_idx: int, total_blocks: int, next_offset: int | None
 ) -> None:
-    if b_idx + 1 >= total_blocks:
-        state.cursor_idx = sample_idx + 1
-        state.block_idx = 0
-        return
-    state.cursor_idx = sample_idx
-    state.block_idx = b_idx + 1
+    state.block_offset = next_offset or 0
+    if next_offset is not None:
+        state.cursor_idx, state.block_idx = sample_idx, b_idx
+    elif b_idx + 1 < total_blocks:
+        state.cursor_idx, state.block_idx = sample_idx, b_idx + 1
+    else:
+        state.cursor_idx, state.block_idx = sample_idx + 1, 0
 
 
 def _apply_pending_step(
@@ -530,22 +507,25 @@ def _consume_sample_blocks(
     pending: list[tuple[_TrainingSample, _AnchorBlock]],
 ) -> bool:
     blocks = _extract_anchor_blocks(sample)
-    start_b = ctx.state.block_idx if sample_idx == ctx.state.cursor_idx else 0
-    ctx.state.block_idx = 0
-    for b_idx in range(start_b, len(blocks)):
-        block = blocks[b_idx]
-        valid_count = int(sum(block.valid_mask))
-        if valid_count == 0:
-            continue
+    state = ctx.state
+    if (state.block_idx or state.block_offset) and (
+        state.cursor_idx != sample_idx or state.block_idx >= len(blocks)
+    ):
+        message = "Training cursor does not name a block in the resumed sample."
+        raise ValueError(message)
+    for b_idx in range(state.block_idx, len(blocks)):
+        block, next_offset = _mask_block_to_ceiling(
+            blocks[b_idx], state.block_offset, ctx.train_cfg.total_tokens - state.tokens_seen
+        )
         pending.append((sample, block))
-        ctx.state.tokens_seen += valid_count
-        _advance_block_cursor(ctx.state, sample_idx, b_idx, len(blocks))
-        reached_limit = ctx.state.tokens_seen >= ctx.train_cfg.total_tokens
+        state.tokens_seen += sum(block.valid_mask)
+        _advance_block_cursor(state, sample_idx, b_idx, len(blocks), next_offset)
+        reached_limit = state.tokens_seen == ctx.train_cfg.total_tokens
         if len(pending) >= ctx.step_block_limit or reached_limit:
             _apply_pending_step(ctx, pending, checkpoint=True)
-            if reached_limit:
-                return True
-    ctx.state.cursor_idx, ctx.state.block_idx = sample_idx + 1, 0
+        if reached_limit:
+            return True
+    state.cursor_idx, state.block_idx, state.block_offset = sample_idx + 1, 0, 0
     return False
 
 
@@ -557,6 +537,8 @@ def _run_training_samples(  # noqa: PLR0913, PLR0917 - bundles training loop sta
     checkpoint_dir: Path,
     state: _TrainLoopState,
 ) -> int:
+    if state.remaining_exposures(train_cfg.total_tokens) == 0:
+        return 0
     cast("Any", runtime.drafter).train()
     ctx = _TrainingStepContext(
         runtime=runtime,
@@ -572,8 +554,6 @@ def _run_training_samples(  # noqa: PLR0913, PLR0917 - bundles training loop sta
 
     for sample_idx, sample in sample_stream:
         seen_samples += 1
-        if state.tokens_seen >= train_cfg.total_tokens:
-            break
         if _consume_sample_blocks(ctx, sample_idx, sample, pending):
             break
 
