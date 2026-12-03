@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
 from tempfile import mkdtemp
@@ -34,6 +34,7 @@ from gpu.modal_workers.calibration_contract import (
     sha,
 )
 from gpu.modal_workers.calibration_journal import check_time
+from gpu.modal_workers.calibration_logprobs import compact_logprobs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -65,6 +66,7 @@ class Completion:
     finish: str
     stop: int | str | None
     connector: Path | None
+    native_logprobs: list[Json] = field(default_factory=list)
 
 
 def _verify_weights(weights: Path, assets: Path) -> None:
@@ -189,13 +191,21 @@ class NativeEngine:
         require(
             result.finish_reason != "stop" or path is not None, "Stopped result has no connector."
         )
+        prompt = list(output.prompt_token_ids)
+        ids = list(result.token_ids)
+        probes = (
+            compact_logprobs(result.logprobs, ids, len(prompt))
+            if result.finish_reason == "stop"
+            else []
+        )
         return Completion(
             output.request_id,
-            list(output.prompt_token_ids),
-            list(result.token_ids),
+            prompt,
+            ids,
             result.finish_reason,
             result.stop_reason,
             path,
+            probes,
         )
 
     def cleanup(self, path: Path) -> None:

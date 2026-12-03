@@ -203,6 +203,8 @@ def capture_recipe() -> Json:
         "max_concurrent_families": MAX_CONCURRENT_FAMILIES,
         "admission_policy": "rolling-frozen-family-order-after-durable-turn-v1",
         "continuity_policy": CONTINUITY_POLICY,
+        "receipt_contract": "publisher-bound-markers-and-reserved-terminal-evidence-v2",
+        "native_logprob_probes": "raw-first-last-first-sampled-non-top1",
         "reasoning_effort": "max",
         "clear_thinking": False,
         "split": "train",
