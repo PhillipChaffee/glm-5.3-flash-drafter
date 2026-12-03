@@ -1,0 +1,471 @@
+"""Drive two offline workers through the public interface with out-of-order connector results."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import pytest
+
+from gpu.modal_workers import calibration_capture as capture
+from gpu.modal_workers import calibration_queue as q
+from gpu.modal_workers import calibration_readback as rb
+from gpu.modal_workers.calibration_contract import Json, Turn, file_sha, put_json, read_json, sha
+from gpu.modal_workers.calibration_engine import Completion, Request
+from gpu.modal_workers.calibration_history import Renderer, review_hold
+from gpu.modal_workers.calibration_journal import MAX_CONNECTOR_BYTES, copy_connector
+from gpu.modal_workers.calibration_storage import HOST_RESERVE_BYTES, MAX_SHARD_BYTES, logical_bytes
+from gpu.modal_workers.calibration_wave_plan import stage_wave_plan
+from gpu.modal_workers.calibration_window import FamilyBalance, next_families
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+
+def _nothing() -> None:
+    pass
+
+
+class Engine:
+    def __init__(self, spool: Path, renderer: Renderer) -> None:
+        self.spool = spool
+        self.renderer = renderer
+        self.requests: list[Request] = []
+        self.batches: list[list[Request]] = []
+        self.ids: list[str] = []
+        self.count = self.starts = 0
+        self.mode = "normal"
+        self.retain_rows: set[int] | None = None
+
+    def enqueue(self, batch: list[Request]) -> list[tuple[str, str]]:
+        if self.mode == "intent":
+            raise OSError("pre-enqueue interruption")
+        self.requests = batch
+        self.batches.append(batch)
+        self.ids = [str(i) for i in range(self.count, self.count + len(batch))]
+        self.count += len(batch)
+        return [("internal-" + i, i) for i in self.ids]
+
+    def outputs(
+        self, internal: list[str], deadline: float, progress: Callable[[], None]
+    ) -> Iterator[tuple[int, Completion]]:
+        torch = pytest.importorskip("torch")
+        writer = pytest.importorskip("safetensors.torch")
+        if self.mode == "deadline":
+            raise TimeoutError("deliberate decode budget cutoff")
+        for j in reversed(range(len(self.requests))):
+            request = self.requests[j]
+            prompt = request.prompt.ids
+            output = [
+                *self.renderer.tokenizer.encode(
+                    "plan</think>  Visible answer.  ", add_special_tokens=False
+                ).ids,
+                154827,
+            ]
+            if request.turn.user_content == "Cut off." or (
+                self.retain_rows is not None and request.turn.source_row not in self.retain_rows
+            ):
+                yield j, Completion(self.ids[j], prompt, [101], "length", None, None)
+                continue
+            ids = prompt + output[:-1]
+            path = self.spool / f"{self.ids[j]}.safetensors"
+            writer.save_file(
+                {
+                    "hidden_states": torch.full((len(ids), 3, 4096), j + 1, dtype=torch.bfloat16),
+                    "token_ids": torch.tensor(ids, dtype=torch.int64),
+                },
+                str(path),
+            )
+            if self.mode == "oversized":
+                with path.open("r+b") as handle:
+                    handle.truncate(MAX_CONNECTOR_BYTES + 1)
+            external = "unrelated" if self.mode == "wrong" else self.ids[j]
+            yield j, Completion(external, prompt, output, "stop", 154827, path)
+
+    def abort(self, internal: list[str]) -> None:
+        pass
+
+    def progress(self) -> Json:
+        return {"spool_bytes": sum(p.stat().st_size for p in self.spool.glob("*.safetensors"))}
+
+    def cleanup(self, path: Path) -> None:
+        path.unlink()
+
+
+@dataclass
+class Pilot:
+    root: Path
+    queues_dir: Path
+    report_dir: Path
+    engine: Engine
+    queues: list[q.Queue]
+
+    def run(
+        self, shard: int, *, interrupt: int | None = None, commit: Callable[[], None] = _nothing
+    ) -> Json:
+        return capture.run_calibration_shard(
+            queue_path=str(self.queues_dir / f"shard-{shard:02d}.json"),
+            output_root=str(self.root),
+            weights_path="unused-fake",
+            assets_path=str(rb.REFERENCE_ASSETS),
+            commit=commit,
+            deadline=time.monotonic() + 300,
+            interrupt_after=interrupt,
+        )
+
+    def read(self) -> Json:
+        return rb.readback(self.queues_dir, self.root, self.report_dir)
+
+
+def _family(renderer: Renderer, shard: int, row: int, texts: list[str]) -> list[Turn]:
+    ids: list[int] = renderer.tokenizer.encode(
+        renderer.template.render(
+            messages=[{"role": "user", "content": texts[0]}],
+            tools=None,
+            add_generation_prompt=True,
+            clear_thinking=False,
+            reasoning_effort="max",
+        ),
+        add_special_tokens=False,
+    ).ids
+    return [
+        Turn(
+            sha(f"fixture-{row}".encode()),
+            "fixture",
+            row,
+            i,
+            2 * i,
+            "stem" if i == 1 else "code",
+            "train",
+            shard,
+            row,
+            row,
+            row,
+            row,
+            text,
+            sha(text.encode()),
+            1000 * row + i,
+            None if i else ids,
+        )
+        for i, text in enumerate(texts)
+    ]
+
+
+@pytest.fixture
+def pilot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pilot:
+    for lib in ("tokenizers", "jinja2", "safetensors.torch"):
+        pytest.importorskip(lib)
+    pytest.importorskip("torch").set_num_threads(1)
+    root, inputs = tmp_path / "download", tmp_path / "inputs"
+    root.mkdir()
+    inputs.mkdir()
+    put_json(root / "calibration-run.json", {"capture_id": str(uuid4())})
+    renderer = Renderer(rb.REFERENCE_ASSETS)
+    families = [
+        [
+            [
+                "First.",
+                "What is a proton made of?",
+                "Can you expand your last example?",
+                "What is the electric charge of down quark?",
+            ],
+            ["Other."],
+        ],
+        [["Cut off.", "Depends on cutoff."], ["Last."]],
+    ]
+    queues = [
+        q.Queue(
+            f"shard-{s:02d}",
+            sha(str(s).encode()),
+            [_family(renderer, s, 2 * s + j, family) for j, family in enumerate(shard)],
+        )
+        for s, shard in enumerate(families)
+    ]
+    for queue in queues:
+        put_json(inputs / (queue.name + ".json"), {"test": True})
+    lookup = {queue.name: queue for queue in queues}
+    monkeypatch.setattr(capture, "load_queue", lambda p: lookup[p.stem])
+    monkeypatch.setattr(rb, "load_queue", lambda p: lookup[p.stem])
+    engine = Engine(tmp_path, renderer)
+
+    @contextmanager
+    def open_fake(weights: Path, assets: Path) -> Iterator[Engine]:
+        engine.starts += 1
+        yield engine
+
+    monkeypatch.setattr(capture, "open_engine", open_fake)
+    return Pilot(root, inputs, tmp_path / "report", engine, queues)
+
+
+def test_two_shards_resume_review_and_verify_original_connectors(pilot: Pilot) -> None:
+    first = pilot.run(0, interrupt=1)
+    assert first["status"] == "interrupted"
+    assert first["accepted_this_invocation"] == 1
+    (marker,) = pilot.root.rglob("accepted.json")
+    digest = file_sha(marker)
+    assert pilot.run(1)["status"] == "blocked"
+    assert pilot.run(0)["status"] == "blocked"
+    assert any(len(batch) > 1 for batch in pilot.engine.batches)
+    (packet,) = pilot.root.rglob("review-packet.json")
+    saved = read_json(packet)
+    assert [m["role"] for m in saved["messages"]] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert saved["messages"][1]["reasoning_content"] == "plan"
+    assert saved["messages"][3]["content"] == "  Visible answer.  "
+    review_hold(packet, "approve", "human fixture", "The answer supplies the referenced example.")
+    assert pilot.run(0)["status"] == "complete"
+    started = pilot.engine.starts
+    assert pilot.run(0)["accepted_this_invocation"] == 0
+    assert started == pilot.engine.starts
+    assert digest == file_sha(marker)
+    summary = pilot.read()
+    assert summary["status"] == "incomplete"
+    counts = summary["counts"]
+    assert (
+        counts["attempted_families"],
+        counts["held_families"],
+        counts["rejected_turns"],
+        counts["rejected_ancestor_turns"],
+        counts["retained_replies"],
+    ) == (4, 0, 1, 1, 6)
+    n = (
+        len(
+            pilot.engine.renderer.tokenizer.encode(
+                "plan</think>  Visible answer.  ", add_special_tokens=False
+            ).ids
+        )
+        + 1
+    )
+    assert counts["fresh_positions"] == 6 * n
+    assert summary["by_domain"]["stem"]["retained_replies"] == 1
+    order = read_json_list(pilot.report_dir / "source-order.json")
+    assert [x["source_row"] for x in order] == sorted(x["source_row"] for x in order)
+    manifest = read_json(pilot.root / "native-capture.json")
+    records = manifest["records"]
+    assert [r["record_id"] for r in records] == sorted(r["record_id"] for r in records)
+    assert all(len(reqs) == 1 for reqs in seeds_by_turn(pilot.engine).values())
+    assert pilot.read()["manifest_sha256"] == summary["manifest_sha256"]
+    (pilot.root / records[0]["file"]).write_bytes(b"x")
+    with pytest.raises(ValueError, match="Invalid acceptance"):
+        pilot.read()
+    assert read_json(pilot.report_dir / "report.json")["status"] == "invalid"
+
+
+def read_json_list(path: Path) -> list[Json]:
+    return list(json.loads(path.read_bytes()))
+
+
+def seeds_by_turn(engine: Engine) -> dict[str, list[int]]:
+    requests: dict[str, list[int]] = {}
+    for batch in engine.batches:
+        for r in batch:
+            requests.setdefault(r.turn.turn_id, []).append(r.turn.generation_seed)
+    return requests
+
+
+@pytest.mark.parametrize("point", ["short_copy", "full_copy", "before_marker", "after_marker"])
+def test_recovery_on_both_sides_of_acceptance(
+    point: str, pilot: Pilot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def partial(source: Path, dest: Path, deadline: float) -> None:
+        if point == "short_copy":
+            (dest / "connector.partial").write_bytes(source.read_bytes()[:17])
+        else:
+            copy_connector(source, dest, deadline)
+        raise OSError("interrupted write")
+
+    def interrupt_commit() -> None:
+        if any(
+            pilot.root.rglob(
+                "accepted.json" if point == "after_marker" else "connector.safetensors"
+            )
+        ):
+            raise OSError("interrupted commit")
+
+    with monkeypatch.context() as m:
+        if point in {"short_copy", "full_copy"}:
+            m.setattr(capture, "copy_connector", partial)
+            callback = _nothing
+        else:
+            callback = interrupt_commit
+        with pytest.raises(OSError, match="interrupted"):
+            pilot.run(0, interrupt=1, commit=callback)
+    assert pilot.run(0)["status"] == "blocked"
+    opener = pilot.queues[0].families[0][0]
+    seeds = seeds_by_turn(pilot.engine)[opener.turn_id]
+    assert seeds == [opener.generation_seed] * (2 if point == "short_copy" else 1)
+    assert sum(1 for _ in pilot.root.rglob("connector.partial")) == (point == "short_copy")
+    assert pilot.read()["counts"]["retained_replies"] == 3
+
+
+def test_enqueued_budget_cutoff_and_intent_only_have_different_denominators(pilot: Pilot) -> None:
+    pilot.engine.mode = "intent"
+    with pytest.raises(OSError, match="pre-enqueue"):
+        pilot.run(0)
+    assert pilot.read()["counts"]["unattempted_families"] == 4
+    pilot.engine.mode = "deadline"
+    assert pilot.run(0)["status"] == "deadline"
+    summary = pilot.read()
+    assert summary["counts"]["attempted_families"] == summary["counts"]["budget_cutoff_turns"] == 2
+    assert summary["manifest_sha256"] is None
+
+
+def test_request_mismatch_and_foreign_capture_fail(pilot: Pilot) -> None:
+    pilot.engine.mode = "wrong"
+    with pytest.raises(ValueError, match="Unknown or repeated"):
+        pilot.run(1)
+    assert not list(pilot.root.rglob("accepted.json"))
+    put_json(pilot.root / "calibration-run.json", {"capture_id": str(uuid4())}, replace=True)
+    with pytest.raises(ValueError, match="Mixed shard"):
+        pilot.read()
+    shutil.copytree(pilot.root / "shard-01", pilot.root / "foreign-copy")
+    with pytest.raises(ValueError, match="Unexpected entry"):
+        pilot.read()
+
+
+@pytest.mark.parametrize("corruption", ["duplicate_attempt", "wrong_seed", "recipe", "history"])
+def test_reader_rejects_forged_source_or_repeated_acceptance(pilot: Pilot, corruption: str) -> None:
+    assert pilot.run(0)["status"] == "blocked"
+    turn = pilot.queues[0].families[0][1]
+    directory = pilot.root / "shard-00/turns" / turn.turn_id / "attempt-0001"
+    if corruption == "duplicate_attempt":
+        shutil.copytree(directory, directory.with_name("attempt-0002"))
+        expected = "Repeated delivery"
+    elif corruption == "recipe":
+        recipe = pilot.root / "shard-00/recipe.json"
+        put_json(recipe, {**read_json(recipe), "clear_thinking": True}, replace=True)
+        expected = "Mixed shard capture or recipe"
+    else:
+        intent = directory / "intent.json"
+        fields: Json = (
+            {"generation_seed": turn.generation_seed + 1}
+            if corruption == "wrong_seed"
+            else {"parent_markers": []}
+        )
+        put_json(intent, {**read_json(intent), **fields}, replace=True)
+        expected = "Intent source, recipe or history"
+    with pytest.raises(ValueError, match=expected):
+        pilot.read()
+    assert not (pilot.root / "native-capture.json").exists()
+
+
+def test_sparse_orphan_counts_before_copy_and_preserves_the_paid_prefix(pilot: Pilot) -> None:
+    assert pilot.run(0, interrupt=1)["status"] == "interrupted"
+    (marker,) = pilot.root.rglob("accepted.json")
+    original = file_sha(marker)
+    shard = pilot.root / "shard-00"
+    orphan = (
+        shard / "turns" / pilot.queues[0].families[1][0].turn_id / "attempt-0001/connector.partial"
+    )
+    orphan.parent.mkdir(parents=True)
+    fill = MAX_SHARD_BYTES - HOST_RESERVE_BYTES - 2**20 - 150_000 - logical_bytes(shard)
+    with orphan.open("xb") as handle:
+        handle.truncate(fill)
+    result = pilot.run(0)
+    assert result["status"] == "storage_limit"
+    assert result["accepted_this_invocation"] == 0
+    assert result["observed_committed_turns"] == 1
+    (cutoff,) = shard.rglob("storage.json")
+    assert read_json(cutoff)["connector_bytes"] > 150_000
+    assert not (cutoff.parent / "connector.partial").exists()
+    assert logical_bytes(shard) < MAX_SHARD_BYTES - HOST_RESERVE_BYTES
+    started = pilot.engine.starts
+    assert pilot.run(0)["status"] == "storage_limit"
+    assert pilot.engine.starts == started
+    assert orphan.stat().st_size == fill
+    assert file_sha(marker) == original
+    counts = pilot.read()["counts"]
+    assert counts["storage_blocked_attempts"] == counts["retained_replies"] == 1
+    assert counts["orphan_partial_attempts"] == 1
+    assert counts["downloaded_shard_bytes"] >= fill
+
+
+def test_oversized_single_connector_rejected_before_copy(pilot: Pilot) -> None:
+    pilot.engine.mode = "oversized"
+    with pytest.raises(ValueError, match="Connector exceeds"):
+        pilot.run(0, interrupt=1)
+    assert not list(pilot.root.rglob("connector.partial"))
+    assert not list(pilot.root.rglob("connector.safetensors"))
+    assert MAX_CONNECTOR_BYTES == (40960 - 1) * 24584 + 4096
+
+
+def test_bounds_use_verified_pilot_credit_drain_crossing_and_resume_at_a_whole_family() -> None:
+    recovered = [
+        FamilyBalance("pilot", 999_800, 0, started=True),
+        FamilyBalance("active", 75, 2, started=True),
+        FamilyBalance("next", 0, 1, started=False),
+    ]
+    assert next_families(recovered, 4, 1_000_000) == ["active"]
+    recovered[1] = FamilyBalance("active", 220, 1, started=True)
+    assert next_families(recovered, 4, 1_000_000) == ["active"]
+    recovered[1] = FamilyBalance("active", 285, 0, started=True)
+    assert next_families(recovered, 4, 1_000_000) == []
+    assert sum(f.retained_positions for f in recovered) == 1_000_085
+
+
+def test_actual_frozen_200_mixed_native_files_199_shortfall_and_wave_credit(
+    pilot: Pilot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    batch_name = os.environ.get("GLM_CALIBRATION_BATCH")
+    if not batch_name:
+        pytest.skip("Set GLM_CALIBRATION_BATCH to the local sealed batch-001 release.")
+    pytest.importorskip("duckdb")
+    batch = Path(batch_name)
+    inputs = tmp_path / "actual-queues"
+    q.stage_queues(batch, inputs)
+    pilot.queues_dir = inputs
+    pilot.queues = [q.load_queue(inputs / f"{name}.json") for name in ("shard-00", "shard-01")]
+    monkeypatch.setattr(capture, "load_queue", q.load_queue)
+    monkeypatch.setattr(rb, "load_queue", q.load_queue)
+    left, right = pilot.queues
+    longest = max(left.turns, key=lambda t: len(t.offline_opening_ids or []))
+    pilot.engine.retain_rows = {
+        left.turns[0].source_row,
+        longest.source_row,
+        1183515,
+        right.families[98][0].source_row,
+    }
+    assert sum(map(len, left.families)) == 128
+    assert sum(map(len, right.families)) == 118
+    assert pilot.run(0, interrupt=1)["status"] == "interrupted"
+    assert pilot.run(0)["status"] == "blocked"
+    assert pilot.run(1, interrupt=1)["status"] == "interrupted"
+    snapshot = tmp_path / "download-199"
+    shutil.copytree(pilot.root, snapshot)
+    partial = rb.readback(inputs, snapshot, tmp_path / "read-199")
+    assert partial["counts"]["attempted_families"] == 199
+    assert not partial["calibration_complete"]
+    assert pilot.run(1)["status"] == "blocked"
+    result = pilot.read()
+    assert result["counts"]["attempted_families"] == 200
+    assert result["calibration_complete"]
+    assert result["counts"]["held_turns"] >= 1
+    assert result["counts"]["held_ancestor_turns"] >= 1
+    assert len(seeds_by_turn(pilot.engine)) == result["counts"]["acknowledged_enqueues"]
+    assert any(
+        r["prompt_len"] == 4317 for r in read_json(pilot.root / "native-capture.json")["records"]
+    )
+    order = read_json_list(pilot.report_dir / "source-order.json")
+    assert len(order) == 246
+    assert sum(r["state"] == "committed" for r in order if r["source_row"] == 1183515) == 3
+    plan = stage_wave_plan(batch, tmp_path / "wave", pilot_queues=inputs, pilot_download=pilot.root)
+    assert plan["dispatch_authorized"] is False
+    assert plan["families"] == 4800
+    assert sum(plan["shard_credits"].values()) == result["counts"]["fresh_positions"]
+    assert set(plan["shard_credits"].values()) != {0}
+    with pytest.raises(ValueError, match="Not a pilot shard"):
+        q.load_queue(tmp_path / "wave/plan-shard-02.json")

@@ -1,0 +1,113 @@
+"""Enforce the pilot's per-shard logical byte limit before writes to the mounted output."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+MAX_SHARD_BYTES = 16 * 2**30
+HOST_RESERVE_BYTES = 2**20
+# Preserve room for bounded final IDs, the acceptance marker, and a terminal receipt.
+_JOURNAL_RESERVE_BYTES = 2**20
+_CLOSING_EVENTS = frozenset({"cutoff.json", "storage.json", "error.json", "end.json"})
+
+
+def logical_bytes(root: Path) -> int:
+    """Count logical lengths, including prior partial, sparse and unreferenced regular files."""
+    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+
+class StorageLimitError(RuntimeError):
+    """The next write and its reserves do not fit within the pilot's storage budget."""
+
+
+@dataclass
+class _ShardSpace:
+    root: Path
+    used: int
+    peak: int
+
+    def check(self, size: int, reserve: int) -> None:
+        if self.used + size + reserve >= MAX_SHARD_BYTES:
+            msg = (
+                f"Shard has {self.used} logical bytes; write needs {size} and "
+                f"{reserve} reserved below {MAX_SHARD_BYTES}."
+            )
+            raise StorageLimitError(msg)
+
+
+_CURRENT: ContextVar[_ShardSpace | None] = ContextVar("calibration_shard_space", default=None)
+
+
+@contextmanager
+def bound_shard_writes(root: Path) -> Iterator[None]:
+    """Scope accounting to the current exclusive writer, including writes made by its journal."""
+    used = logical_bytes(root)
+    token = _CURRENT.set(_ShardSpace(root, used, used))
+    try:
+        yield
+    finally:
+        _CURRENT.reset(token)
+
+
+def _space(path: Path) -> _ShardSpace | None:
+    space = _CURRENT.get()
+    if space is not None and not path.is_relative_to(space.root):
+        msg = f"Worker write outside its shard: {path}"
+        raise ValueError(msg)
+    return space
+
+
+def observed_peak_shard_bytes() -> int:
+    """Return the current writer's observed logical high-water mark, including JSON staging."""
+    space = _CURRENT.get()
+    if space is None:
+        msg = "No active shard writer."
+        raise RuntimeError(msg)
+    return space.peak
+
+
+@contextmanager
+def json_write(path: Path, size: int) -> Iterator[None]:
+    """Allow room for both the old and newly staged JSON until the atomic rename."""
+    space = _space(path)
+    if space is None:
+        yield
+        return
+    reserve = HOST_RESERVE_BYTES
+    if path.name not in _CLOSING_EVENTS:
+        reserve += _JOURNAL_RESERVE_BYTES
+    space.check(size, reserve)
+    old = path.stat().st_size if path.exists() else 0
+    try:
+        yield
+    except BaseException:
+        space.used = logical_bytes(space.root)
+        space.peak = max(space.peak, space.used)
+        raise
+    else:
+        space.peak = max(space.peak, space.used + size)
+        space.used += size - old
+
+
+@contextmanager
+def connector_write(path: Path, size: int) -> Iterator[None]:
+    """Rescan actual mounted bytes before opening the partial file; include orphaned work."""
+    space = _space(path)
+    if space is None:
+        msg = "A connector copy requires an active shard byte budget."
+        raise RuntimeError(msg)
+    space.used = logical_bytes(space.root)
+    space.peak = max(space.peak, space.used)
+    space.check(size, HOST_RESERVE_BYTES + _JOURNAL_RESERVE_BYTES)
+    try:
+        yield
+    finally:
+        space.used += path.stat().st_size if path.exists() else 0
+        space.peak = max(space.peak, space.used)
