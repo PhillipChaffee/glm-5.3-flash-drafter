@@ -17,10 +17,19 @@ import pytest
 from gpu.modal_workers import calibration_capture as capture
 from gpu.modal_workers import calibration_queue as q
 from gpu.modal_workers import calibration_readback as rb
-from gpu.modal_workers.calibration_contract import Json, Turn, file_sha, put_json, read_json, sha
+from gpu.modal_workers.calibration_contract import (
+    MAX_OUTPUT,
+    Json,
+    Turn,
+    capture_recipe,
+    file_sha,
+    put_json,
+    read_json,
+    sha,
+)
 from gpu.modal_workers.calibration_engine import Completion, Request
 from gpu.modal_workers.calibration_history import Renderer, review_hold
-from gpu.modal_workers.calibration_journal import MAX_CONNECTOR_BYTES, copy_connector
+from gpu.modal_workers.calibration_journal import MAX_CONNECTOR_BYTES, copy_connector, shard_owner
 from gpu.modal_workers.calibration_storage import HOST_RESERVE_BYTES, MAX_SHARD_BYTES, logical_bytes
 from gpu.modal_workers.calibration_wave_plan import stage_wave_plan
 from gpu.modal_workers.calibration_window import FamilyBalance, next_families
@@ -31,6 +40,21 @@ if TYPE_CHECKING:
 
 def _nothing() -> None:
     pass
+
+
+def _probe_fixture(prompt: list[int], ids: list[int]) -> list[Json]:
+    probes = []
+    for k in sorted({0, min(1, len(ids) - 1), len(ids) - 1}):
+        rank = 3 if k == 1 else 1
+        chosen = {"id": ids[k], "rank": rank, "logprob": -float(rank)}
+        top = [
+            chosen if rank == 1 else {"id": 30, "rank": 1, "logprob": -1.0},
+            {"id": 31, "rank": 2, "logprob": -2.0},
+        ]
+        probes.append(
+            {"output_offset": k, "row": len(prompt) - 1 + k, "chosen": chosen, "top": top}
+        )
+    return probes
 
 
 class Engine:
@@ -83,7 +107,7 @@ class Engine:
                 154827,
             ]
             if self._cutoff(request):
-                finished.append(Completion(key, prompt, [101], "length", None, None))
+                finished.append(Completion(key, prompt, [15300] * MAX_OUTPUT, "length", None, None))
                 continue
             ids = prompt + output[:-1]
             path = self.spool / f"{key}.safetensors"
@@ -100,7 +124,11 @@ class Engine:
                 with path.open("r+b") as handle:
                     handle.truncate(MAX_CONNECTOR_BYTES + 1)
             external = "unrelated" if self.mode == "wrong" else key
-            finished.append(Completion(external, prompt, output, "stop", 154827, path))
+            finished.append(
+                Completion(
+                    external, prompt, output, "stop", 154827, path, _probe_fixture(prompt, output)
+                )
+            )
         if self.mode == "late" and self.retired:
             f = finished[0]
             finished[0] = Completion(
@@ -532,9 +560,11 @@ def test_sparse_orphan_counts_before_copy_and_preserves_the_paid_prefix(pilot: P
     assert result["status"] == "storage_limit"
     assert result["accepted_this_invocation"] == 0
     assert result["observed_committed_turns"] == 1
-    (cutoff,) = shard.rglob("storage.json")
-    assert read_json(cutoff)["connector_bytes"] > 150_000
-    assert not (cutoff.parent / "connector.partial").exists()
+    cutoffs = list(shard.rglob("storage.json"))
+    assert len(cutoffs) == 2
+    for cutoff in cutoffs:
+        assert read_json(cutoff)["connector_bytes"] > 150_000
+        assert not (cutoff.parent / "connector.partial").exists()
     assert logical_bytes(shard) < MAX_SHARD_BYTES - HOST_RESERVE_BYTES
     started = pilot.engine.starts
     assert pilot.run(0)["status"] == "storage_limit"
@@ -542,7 +572,8 @@ def test_sparse_orphan_counts_before_copy_and_preserves_the_paid_prefix(pilot: P
     assert orphan.stat().st_size == fill
     assert file_sha(marker) == original
     counts = pilot.read()["counts"]
-    assert counts["storage_blocked_attempts"] == counts["retained_replies"] == 1
+    assert counts["storage_blocked_attempts"] == 2
+    assert counts["retained_replies"] == 1
     assert counts["orphan_partial_attempts"] == 1
     assert counts["downloaded_shard_bytes"] >= fill
 
@@ -554,6 +585,182 @@ def test_oversized_single_connector_rejected_before_copy(pilot: Pilot) -> None:
     assert not list(pilot.root.rglob("connector.partial"))
     assert not list(pilot.root.rglob("connector.safetensors"))
     assert MAX_CONNECTOR_BYTES == (40960 - 1) * 24584 + 4096
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "lost_marker_and_tensor",
+        "forged_count",
+        "different_event",
+        "wrong_observed",
+        "wrong_publisher",
+    ],
+)
+def test_receipt_damage_blocks_readback_and_reenqueue(pilot: Pilot, damage: str) -> None:
+    end = pilot.run(0, interrupt=1)
+    shard = pilot.root / "shard-00"
+    (marker,) = shard.rglob("accepted.json")
+    event = {
+        "attempt": marker.parent.relative_to(shard).as_posix(),
+        "turn_id": marker.parent.parent.name,
+        "marker_sha256": file_sha(marker),
+    }
+    assert end["accepted_events"] == end["observed_committed_events"] == [event]
+    assert end["recovered_events"] == []
+    assert read_json(marker)["accepted_by_invocation"] == end["invocation_id"]
+    if damage == "lost_marker_and_tensor":
+        marker.unlink()
+        marker.with_name("connector.safetensors").unlink()
+    elif damage == "wrong_publisher":
+        put_json(
+            marker, {**read_json(marker), "accepted_by_invocation": str(uuid4())}, replace=True
+        )
+    else:
+        if damage == "different_event":
+            end["accepted_events"][0]["attempt"] = "turns/foreign/attempt-0002"
+        elif damage == "wrong_observed":
+            end["observed_committed_turns"] = 2
+        else:
+            end["accepted_this_invocation"] = 999
+        put_json(shard / "invocations" / end["invocation_id"] / "end.json", end, replace=True)
+    calls = len(pilot.engine.batches)
+    with pytest.raises(ValueError, match="End receipt"):
+        pilot.run(0)
+    with pytest.raises(ValueError, match="End receipt"):
+        pilot.read()
+    assert len(pilot.engine.batches) == calls
+    assert read_json(pilot.report_dir / "report.json")["status"] == "invalid"
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_exact_copy_boundary_can_publish_or_recover_marker_inside_reserve(
+    pilot: Pilot,
+    monkeypatch: pytest.MonkeyPatch,
+    crash: bool,
+) -> None:
+    shard = pilot.root / "shard-00"
+    sizes = []
+
+    def last_copy(source: Path, dest: Path, deadline: float) -> None:
+        size = source.stat().st_size
+        pad = shard / ".writing-existing"
+        with pad.open("xb") as sparse:
+            sparse.truncate(
+                MAX_SHARD_BYTES - 2 * HOST_RESERVE_BYTES - logical_bytes(shard) - size - 1
+            )
+        assert pad.stat().st_blocks == 0
+        copy_connector(source, dest, deadline)
+        sizes.append(size)
+        assert MAX_SHARD_BYTES - logical_bytes(shard) == 2 * HOST_RESERVE_BYTES + 1
+        if crash:
+            raise OSError("after entire recoverable copy")
+
+    with monkeypatch.context() as m:
+        m.setattr(capture, "copy_connector", last_copy)
+        if crash:
+            with pytest.raises(OSError, match="recoverable copy"):
+                pilot.run(0, interrupt=1)
+        else:
+            end = pilot.run(0, interrupt=1)
+    if crash:
+        end = pilot.run(0, interrupt=1)
+        assert end["status"] == "storage_limit"
+        assert end["accepted_this_invocation"] == 0
+        assert end["recovered_events"] == end["observed_committed_events"]
+    else:
+        assert end["status"] == "interrupted"
+        assert end["observed_peak_spool_bytes"] >= sizes[0]
+        assert end["accepted_events"] == end["observed_committed_events"]
+    assert end["durable_end"] is True
+    assert len(pilot.engine.batches) == 1
+    assert end["observed_committed_turns"] == 1
+    (marker,) = shard.rglob("accepted.json")
+    assert file_sha(marker) == end["observed_committed_events"][0]["marker_sha256"]
+    assert read_json(marker)["accepted_by_invocation"] == end["invocation_id"]
+    free = MAX_SHARD_BYTES - logical_bytes(shard)
+    assert HOST_RESERVE_BYTES < free < 2 * HOST_RESERVE_BYTES
+    assert pilot.read()["counts"]["retained_replies"] == 1
+
+
+def test_large_length_receipt_uses_reserved_space_and_permanently_stops_enqueues(
+    pilot: Pilot,
+) -> None:
+    queue = pilot.queues[1]
+    shard = pilot.root / queue.name
+    turn = queue.families[0][0]
+    orphan = shard / "turns" / turn.turn_id / "attempt-0001/connector.partial"
+    orphan.parent.mkdir(parents=True)
+    (shard / "invocations").mkdir()
+    put_json(shard / "owner.json", shard_owner(pilot.root, queue))
+    put_json(shard / "recipe.json", capture_recipe())
+    with orphan.open("xb") as sparse:
+        sparse.truncate(MAX_SHARD_BYTES - 2 * HOST_RESERVE_BYTES - 70_000 - logical_bytes(shard))
+    first = pilot.run(1, interrupt=1)
+    assert first["durable_end"] is True
+    anchor = read_json(shard / "storage-stop.json")
+    files_before = logical_bytes(shard)
+    again = pilot.run(1, interrupt=1)
+    assert again["status"] == first["status"] == "storage_limit"
+    assert again["storage_stop_invocation"] == anchor["invocation_id"] == first["invocation_id"]
+    assert logical_bytes(shard) == files_before < MAX_SHARD_BYTES - HOST_RESERVE_BYTES
+    assert pilot.engine.starts == len(pilot.engine.batches) == 1
+    (final,) = shard.rglob("final.json")
+    result = read_json(final)
+    assert result["finish_reason"] == "length"
+    assert result["output_token_ids"] == [15300] * MAX_OUTPUT
+    counts = pilot.read()["counts"]
+    assert (
+        counts["durable_storage_stops"]
+        == counts["length_cutoffs"]
+        == counts["acknowledged_enqueues"]
+        == 1
+    )
+    assert counts["budget_cutoff_attempts"] == counts["retained_replies"] == 0
+    assert final.stat().st_size > 190_000
+
+
+@pytest.mark.parametrize(("ids", "stop"), [([154827], 154827), ([101], None), ([154827], None)])
+def test_reader_refuses_impossible_length_even_without_retained_tensors(
+    pilot: Pilot,
+    ids: list[int],
+    stop: int | None,
+) -> None:
+    pilot.run(1)
+    shard = pilot.root / "shard-01"
+    (final,) = (
+        path for path in shard.rglob("final.json") if read_json(path)["finish_reason"] == "length"
+    )
+    receipt = read_json(final)
+    assert len(receipt["output_token_ids"]) == MAX_OUTPUT
+    put_json(final, {**receipt, "output_token_ids": ids, "stop_reason": stop}, replace=True)
+    with pytest.raises(ValueError, match=r"stop|Length"):
+        pilot.read()
+    assert read_json(pilot.report_dir / "report.json")["status"] == "invalid"
+
+
+def test_engine_abort_and_error_are_not_deadlines_or_length_cutoffs(
+    pilot: Pilot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def abort_and_error(deadline: float, progress: Callable[[], None]) -> list[Completion]:
+        return [
+            Completion(key, req.prompt.ids, [], finish, None, None)
+            for (key, req), finish in zip(
+                pilot.engine.live.items(), ("abort", "error"), strict=True
+            )
+        ]
+
+    monkeypatch.setattr(pilot.engine, "next_completions", abort_and_error)
+    assert pilot.run(1)["status"] == "blocked"
+    counts = pilot.read()["counts"]
+    assert counts["engine_aborts"] == counts["engine_errors"] == 1
+    assert (
+        counts["length_cutoffs"]
+        == counts["budget_cutoff_attempts"]
+        == counts["retained_replies"]
+        == 0
+    )
 
 
 def test_bounds_use_verified_pilot_credit_drain_crossing_and_resume_at_a_whole_family() -> None:

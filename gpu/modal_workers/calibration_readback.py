@@ -8,7 +8,6 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import UUID
 
 from glm_flash_drafter.features import CANONICAL_ARMS
 from gpu.modal_workers.calibration_contract import (
@@ -24,6 +23,7 @@ from gpu.modal_workers.calibration_contract import (
 from gpu.modal_workers.calibration_history import Renderer
 from gpu.modal_workers.calibration_journal import entries, shard_owner, turn_path, verify_tensor
 from gpu.modal_workers.calibration_queue import Queue, load_queue
+from gpu.modal_workers.calibration_receipts import reconcile_receipts
 from gpu.modal_workers.calibration_state import Shard, TurnState
 from gpu.modal_workers.calibration_storage import HOST_RESERVE_BYTES, MAX_SHARD_BYTES, logical_bytes
 from gpu.modal_workers.native_capture import (
@@ -41,6 +41,8 @@ _DOMAINS = ("code", "math", "stem", "chat")
 _COUNTS = (
     "storage_blocked_turns",
     "storage_blocked_attempts",
+    "storage_cutoff_attempts",
+    "durable_storage_stops",
     "attempted_families",
     "unattempted_families",
     "held_families",
@@ -59,32 +61,10 @@ _COUNTS = (
     "intent_only_attempts",
     "final_results",
     "length_cutoffs",
+    "engine_aborts",
+    "engine_errors",
     "unknown_outcome_attempts",
 )
-
-
-def _invocations(directory: Path, owner: Json) -> dict[str, Json]:
-    result: dict[str, Json] = {}
-    for path in directory.iterdir():
-        require(
-            path.is_dir() and not path.is_symlink() and str(UUID(path.name)) == path.name,
-            "Invalid invocation directory.",
-        )
-        entries(path, {"start.json", "end.json", "error.json", "progress.json"})
-        if not (path / "start.json").exists():
-            entries(path, set())
-            result[path.name] = {**owner, "invocation_id": path.name, "status": "no_durable_start"}
-            continue
-        start = read_json(path / "start.json")
-        require(
-            all(start[k] == v for k, v in owner.items()) and start["invocation_id"] == path.name,
-            "Mixed invocation owner.",
-        )
-        end = path / "end.json"
-        summary = read_json(end) if end.exists() else {**start, "status": "no_durable_end"}
-        require(all(summary[k] == v for k, v in start.items()), "Invocation start/end mismatch.")
-        result[path.name] = summary
-    return result
 
 
 def _family_states(shard: Shard, family: list[Turn]) -> list[TurnState]:
@@ -138,8 +118,8 @@ class VerifiedShards:
             counts[f"{attempt.state}_attempts"] += 1
             counts["unknown_outcome_attempts"] += int(attempt.state == "enqueued")
             row: Json = {"attempt": attempt.path.name, "state": attempt.state}
-            if attempt.state in ("budget_cutoff", "storage_blocked"):
-                outcome = "cutoff.json" if attempt.state == "budget_cutoff" else "storage.json"
+            if attempt.state in ("budget_cutoff", "storage_blocked", "storage_cutoff"):
+                outcome = "storage.json" if attempt.state == "storage_blocked" else "cutoff.json"
                 row["cutoff"] = read_json(attempt.path / outcome)
             if attempt.state not in ("empty", "orphan_partial"):
                 intent = read_json(attempt.path / "intent.json")
@@ -164,6 +144,8 @@ class VerifiedShards:
             if attempt.final:
                 counts["final_results"] += 1
                 counts["length_cutoffs"] += int(attempt.final["finish_reason"] == "length")
+                counts["engine_aborts"] += int(attempt.final["finish_reason"] == "abort")
+                counts["engine_errors"] += int(attempt.final["finish_reason"] == "error")
                 row.update(
                     finish_reason=attempt.final["finish_reason"],
                     stop_reason=attempt.final["stop_reason"],
@@ -232,14 +214,17 @@ class VerifiedShards:
         counts: Counter[str] = Counter(dict.fromkeys(_COUNTS, 0))
         shard = Shard(root, queue, owner, renderer)
         if directory.exists():
-            entries(directory, {"owner.json", "recipe.json", "turns", "invocations"})
+            entries(
+                directory,
+                {"owner.json", "recipe.json", "turns", "invocations", "storage-stop.json"},
+            )
             require(
                 read_json(directory / "owner.json") == owner
                 and read_json(directory / "recipe.json") == capture_recipe(),
                 "Mixed shard capture or recipe.",
             )
             entries(directory / "turns", {t.turn_id for t in queue.turns})
-            invocations = _invocations(directory / "invocations", owner)
+            invocations, _ = reconcile_receipts(directory, queue, owner)
             require(
                 not self.runs.keys() & invocations.keys(), "Duplicate invocation across shards."
             )
@@ -247,6 +232,7 @@ class VerifiedShards:
         for family in queue.families:
             self.add_family(_family_states(shard, family), shard, counts)
         counts["downloaded_shard_bytes"] = logical_bytes(directory)
+        counts["durable_storage_stops"] = int((directory / "storage-stop.json").exists())
         counts["observed_peak_shard_bytes"] = max(
             counts["downloaded_shard_bytes"],
             *(

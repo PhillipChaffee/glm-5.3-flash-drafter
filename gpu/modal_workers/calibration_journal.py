@@ -11,6 +11,8 @@ from gpu.modal_workers import native_capture
 from gpu.modal_workers.calibration_contract import (
     CONTEXT,
     MAX_OUTPUT,
+    MAX_PROMPT,
+    STOPS,
     Json,
     canonical,
     capture_id,
@@ -22,6 +24,7 @@ from gpu.modal_workers.calibration_contract import (
     require,
     sha,
 )
+from gpu.modal_workers.calibration_logprobs import validate_probes
 from gpu.modal_workers.calibration_storage import connector_write
 from gpu.modal_workers.native_capture import NativeCaptureRecord, build_native_capture_record
 
@@ -137,31 +140,60 @@ def verify_tensor(root: Path, record: NativeCaptureRecord) -> None:
     native_capture._read_tensors(root, record)  # noqa: SLF001
 
 
-def _acceptance(path: Path, record: NativeCaptureRecord) -> Json:
+def _acceptance(path: Path, record: NativeCaptureRecord, publisher: str) -> Json:
     return {
         "turn_id": record.record_id,
+        "accepted_by_invocation": publisher,
         "file_sha256": record.file_sha256,
         **{name: file_sha(path / name) for name in ("intent.json", "enqueued.json", "final.json")},
     }
 
 
-def _validate_reply(final: Json, ack: Json, expected: Json) -> None:
+def validate_reply(final: Json, ack: Json, expected: Json) -> None:
+    """Apply the frozen vLLM stop precedence to both producer observations and readback."""
     require(
         final["request_id"] == ack["external_id"]
         and final["prompt_token_ids"] == expected["prompt_token_ids"],
         "Final engine request or prompt IDs differ.",
     )
     ids = final["output_token_ids"]
+    require(isinstance(ids, list), "Expected original unpadded output IDs.")
     if ids:
         check_ids(ids, MAX_OUTPUT)
-    require(
-        final["finish_reason"] in ("stop", "length", "abort", "error", "repetition"),
-        "Unknown final engine reason.",
-    )
-    if final["finish_reason"] != "stop":
-        require(final.get("file_sha256") is None, "Rejected output claims an accepted tensor.")
+    finish, reason = final["finish_reason"], final["stop_reason"]
+    prompt_len = len(final["prompt_token_ids"])
+    require(0 < prompt_len <= MAX_PROMPT, "Prompt cannot reserve the full output bound.")
+    if finish != "stop":
+        require(
+            reason is None and set(STOPS).isdisjoint(ids),
+            "Non-stop outcome contains a native stop.",
+        )
+        if finish == "length":
+            require(
+                len(ids) == MAX_OUTPUT,
+                "Length outcome did not reach the frozen 32768 output bound.",
+            )
+        else:
+            require(
+                finish in ("abort", "error") and len(ids) < MAX_OUTPUT,
+                "Impossible engine interruption or unknown finish reason.",
+            )
+        require(
+            not ({"file_sha256", "stored_bytes", "native_logprobs"} & final.keys()),
+            "Rejected output claims a retained native payload.",
+        )
         return
-    rows = len(final["prompt_token_ids"]) + len(ids) - 1
+    require(
+        bool(ids) and ids[-1] in STOPS and set(STOPS).isdisjoint(ids[:-1]),
+        "Invalid natural stop IDs.",
+    )
+    expected_reason = None if ids[-1] == STOPS[0] else ids[-1]
+    require(
+        type(reason) is type(expected_reason) and reason == expected_reason,
+        "Invalid native stop reason.",
+    )
+    validate_probes(final["native_logprobs"], ids, prompt_len)
+    rows = prompt_len + len(ids) - 1
     payload_size = rows * _BYTES_PER_ROW
     require(
         payload_size < final["stored_bytes"] <= payload_size + _HEADER_LIMIT,
@@ -196,9 +228,10 @@ def _payload(root: Path, path: Path, turn: Turn, final: Json, ack: Json) -> Atte
     part = path / "connector.partial"
     marker = path / "accepted.json"
     if marker.exists():
+        published = read_json(marker)
         require(
             not part.exists()
-            and read_json(marker) == _acceptance(path, record)
+            and published == _acceptance(path, record, published["accepted_by_invocation"])
             and file_sha(tensor) == record.file_sha256,
             f"Invalid acceptance marker: {path}",
         )
@@ -239,24 +272,24 @@ def inspect_attempt(root: Path, path: Path, turn: Turn, expected: Json) -> Attem
         and all(isinstance(ack[k], str) and ack[k] for k in ("external_id", "internal_id")),
         "Enqueue acknowledgement differs from intent.",
     )
+    if "cutoff.json" in present:
+        cutoff = read_json(path / "cutoff.json")
+        require(
+            present == {"intent.json", "enqueued.json", "cutoff.json"}
+            and cutoff["enqueue_sha256"] == file_sha(path / "enqueued.json")
+            and cutoff["reason"] in ("deadline", "storage_limit"),
+            "Invalid generation cutoff.",
+        )
+        state = "storage_cutoff" if cutoff["reason"] == "storage_limit" else "budget_cutoff"
+        return Attempt(state, path, ack)
     if "final.json" not in present:
-        if "cutoff.json" in present:
-            cutoff = read_json(path / "cutoff.json")
-            require(
-                present == {"intent.json", "enqueued.json", "cutoff.json"}
-                and cutoff["enqueue_sha256"] == file_sha(path / "enqueued.json")
-                and cutoff["reason"] in ("deadline", "storage_limit"),
-                "Invalid generation cutoff.",
-            )
-            return Attempt("budget_cutoff", path, ack)
         require(
             present <= {"intent.json", "enqueued.json", "connector.partial"},
             "Payload without engine result.",
         )
         return Attempt("enqueued", path, ack)
-    require("cutoff.json" not in present, "Final result conflicts with budget cutoff.")
     final = read_json(path / "final.json")
-    _validate_reply(final, ack, expected)
+    validate_reply(final, ack, expected)
     if "storage.json" in present:
         storage = read_json(path / "storage.json")
         require(
@@ -275,7 +308,7 @@ def inspect_attempt(root: Path, path: Path, turn: Turn, expected: Json) -> Attem
     return _payload(root, path, turn, final, ack)
 
 
-def admit(root: Path, attempt: Attempt, commit: Callable[[], None]) -> Attempt:
+def admit(root: Path, attempt: Attempt, commit: Callable[[], None], publisher: str) -> Attempt:
     """Durably publish verified bytes before making the acceptance marker visible."""
     record = attempt.record
     if attempt.state != "recoverable" or record is None:
@@ -287,7 +320,7 @@ def admit(root: Path, attempt: Attempt, commit: Callable[[], None]) -> Attempt:
     verify_tensor(root, record)
     commit()
     marker = attempt.path / "accepted.json"
-    put_json(marker, _acceptance(attempt.path, record))
+    put_json(marker, _acceptance(attempt.path, record, publisher))
     commit()
     return Attempt("committed", attempt.path, attempt.ack, attempt.final, record, file_sha(marker))
 

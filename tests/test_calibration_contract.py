@@ -23,6 +23,7 @@ from gpu.modal_workers.calibration_contract import (
 )
 from gpu.modal_workers.calibration_engine import NativeEngine, _ready_connector
 from gpu.modal_workers.calibration_history import HistoryHoldError, Renderer
+from gpu.modal_workers.calibration_logprobs import compact_logprobs, validate_probes
 from gpu.modal_workers.calibration_readback import REFERENCE_ASSETS
 
 
@@ -65,7 +66,7 @@ def test_native_adapter_pairs_external_ids_before_accepting_out_of_order_complet
         ids[0]: SimpleNamespace(external_req_id="17"),
         ids[1]: SimpleNamespace(external_req_id="18"),
     }
-    result = SimpleNamespace(index=0, token_ids=[44], finish_reason="length", stop_reason=None)
+    result = SimpleNamespace(index=0, token_ids=[44], finish_reason="abort", stop_reason=None)
     events = iter(
         [
             SimpleNamespace(
@@ -109,6 +110,28 @@ def test_original_connector_lock_and_sampling_settings(tmp_path: Path) -> None:
     assert (params["max_tokens"], params["top_p"], params["temperature"]) == (32768, 0.95, 1.0)
     assert params["extra_args"]["kv_transfer_params"]["include_output_tokens"]
     assert params["stop_token_ids"] == [154820, 154827, 154829]
+
+
+def test_raw_probes_include_first_last_and_first_non_greedy_label() -> None:
+    ids = [11, 12, 13, 14, 154827]
+
+    def top(rank: int) -> SimpleNamespace:
+        return SimpleNamespace(rank=rank, logprob=-float(rank))
+
+    logs = [{i: top(1), 888: top(2)} for i in ids]
+    logs[2] = {777: top(1), 888: top(2), 13: top(3)}
+    logs[3] = {777: top(1), 14: top(2)}
+    probes = compact_logprobs(logs, ids, 65)
+    assert [(p["output_offset"], p["row"], p["chosen"]["id"]) for p in probes] == [
+        (0, 64, 11),
+        (2, 66, 13),
+        (4, 68, 154827),
+    ]
+    assert probes[1]["chosen"] == {"id": 13, "rank": 3, "logprob": -3.0}
+    assert [v["id"] for v in probes[1]["top"]] == [777, 888]
+    probes[-1]["row"] -= 1
+    with pytest.raises(ValueError, match="row does not predict"):
+        validate_probes(probes, ids, 65)
 
 
 @pytest.fixture(scope="module")

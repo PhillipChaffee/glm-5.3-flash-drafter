@@ -102,6 +102,8 @@ class Shard:
         prefix: list[Turn],
         ancestors: list[tuple[str, Json]],
         commit: Callable[[], None] | None = None,
+        *,
+        publisher: str | None = None,
     ) -> TurnState:
         """Replay the expected input and optionally recover an interrupted commit."""
         turn = prefix[-1]
@@ -121,12 +123,19 @@ class Shard:
         if not history:
             return TurnState(turn, "pending", [], prompt)
         require(
-            all(a.state not in ("committed", "rejected", "recoverable") for a in history[:-1]),
+            all(
+                a.state
+                not in ("committed", "rejected", "recoverable", "storage_blocked", "storage_cutoff")
+                for a in history[:-1]
+            ),
             "Repeated delivery after a terminal or recoverable attempt.",
         )
         last = history[-1]
         if last.state == "recoverable" and commit is not None:
-            last = history[-1] = admit(self.root, last, commit)
+            if publisher is None:
+                msg = "Recovery requires the identity of the publishing invocation."
+                raise ValueError(msg)
+            last = history[-1] = admit(self.root, last, commit, publisher)
         return TurnState(turn, last.state, history, prompt)
 
     def _validate_review(

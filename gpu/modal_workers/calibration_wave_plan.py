@@ -31,6 +31,7 @@ _SHARD_TARGET = 1_000_000
 _WAVE_SHARDS = 10
 _UNFINISHED = {
     "storage_blocked",
+    "storage_cutoff",
     "orphan_partial",
     "pending",
     "empty",

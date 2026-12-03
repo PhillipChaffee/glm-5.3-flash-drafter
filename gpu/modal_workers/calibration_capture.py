@@ -34,12 +34,17 @@ from gpu.modal_workers.calibration_journal import (
     source_intent,
     start_intent,
     turn_path,
+    validate_reply,
 )
 from gpu.modal_workers.calibration_queue import Queue, load_queue
+from gpu.modal_workers.calibration_receipts import publications, reconcile_receipts
 from gpu.modal_workers.calibration_state import Shard, TurnState
 from gpu.modal_workers.calibration_storage import (
     StorageLimitError,
     bound_shard_writes,
+    claim_final_receipts,
+    final_used_reserve,
+    lanes_with_terminal_space,
     observed_peak_shard_bytes,
 )
 from gpu.modal_workers.calibration_window import FamilyBalance, next_families
@@ -67,11 +72,15 @@ class _Family:
             bool(self.ancestors or (self.current and self.current.attempts)),
         )
 
-    def advance(self, shard: Shard, commit: Callable[[], None], deadline: float) -> bool:
+    def advance(
+        self, shard: Shard, commit: Callable[[], None], deadline: float, publisher: str
+    ) -> bool:
         while len(self.ancestors) < len(self.turns):
             check_time(deadline)
             depth = len(self.ancestors)
-            self.current = shard.inspect(self.turns[: depth + 1], self.ancestors, commit)
+            self.current = shard.inspect(
+                self.turns[: depth + 1], self.ancestors, commit, publisher=publisher
+            )
             if self.current.state != "committed":
                 # No descendant can have a generation without a committed predecessor.
                 require(
@@ -145,14 +154,14 @@ class _Run:
         print(canonical(row).decode(), flush=True)  # noqa: T201 - remote watchdog consumes stdout
         self.last_progress = now
 
-    def _persist(self, request: Request, result: Completion) -> TurnState:
+    def _record_final(self, request: Request, result: Completion) -> None:
         path = request.path
         ack = read_json(path / "enqueued.json")
         require(
             result.request_id == ack["external_id"] and result.prompt_ids == request.prompt.ids,
             "Mismatched final request ID or engine prompt.",
         )
-        final = {
+        final: Json = {
             "request_id": result.request_id,
             "prompt_token_ids": result.prompt_ids,
             "output_token_ids": result.output_ids,
@@ -165,35 +174,30 @@ class _Run:
                 msg = "No original connector on stopped request."
                 raise ValueError(msg)
             size = connector_size(result.connector)
-            final.update(file_sha256=file_sha(result.connector), stored_bytes=size)
+            final.update(
+                file_sha256=file_sha(result.connector),
+                stored_bytes=size,
+                native_logprobs=result.native_logprobs,
+            )
+        validate_reply(final, ack, {"prompt_token_ids": request.prompt.ids})
         put_json(path / "final.json", final)
-        self.commit()
+
+    def _persist(self, request: Request, result: Completion) -> TurnState:
+        path = request.path
         expected = source_intent(request.turn, request.prompt, self.shard.owner)
         if result.finish == "stop" and result.connector is not None:
             inspect_attempt(self.shard.root, path, request.turn, expected)
-            try:
-                copy_connector(result.connector, path, self.deadline)
-            except StorageLimitError as exc:
-                put_json(
-                    path / "storage.json",
-                    {
-                        "final_sha256": file_sha(path / "final.json"),
-                        "connector_bytes": size,
-                        "time_ns": time.time_ns(),
-                        "detail": str(exc),
-                    },
-                )
-                self.commit()
-                raise
+            copy_connector(result.connector, path, self.deadline)
         attempt = inspect_attempt(self.shard.root, path, request.turn, expected)
         if attempt.state == "recoverable":
-            attempt = admit(self.shard.root, attempt, self.commit)
+            attempt = admit(self.shard.root, attempt, self.commit, self.invocation.name)
         require(attempt.state in ("committed", "rejected"), "Incomplete connector copy.")
         return TurnState(request.turn, attempt.state, [attempt], request.prompt)
 
     def _enqueue(self, engine: NativeEngine, families: list[_Family]) -> None:
         requests = [family.request(self.shard, self.invocation.name) for family in families]
         self.commit()  # Durable intents do not establish that vLLM accepted a request.
+        claim_final_receipts(r.path for r in requests)
         check_time(self.deadline)
         pairs = engine.enqueue(requests)
         try:
@@ -202,15 +206,50 @@ class _Run:
             engine.abort([i for i, _ in pairs])
             raise
 
-    def _cutoffs(self, requests: list[Request], reason: str) -> None:
-        for request in requests:
+    def _cutoffs(self, exc: TimeoutError | StorageLimitError) -> None:
+        reason = "deadline"
+        if isinstance(exc, StorageLimitError):
+            self.stop_storage(str(exc))
+            reason = "storage_limit"
+        for lane in self.outstanding.values():
+            request = lane.request
             ack = request.path / "enqueued.json"
-            if ack.exists() and not (request.path / "final.json").exists():
+            final = request.path / "final.json"
+            if ack.exists() and not final.exists():
                 put_json(
                     request.path / "cutoff.json",
                     {"reason": reason, "time_ns": time.time_ns(), "enqueue_sha256": file_sha(ack)},
                 )
+            elif reason == "storage_limit" and final.exists():
+                end = read_json(final)
+                if (
+                    end["finish_reason"] == "stop"
+                    and not (request.path / "connector.safetensors").exists()
+                ):
+                    put_json(
+                        request.path / "storage.json",
+                        {
+                            "final_sha256": file_sha(final),
+                            "connector_bytes": end["stored_bytes"],
+                            "time_ns": time.time_ns(),
+                            "detail": "Mounted shard storage stop.",
+                        },
+                    )
         self.commit()
+
+    def stop_storage(self, detail: str) -> None:
+        path = self.shard.root / self.shard.queue.name / "storage-stop.json"
+        if not path.exists():
+            put_json(
+                path,
+                {
+                    **self.shard.owner,
+                    "invocation_id": self.invocation.name,
+                    "reason": detail,
+                    "time_ns": time.time_ns(),
+                },
+            )
+            self.commit()
 
     def _finish(
         self, family: _Family, request: Request, result: Completion, engine: NativeEngine
@@ -259,15 +298,26 @@ class _Run:
         )
         live = frozenset(lane.request.turn.family_id for lane in self.outstanding.values())
         ids = next_families([f.balance() for f in indexed.values()], limit, target, in_flight=live)
-        return [indexed[i] for i in ids]
+        slots = lanes_with_terminal_space(len(ids), outstanding=bool(self.outstanding))
+        return [indexed[i] for i in ids[:slots]]
 
     def _retire(self, engine: NativeEngine) -> list[_Family]:
         results = engine.next_completions(self.deadline, self.progress)
+        self.peak_spool_bytes = max(
+            self.peak_spool_bytes, self.engine_progress().get("spool_bytes", 0)
+        )
         external = {r.request_id for r in results}
         require(
             len(external) == len(results) and bool(results) and external <= self.outstanding.keys(),
             "Unknown or repeated final delivery.",
         )
+        # Materialize every returned final before any tensor copy, cleanup or bounded stop.
+        for result in results:
+            self._record_final(self.outstanding[result.request_id].request, result)
+        self.commit()
+        if final_used_reserve():
+            msg = "Returned final evidence used the reserved journal space."
+            raise StorageLimitError(msg)
         finished = []
         for result in results:
             check_time(self.deadline)
@@ -289,12 +339,9 @@ class _Run:
                     require(not self.outstanding, "Controlled interrupt left live lanes.")
                     return False
                 for family in finished:
-                    family.advance(self.shard, self.commit, self.deadline)
+                    family.advance(self.shard, self.commit, self.deadline, self.invocation.name)
         except (TimeoutError, StorageLimitError) as exc:
-            self._cutoffs(
-                [lane.request for lane in self.outstanding.values()],
-                "deadline" if isinstance(exc, TimeoutError) else "storage_limit",
-            )
+            self._cutoffs(exc)
             raise
         finally:
             engine.abort([lane.internal_id for lane in self.outstanding.values()])
@@ -308,9 +355,12 @@ class _Run:
     ) -> str:
         indexed = {f.turns[0].family_id: f for f in families}
         for family in families:
-            family.advance(self.shard, self.commit, self.deadline)
-        if any(f.current and f.current.state == "storage_blocked" for f in families):
-            return "storage_limit"
+            family.advance(self.shard, self.commit, self.deadline, self.invocation.name)
+        if any(
+            f.current and f.current.state in ("storage_blocked", "storage_cutoff") for f in families
+        ):
+            msg = "Previously recorded storage cutoff prevents another generation."
+            raise StorageLimitError(msg)
 
         if self._window(indexed, target_positions):
             self.progress("starting_engine")
@@ -335,7 +385,7 @@ def _open_shard(root: Path, queue: Queue, assets: Path, commit: Callable[[], Non
     directory.mkdir(exist_ok=True)
     if not (directory / "owner.json").exists():
         entries(directory, set())
-    entries(directory, {"owner.json", "recipe.json", "turns", "invocations"})
+    entries(directory, {"owner.json", "recipe.json", "turns", "invocations", "storage-stop.json"})
     put_json(directory / "owner.json", owner)
     put_json(directory / "recipe.json", capture_recipe())
     for subdir in ("turns", "invocations"):
@@ -383,6 +433,21 @@ def run_calibration_shard(  # noqa: PLR0913 - controller interface
     with bound_shard_writes(root / queue.name):
         try:
             shard = _open_shard(root, queue, assets, commit)
+            _, prior = reconcile_receipts(root / queue.name, queue, shard.owner)
+            start["prior_committed_events"] = prior.all
+            anchor = root / queue.name / "storage-stop.json"
+            if anchor.exists():
+                stop = read_json(anchor)
+                return {
+                    **start,
+                    "status": "storage_limit",
+                    "detail": stop["reason"],
+                    "storage_stop_invocation": stop["invocation_id"],
+                    "end_time_ns": time.time_ns(),
+                    "durable_end": False,
+                    "accepted_this_invocation": 0,
+                    "observed_committed_turns": len(prior.all),
+                }
             invocation.mkdir()
             put_json(invocation / "start.json", start)
             commit()
@@ -415,6 +480,7 @@ def _invoke(run: _Run, weights: Path, assets: Path, start: Json) -> Json:
         status = "deadline"
     except StorageLimitError as exc:
         status, detail = "storage_limit", str(exc)
+        run.stop_storage(detail)
     except Exception as exc:
         put_json(
             invocation / "error.json",
@@ -422,16 +488,21 @@ def _invoke(run: _Run, weights: Path, assets: Path, start: Json) -> Json:
         )
         commit()
         raise
+    accepted = publications(run.shard.root / run.shard.queue.name, run.shard.queue)
+    new = accepted.generated.get(invocation.name, [])
     result = {
         **start,
         "status": status,
         "detail": detail,
         "durable_end": True,
         "end_time_ns": time.time_ns(),
-        "accepted_this_invocation": run.accepted,
+        "accepted_events": new,
+        "recovered_events": accepted.recovered.get(invocation.name, []),
+        "observed_committed_events": accepted.all,
+        "accepted_this_invocation": len(new),
         "observed_peak_spool_bytes": run.peak_spool_bytes,
         "observed_peak_shard_bytes": observed_peak_shard_bytes(),
-        "observed_committed_turns": sum(len(f.ancestors) for f in families),
+        "observed_committed_turns": len(accepted.all),
         "observed_turn_states": dict(Counter(f.current.state for f in families if f.current)),
     }
     put_json(invocation / "end.json", result)
