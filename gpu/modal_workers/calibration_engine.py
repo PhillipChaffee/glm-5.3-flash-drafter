@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import logging
 import os
 import shutil
@@ -69,6 +70,13 @@ class Completion:
     native_logprobs: list[Json] = field(default_factory=list)
 
 
+def _mounted_weight_file(root: Path, name: str) -> Path:
+    """Allow inode aliases on the read-only target, confined to its resolved directory."""
+    path = (root / name).resolve(strict=True)
+    require(path.is_relative_to(root) and path.is_file(), f"Invalid mounted target file: {name}")
+    return path
+
+
 def _verify_weights(weights: Path, assets: Path) -> None:
     path = assets / "target-weight-metadata.json"
     require(file_sha(path) == WEIGHT_EVIDENCE, "Wrong weight metadata receipt.")
@@ -78,19 +86,26 @@ def _verify_weights(weights: Path, assets: Path) -> None:
         and evidence["matches"] == len(evidence["shards"]) == _WEIGHT_SHARDS,
         "Wrong weight revision.",
     )
+    root = weights.resolve(strict=True)
     for name, digest in {
         **ASSETS,
         "chat_template.jinja": _MOUNT_TEMPLATE,
         "model.safetensors.index.json": _INDEX,
     }.items():
-        require(file_sha(weights / name) == digest, f"Wrong mounted target asset: {name}")
+        with _mounted_weight_file(root, name).open("rb") as source:
+            require(
+                hashlib.file_digest(source, "sha256").hexdigest() == digest,
+                f"Wrong mounted target asset: {name}",
+            )
     for row in evidence["shards"]:
         name = Path(row["weight_key"]).name
-        meta = weights / ".cache/huggingface/download" / (name + ".metadata")
+        meta = _mounted_weight_file(
+            root, f".cache/huggingface/download/{name}.metadata"
+        ).read_bytes()
         require(
-            (weights / name).stat().st_size == row["declared_weight_bytes"]
-            and file_sha(meta) == row["download_sidecar_sha256"]
-            and meta.read_text("utf-8").splitlines()[1] == row["pin_lfs_sha256"],
+            _mounted_weight_file(root, name).stat().st_size == row["declared_weight_bytes"]
+            and sha(meta) == row["download_sidecar_sha256"]
+            and meta.decode("utf-8").splitlines()[1] == row["pin_lfs_sha256"],
             f"Wrong pinned target weight shard: {name}",
         )
 
