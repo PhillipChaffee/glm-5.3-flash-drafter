@@ -19,6 +19,7 @@ from gpu.modal_workers.calibration_contract import (
     ASSETS,
     BATCH_TOKENS,
     CONTEXT,
+    MAX_CONCURRENT_FAMILIES,
     STOPS,
     TENSOR_PARALLEL,
     WEIGHT_EVIDENCE,
@@ -33,7 +34,6 @@ from gpu.modal_workers.calibration_contract import (
     sha,
 )
 from gpu.modal_workers.calibration_journal import check_time
-from gpu.modal_workers.combined_requests import completed_capture_requests
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -109,6 +109,7 @@ def _runtime(llm: Any) -> None:  # noqa: ANN401 - vLLM is absent from the bootst
         and model.max_model_len == CONTEXT
         and model.logprobs_mode == "raw_logprobs"
         and cfg.scheduler_config.max_num_batched_tokens == BATCH_TOKENS
+        and cfg.scheduler_config.max_num_seqs == MAX_CONCURRENT_FAMILIES
         and not cfg.cache_config.enable_prefix_caching,
         "Resolved vLLM engine differs from native qualification.",
     )
@@ -139,23 +140,6 @@ def _ready_connector(raw_path: str, spool: Path, deadline: float) -> Path:
     return path
 
 
-class _ProgressSteps:
-    """Expose decode progress without changing the batched external-ID matcher."""
-
-    def __init__(self, engine: Any, progress: Callable[[], None]) -> None:  # noqa: ANN401
-        self.engine = engine
-        self.output_processor = engine.output_processor
-        self.has_unfinished_requests = engine.has_unfinished_requests
-        self.abort_request = engine.abort_request
-        self.progress = progress
-
-    def step(self) -> list[Any]:
-        """Advance vLLM once and give the journal an opportunity to publish a heartbeat."""
-        outputs = list(self.engine.step())
-        self.progress()
-        return outputs
-
-
 class NativeEngine:
     """Adapter for local engine IDs, completed tensor writes and deterministic sampling."""
 
@@ -179,36 +163,40 @@ class NativeEngine:
         states = self.llm.llm_engine.output_processor.request_states
         return [(i, states[i].external_req_id) for i in internal]
 
-    def outputs(
-        self, internal: list[str], deadline: float, progress: Callable[[], None]
-    ) -> Iterator[tuple[int, Completion]]:
-        """Associate finishes with their input indices before exposing connector bytes."""
-        engine = _ProgressSteps(self.llm.llm_engine, progress)
-        for index, output in completed_capture_requests(engine, internal, deadline=deadline):
-            require(
-                len(output.outputs) == 1 and output.outputs[0].index == 0, "Wrong sample count."
+    def next_completions(self, deadline: float, progress: Callable[[], None]) -> list[Completion]:
+        """Return one engine step's finished requests without waiting for slower peers."""
+        engine = self.llm.llm_engine
+        while engine.has_unfinished_requests():
+            check_time(deadline)
+            outputs = engine.step()
+            progress()
+            if outputs:
+                return [self._completion(output, deadline) for output in outputs]
+        msg = "Engine drained without all enqueued results."
+        raise RuntimeError(msg)
+
+    def _completion(self, output: Any, deadline: float) -> Completion:  # noqa: ANN401
+        require(
+            output.finished and len(output.outputs) == 1 and output.outputs[0].index == 0,
+            "Expected exactly one final sample.",
+        )
+        result = output.outputs[0]
+        path = None
+        if output.kv_transfer_params and output.kv_transfer_params.get("hidden_states_path"):
+            path = _ready_connector(
+                output.kv_transfer_params["hidden_states_path"], self.spool, deadline
             )
-            result = output.outputs[0]
-            path = None
-            if output.kv_transfer_params and output.kv_transfer_params.get("hidden_states_path"):
-                path = _ready_connector(
-                    output.kv_transfer_params["hidden_states_path"], self.spool, deadline
-                )
-            require(
-                result.finish_reason != "stop" or path is not None,
-                "Stopped result has no connector.",
-            )
-            yield (
-                index,
-                Completion(
-                    output.request_id,
-                    list(output.prompt_token_ids),
-                    list(result.token_ids),
-                    result.finish_reason,
-                    result.stop_reason,
-                    path,
-                ),
-            )
+        require(
+            result.finish_reason != "stop" or path is not None, "Stopped result has no connector."
+        )
+        return Completion(
+            output.request_id,
+            list(output.prompt_token_ids),
+            list(result.token_ids),
+            result.finish_reason,
+            result.stop_reason,
+            path,
+        )
 
     def cleanup(self, path: Path) -> None:
         """Release a connector only after its retained or rejected outcome is durable."""

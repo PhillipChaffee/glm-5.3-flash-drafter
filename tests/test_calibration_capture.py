@@ -37,9 +37,12 @@ class Engine:
     def __init__(self, spool: Path, renderer: Renderer) -> None:
         self.spool = spool
         self.renderer = renderer
-        self.requests: list[Request] = []
+        self.live: dict[str, Request] = {}
         self.batches: list[list[Request]] = []
-        self.ids: list[str] = []
+        self.events: list[tuple[str, int, int]] = []
+        self.peak = 0
+        self.slow_row: int | None = None
+        self.retired: list[str] = []
         self.count = self.starts = 0
         self.mode = "normal"
         self.retain_rows: set[int] | None = None
@@ -47,21 +50,31 @@ class Engine:
     def enqueue(self, batch: list[Request]) -> list[tuple[str, str]]:
         if self.mode == "intent":
             raise OSError("pre-enqueue interruption")
-        self.requests = batch
         self.batches.append(batch)
-        self.ids = [str(i) for i in range(self.count, self.count + len(batch))]
+        ids = [str(i) for i in range(self.count, self.count + len(batch))]
+        self.live.update(zip(ids, batch, strict=True))
+        self.peak = max(self.peak, len(self.live))
+        self.events.extend(("enqueue", r.turn.source_row, r.turn.user_ordinal) for r in batch)
         self.count += len(batch)
-        return [("internal-" + i, i) for i in self.ids]
+        if self.mode == "reused" and self.retired:
+            return [("internal-" + i, self.retired[0]) for i in ids]
+        return [("internal-" + i, i) for i in ids]
 
-    def outputs(
-        self, internal: list[str], deadline: float, progress: Callable[[], None]
-    ) -> Iterator[tuple[int, Completion]]:
+    def _cutoff(self, request: Request) -> bool:
+        return request.turn.user_content == "Cut off." or (
+            self.retain_rows is not None and request.turn.source_row not in self.retain_rows
+        )
+
+    def next_completions(self, deadline: float, progress: Callable[[], None]) -> list[Completion]:
         torch = pytest.importorskip("torch")
         writer = pytest.importorskip("safetensors.torch")
         if self.mode == "deadline":
             raise TimeoutError("deliberate decode budget cutoff")
-        for j in reversed(range(len(self.requests))):
-            request = self.requests[j]
+        ready = [key for key, r in self.live.items() if r.turn.source_row != self.slow_row]
+        finished = []
+        for key in reversed(ready or list(self.live)):
+            request = self.live.pop(key)
+            self.events.append(("finished", request.turn.source_row, request.turn.user_ordinal))
             prompt = request.prompt.ids
             output = [
                 *self.renderer.tokenizer.encode(
@@ -69,16 +82,16 @@ class Engine:
                 ).ids,
                 154827,
             ]
-            if request.turn.user_content == "Cut off." or (
-                self.retain_rows is not None and request.turn.source_row not in self.retain_rows
-            ):
-                yield j, Completion(self.ids[j], prompt, [101], "length", None, None)
+            if self._cutoff(request):
+                finished.append(Completion(key, prompt, [101], "length", None, None))
                 continue
             ids = prompt + output[:-1]
-            path = self.spool / f"{self.ids[j]}.safetensors"
+            path = self.spool / f"{key}.safetensors"
             writer.save_file(
                 {
-                    "hidden_states": torch.full((len(ids), 3, 4096), j + 1, dtype=torch.bfloat16),
+                    "hidden_states": torch.full(
+                        (len(ids), 3, 4096), int(key) + 1, dtype=torch.bfloat16
+                    ),
                     "token_ids": torch.tensor(ids, dtype=torch.int64),
                 },
                 str(path),
@@ -86,11 +99,19 @@ class Engine:
             if self.mode == "oversized":
                 with path.open("r+b") as handle:
                     handle.truncate(MAX_CONNECTOR_BYTES + 1)
-            external = "unrelated" if self.mode == "wrong" else self.ids[j]
-            yield j, Completion(external, prompt, output, "stop", 154827, path)
+            external = "unrelated" if self.mode == "wrong" else key
+            finished.append(Completion(external, prompt, output, "stop", 154827, path))
+        if self.mode == "late" and self.retired:
+            f = finished[0]
+            finished[0] = Completion(
+                self.retired[0], f.prompt_ids, f.output_ids, f.finish, f.stop, f.connector
+            )
+        self.retired.extend(f.request_id for f in finished)
+        return finished
 
     def abort(self, internal: list[str]) -> None:
-        pass
+        for i in internal:
+            self.live.pop(i.removeprefix("internal-"), None)
 
     def progress(self) -> Json:
         return {"spool_bytes": sum(p.stat().st_size for p in self.spool.glob("*.safetensors"))}
@@ -184,7 +205,7 @@ def pilot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pilot:
         q.Queue(
             f"shard-{s:02d}",
             sha(str(s).encode()),
-            [_family(renderer, s, 2 * s + j, family) for j, family in enumerate(shard)],
+            [_family(renderer, s, 1000 * s + j, family) for j, family in enumerate(shard)],
         )
         for s, shard in enumerate(families)
     ]
@@ -208,6 +229,8 @@ def test_two_shards_resume_review_and_verify_original_connectors(pilot: Pilot) -
     first = pilot.run(0, interrupt=1)
     assert first["status"] == "interrupted"
     assert first["accepted_this_invocation"] == 1
+    assert [len(b) for b in pilot.engine.batches] == [1]
+    assert pilot.engine.events == [("enqueue", 0, 0), ("finished", 0, 0)]
     (marker,) = pilot.root.rglob("accepted.json")
     digest = file_sha(marker)
     assert pilot.run(1)["status"] == "blocked"
@@ -273,6 +296,138 @@ def seeds_by_turn(engine: Engine) -> dict[str, list[int]]:
         for r in batch:
             requests.setdefault(r.turn.turn_id, []).append(r.turn.generation_seed)
     return requests
+
+
+def test_rolling_lanes_refill_around_straggler_and_resume_only_after_commit(
+    pilot: Pilot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = pilot.queues[0]
+    queue.families[:] = [
+        _family(
+            pilot.engine.renderer,
+            0,
+            row,
+            ["Opening."] if row != 1 else ["Question.", "What is a proton made of?"],
+        )
+        for row in range(23)
+    ]
+    pilot.engine.slow_row = 0
+    pilot.engine.retain_rows = {0, 1}
+    original = pilot.engine.enqueue
+    marker = (
+        pilot.root / "shard-00/turns" / queue.families[1][0].turn_id / "attempt-0001/accepted.json"
+    )
+    committed = []
+
+    def commit() -> None:
+        if marker.exists():
+            committed.append(file_sha(marker))
+
+    def enqueue(batch: list[Request]) -> list[tuple[str, str]]:
+        for r in batch:
+            if r.turn.user_ordinal:
+                assert committed[-1] == file_sha(marker)
+                assert r.prompt.parents == [committed[-1]]
+        return original(batch)
+
+    monkeypatch.setattr(pilot.engine, "enqueue", enqueue)
+    result = pilot.run(0, commit=commit)
+    assert result["status"] == "blocked"
+    assert pilot.engine.peak == len(pilot.engine.batches[0]) == 16
+    events = pilot.engine.events
+    assert [row for event, row, ordinal in events if event == "enqueue" and not ordinal] == list(
+        range(23)
+    )
+    assert (
+        events.index(("finished", 1, 0))
+        < events.index(("enqueue", 1, 1))
+        < events.index(("finished", 0, 0))
+    )
+    assert events.index(("enqueue", 22, 0)) < events.index(("finished", 0, 0))
+    assert sum(map(len, pilot.engine.batches)) == 24
+    counts = pilot.read()["counts"]
+    assert (counts["retained_replies"], counts["attempted_families"]) == (3, 23)
+
+
+@pytest.mark.parametrize(
+    ("mode", "error"), [("late", "Unknown or repeated"), ("reused", "distinct internal")]
+)
+def test_retired_external_id_never_credits_a_refilled_lane(
+    pilot: Pilot, mode: str, error: str
+) -> None:
+    queue = pilot.queues[0]
+    queue.families[:] = [_family(pilot.engine.renderer, 0, row, ["Opening."]) for row in range(17)]
+    pilot.engine.slow_row = 0
+    pilot.engine.retain_rows = set()
+    pilot.engine.mode = mode
+    with pytest.raises(ValueError, match=error):
+        pilot.run(0)
+    last = pilot.root / "shard-00/turns" / queue.families[-1][0].turn_id / "attempt-0001"
+    assert (last / "intent.json").exists()
+    assert not (last / "final.json").exists()
+    assert not list(pilot.root.rglob("accepted.json"))
+    assert pilot.read()["counts"]["length_cutoffs"] == 15
+
+
+def test_a_valid_external_id_with_another_lanes_prompt_is_not_accepted(
+    pilot: Pilot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = pilot.engine.next_completions
+
+    def swapped(deadline: float, progress: Callable[[], None]) -> list[Completion]:
+        a, b = original(deadline, progress)
+        return [
+            Completion(b.request_id, a.prompt_ids, a.output_ids, a.finish, a.stop, a.connector),
+            Completion(a.request_id, b.prompt_ids, b.output_ids, b.finish, b.stop, b.connector),
+        ]
+
+    monkeypatch.setattr(pilot.engine, "next_completions", swapped)
+    with pytest.raises(ValueError, match="Mismatched final request ID or engine prompt"):
+        pilot.run(0)
+    assert not list(pilot.root.rglob("accepted.json"))
+
+
+def test_short_write_on_refill_preserves_committed_and_pending_peers(
+    pilot: Pilot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = pilot.queues[0]
+    queue.families[:] = [
+        _family(pilot.engine.renderer, 0, n, [f"Question {n}."]) for n in range(17)
+    ]
+    pilot.engine.slow_row = 0
+    pilot.engine.retain_rows = {1, 16}
+    last = queue.families[-1][0]
+    first = queue.families[1][0]
+    marker = pilot.root / "shard-00/turns" / first.turn_id / "attempt-0001/accepted.json"
+
+    def crash(source: Path, dest: Path, deadline: float) -> None:
+        if dest.parent.name == last.turn_id:
+            (dest / "connector.partial").write_bytes(source.read_bytes()[:17])
+            raise OSError("refill short write")
+        copy_connector(source, dest, deadline)
+
+    with monkeypatch.context() as m:
+        m.setattr(capture, "copy_connector", crash)
+        with pytest.raises(OSError, match="refill short write"):
+            pilot.run(0)
+    digest = file_sha(marker)
+    assert ("finished", 0, 0) not in pilot.engine.events
+    assert pilot.run(0)["status"] == "blocked"
+    seeds = seeds_by_turn(pilot.engine)
+    assert seeds[first.turn_id] == [first.generation_seed]
+    assert seeds[last.turn_id] == [last.generation_seed, last.generation_seed]
+    assert file_sha(marker) == digest
+    assert [p.stat().st_size for p in pilot.root.rglob("connector.partial")] == [17]
+    counts = pilot.read()["counts"]
+    assert (
+        counts["attempted_families"],
+        counts["retained_replies"],
+        counts["unknown_outcome_attempts"],
+        counts["partial_attempts"],
+    ) == (17, 2, 1, 1)
 
 
 @pytest.mark.parametrize("point", ["short_copy", "full_copy", "before_marker", "after_marker"])
@@ -413,6 +568,21 @@ def test_bounds_use_verified_pilot_credit_drain_crossing_and_resume_at_a_whole_f
     recovered[1] = FamilyBalance("active", 285, 0, started=True)
     assert next_families(recovered, 4, 1_000_000) == []
     assert sum(f.retained_positions for f in recovered) == 1_000_085
+
+
+def test_refill_reserves_all_live_family_turns_before_opening_the_next_family() -> None:
+    balances = [
+        FamilyBalance("pilot", 960_000, 0, started=True),
+        FamilyBalance("slow", 0, 2, started=False),
+        FamilyBalance("short", 0, 1, started=False),
+        FamilyBalance("later", 0, 1, started=False),
+    ]
+    assert next_families(balances, 16, 1_000_000) == ["slow"]
+    assert next_families(balances, 16, 1_000_000, in_flight=frozenset({"slow"})) == []
+    balances[1] = FamilyBalance("slow", 10_000, 1, started=True)
+    assert next_families(balances, 16, 1_000_000) == ["slow"]
+    balances[1] = FamilyBalance("slow", 42_768, 0, started=True)
+    assert next_families(balances, 16, 1_000_000) == []
 
 
 def test_actual_frozen_200_mixed_native_files_199_shortfall_and_wave_credit(

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from gpu.modal_workers.calibration_contract import (
-    BATCH_SIZE,
+    MAX_CONCURRENT_FAMILIES,
     SHARD_NAMES,
     Json,
     canonical,
@@ -100,6 +100,13 @@ class _Family:
         )
 
 
+@dataclass(frozen=True)
+class _Lane:
+    family: _Family
+    request: Request
+    internal_id: str
+
+
 @dataclass
 class _Run:
     shard: Shard
@@ -109,7 +116,9 @@ class _Run:
     interrupt_after: int | None
     accepted: int = 0
     last_progress: float = 0.0
-    outstanding: dict[str, str] = field(default_factory=dict)
+    outstanding: dict[str, _Lane] = field(default_factory=dict)
+    external_ids: set[str] = field(default_factory=set)
+    internal_ids: set[str] = field(default_factory=set)
     engine_progress: Callable[[], Json] = dict
     peak_spool_bytes: int = 0
 
@@ -124,7 +133,9 @@ class _Run:
             "time_ns": time.time_ns(),
             "accepted_this_invocation": self.accepted,
             "invocation_id": self.invocation.name,
-            "outstanding": self.outstanding.copy(),
+            "outstanding": {
+                key: lane.request.turn.turn_id for key, lane in self.outstanding.items()
+            },
             "engine": measured,
             "observed_peak_spool_bytes": self.peak_spool_bytes,
             "observed_peak_shard_bytes": observed_peak_shard_bytes(),
@@ -180,33 +191,16 @@ class _Run:
         require(attempt.state in ("committed", "rejected"), "Incomplete connector copy.")
         return TurnState(request.turn, attempt.state, [attempt], request.prompt)
 
-    def batch(self, engine: NativeEngine, families: list[_Family]) -> None:
+    def _enqueue(self, engine: NativeEngine, families: list[_Family]) -> None:
         requests = [family.request(self.shard, self.invocation.name) for family in families]
         self.commit()  # Durable intents do not establish that vLLM accepted a request.
         check_time(self.deadline)
         pairs = engine.enqueue(requests)
-        internal = [i for i, _ in pairs]
         try:
-            self._ack(requests, pairs)
-            for j, result in engine.outputs(internal, self.deadline, self.progress):
-                check_time(self.deadline)
-                require(
-                    0 <= j < len(requests)
-                    and self.outstanding.get(result.request_id) == requests[j].turn.turn_id,
-                    "Unknown or repeated final delivery.",
-                )
-                self._finish(families[j], requests[j], result, engine)
-            if self.outstanding:
-                check_time(self.deadline)
-                msg = "Engine returned without all enqueued results."
-                raise RuntimeError(msg)
-        except (TimeoutError, StorageLimitError) as exc:
-            self._cutoffs(
-                requests, "deadline" if isinstance(exc, TimeoutError) else "storage_limit"
-            )
+            self._ack(families, requests, pairs)
+        except BaseException:
+            engine.abort([i for i, _ in pairs])
             raise
-        finally:
-            engine.abort(internal)
 
     def _cutoffs(self, requests: list[Request], reason: str) -> None:
         for request in requests:
@@ -230,12 +224,22 @@ class _Run:
         del self.outstanding[result.request_id]
         self.progress(state.state)
 
-    def _ack(self, requests: list[Request], pairs: list[tuple[str, str]]) -> None:
+    def _ack(
+        self, families: list[_Family], requests: list[Request], pairs: list[tuple[str, str]]
+    ) -> None:
+        returned_internal = {i for i, _ in pairs}
+        returned_external = {e for _, e in pairs}
         require(
-            len({i for i, _ in pairs}) == len({e for _, e in pairs}) == len(requests),
+            len(returned_internal) == len(returned_external) == len(pairs) == len(requests)
+            and all(isinstance(i, str) and i for i in returned_internal | returned_external)
+            and self.external_ids.isdisjoint(returned_external)
+            and self.internal_ids.isdisjoint(returned_internal),
             "Expected distinct internal and external engine request IDs.",
         )
-        for request, (internal, external) in zip(requests, pairs, strict=True):
+        self.external_ids.update(returned_external)
+        self.internal_ids.update(returned_internal)
+        for family, request, (internal, external) in zip(families, requests, pairs, strict=True):
+            self.outstanding[external] = _Lane(family, request, internal)
             put_json(
                 request.path / "enqueued.json",
                 {
@@ -245,27 +249,55 @@ class _Run:
                     "intent_sha256": file_sha(request.path / "intent.json"),
                 },
             )
-            self.outstanding[external] = request.turn.turn_id
         self.progress("enqueued")
 
     def _window(self, indexed: dict[str, _Family], target: int | None) -> list[_Family]:
         limit = (
-            BATCH_SIZE
+            MAX_CONCURRENT_FAMILIES
             if self.interrupt_after is None
-            else min(BATCH_SIZE, self.interrupt_after - self.accepted)
+            else min(MAX_CONCURRENT_FAMILIES, self.interrupt_after - self.accepted)
         )
-        ids = next_families([f.balance() for f in indexed.values()], limit, target)
+        live = frozenset(lane.request.turn.family_id for lane in self.outstanding.values())
+        ids = next_families([f.balance() for f in indexed.values()], limit, target, in_flight=live)
         return [indexed[i] for i in ids]
 
-    def _drain(self, indexed: dict[str, _Family], target: int | None, engine: NativeEngine) -> bool:
-        while batch := self._window(indexed, target):
+    def _retire(self, engine: NativeEngine) -> list[_Family]:
+        results = engine.next_completions(self.deadline, self.progress)
+        external = {r.request_id for r in results}
+        require(
+            len(external) == len(results) and bool(results) and external <= self.outstanding.keys(),
+            "Unknown or repeated final delivery.",
+        )
+        finished = []
+        for result in results:
             check_time(self.deadline)
-            self.batch(engine, batch)
-            if self.accepted == self.interrupt_after:
-                return False
-            for family in batch:
-                family.advance(self.shard, self.commit, self.deadline)
-        return True
+            lane = self.outstanding[result.request_id]
+            self._finish(lane.family, lane.request, result, engine)
+            finished.append(lane.family)
+        return finished
+
+    def _drain(self, indexed: dict[str, _Family], target: int | None, engine: NativeEngine) -> bool:
+        try:
+            while True:
+                check_time(self.deadline)
+                if available := self._window(indexed, target):
+                    self._enqueue(engine, available)
+                if not self.outstanding:
+                    return True
+                finished = self._retire(engine)
+                if self.accepted == self.interrupt_after:
+                    require(not self.outstanding, "Controlled interrupt left live lanes.")
+                    return False
+                for family in finished:
+                    family.advance(self.shard, self.commit, self.deadline)
+        except (TimeoutError, StorageLimitError) as exc:
+            self._cutoffs(
+                [lane.request for lane in self.outstanding.values()],
+                "deadline" if isinstance(exc, TimeoutError) else "storage_limit",
+            )
+            raise
+        finally:
+            engine.abort([lane.internal_id for lane in self.outstanding.values()])
 
     def collect(
         self,
