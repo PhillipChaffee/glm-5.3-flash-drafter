@@ -12,10 +12,13 @@ from typing import TYPE_CHECKING
 from gpu.modal_workers.calibration_contract import (
     SHARD_NAMES,
     Json,
+    canonical,
     capture_id,
+    file_sha,
     put_json,
     read_json,
     require,
+    sha,
 )
 from gpu.modal_workers.calibration_journal import entries
 from gpu.modal_workers.calibration_queue import load_queue
@@ -23,6 +26,7 @@ from gpu.modal_workers.calibration_readback import (
     REFERENCE_ASSETS,
     VerifiedShards,
     seal_verified_download,
+    verify_sealed_download,
 )
 from gpu.modal_workers.calibration_tail import tail_journal
 from gpu.modal_workers.continuation_evidence import EXTERNAL, TASK_RETURNS, pinned, reopen_v2
@@ -34,7 +38,7 @@ from gpu.modal_workers.native_wave_merge import _Origin, _seal, _wave_files
 if TYPE_CHECKING:
     from gpu.modal_workers.calibration_contract import Turn
     from gpu.modal_workers.calibration_queue import Queue
-    from gpu.modal_workers.native_wave_imports import NativeFile
+    from gpu.modal_workers.native_wave_imports import NativeFile, PilotImport
     from gpu.modal_workers.native_wave_inputs import WaveShard
 
 _SHORT = 2048
@@ -262,6 +266,7 @@ def _tail_records(  # noqa: PLR0913, PLR0917 - replay and bind this shard's host
 class _Union:
     files: list[NativeFile]
     tail_records: VerifiedShards = field(default_factory=VerifiedShards)
+    tail_shards: dict[str, VerifiedShards] = field(default_factory=dict)
     outcomes: list[Json] = field(default_factory=list)
     shards: dict[str, Json] = field(default_factory=dict)
     issues: list[str] = field(default_factory=list)
@@ -270,6 +275,7 @@ class _Union:
         info, shard = load_shard_plan(plan.parent, digest, q)
         staged = pinned(plan.with_name(q.name + ".json"), info["shards"][q.name]["file_sha256"])
         current, clean, new_files = _tail_records(root, q, info, digest, shard, close)
+        self.tail_shards[q.name] = current
         self.files.extend(new_files)
         self.tail_records.records.extend(current.records)
         summary, rows = _union_turns(q, staged, current.order, info["policy"])
@@ -337,31 +343,45 @@ def _financial_join(
     return _finance(path, digest, source, calls, close)
 
 
-def audit_continuation(  # noqa: PLR0913, PLR0917 - independently pinned origins and settlement
+@dataclass
+class ContinuationReadback:
+    """Original replayed journals, fixed-cohort attempts and the trainer join they establish."""
+
+    v2: PilotImport
+    prior_root: Path
+    tail_root: Path
+    union: _Union
+    ordered: list[NativeFile]
+    turns: dict[str, Turn]
+    result: Json
+
+    def ordered_attempts(self) -> list[Json]:
+        """Return the original and tail attempts for every frozen turn in global admission order."""
+        return sorted(self.union.outcomes, key=lambda r: (r["admission_order"], r["user_ordinal"]))
+
+    def verify_report(self, directory: Path) -> None:
+        """Compare an existing audit and both local trainer seals to the independent replay."""
+        _publish_union(directory.resolve(strict=True), self, verify_only=True)
+
+
+def replay_continuation(  # noqa: PLR0913 - independently pinned origins and settlement
     source: Path,
     queues: Path,
     plan_path: Path,
     plan_sha256: str,
     tail_download: Path,
-    report_dir: Path,
     *,
     closeout_path: Path | None = None,
     closeout_sha256: str | None = None,
     finance_path: Path | None = None,
     finance_sha256: str | None = None,
-) -> Json:
-    """Reopen both origins; report partial unless all capture and billing checks pass."""
+) -> ContinuationReadback:
+    """Reopen both raw origins and their closeout without publishing or repairing files."""
     source, queues, plan, download = (
         p.resolve(strict=True) for p in (source, queues, plan_path, tail_download)
     )
     root = download / "capture"
-    report = report_dir.resolve()
-    require(
-        all(disjoint_roots(report, p) for p in (source, queues, plan.parent, download))
-        and not report.exists()
-        and disjoint_roots(source, download),
-        "Use disjoint origins and a fresh audit directory.",
-    )
+    require(disjoint_roots(source, download), "Use disjoint capture origins.")
     inputs = [load_queue(queues / (n + ".json")) for n in SHARD_NAMES]
     origin = reopen_v2(
         source,
@@ -381,7 +401,7 @@ def audit_continuation(  # noqa: PLR0913, PLR0917 - independently pinned origins
     turns = {t.turn_id: t for q in inputs for t in q.turns}
     ordered = unique_native_files(union.files, training=turns.values())
     tail_manifest = (
-        seal_verified_download(root, union.tail_records, CAPTURE_RECIPE_SHA256)
+        verify_sealed_download(root, union.tail_records, CAPTURE_RECIPE_SHA256)
         if (root / "native-capture.json").is_file()
         else None
     )
@@ -405,46 +425,51 @@ def audit_continuation(  # noqa: PLR0913, PLR0917 - independently pinned origins
         "financial": finances,
         "ten_worker_dispatch_authorized": False,
     }
-    _publish_union(report, source / "download/capture", root, union, ordered, turns, result)
-    return result
+    return ContinuationReadback(
+        origin.imported, source / "download/capture", root, union, ordered, turns, result
+    )
 
 
-def _publish_union(  # noqa: PLR0913, PLR0917 - two verified origins and their output
-    report: Path,
-    prior: Path,
-    root: Path,
-    union: _Union,
-    ordered: list[NativeFile],
-    turns: dict[str, Turn],
-    result: Json,
+def _publish_union(
+    report: Path, replay: ContinuationReadback, *, verify_only: bool = False
 ) -> None:
-    report.mkdir(parents=True)
+    union, result = replay.union, replay.result
     trainer = report / "combined-capture"
-    trainer.mkdir()
+    if not verify_only:
+        report.mkdir(parents=True)
+        trainer.mkdir()
+
+    def publish(path: Path, body: object) -> None:
+        if verify_only:
+            require(file_sha(path) == sha(canonical(body) + b"\n"), f"Audit differs: {path.name}")
+        else:
+            put_json(path, body)
+
     origins = [
-        _Origin("v2", prior, f)
+        _Origin("v2", replay.prior_root, f)
         if f.owner["capture_id"] == result["source_capture_id"]
-        else _Origin("tail", root, f)
-        for f in ordered
+        else _Origin("tail", replay.tail_root, f)
+        for f in replay.ordered
     ]
-    result["combined_native"] = _seal(trainer, origins, turns)
+    result["combined_native"] = _seal(trainer, origins, replay.turns, verify_only=verify_only)
     if union.tail_records.records:
         tail_copy = trainer / "origins/tail" / result["tail_capture_id"]
-        sealed_tail = seal_verified_download(tail_copy, union.tail_records, CAPTURE_RECIPE_SHA256)
+        seal = verify_sealed_download if verify_only else seal_verified_download
+        sealed_tail = seal(tail_copy, union.tail_records, CAPTURE_RECIPE_SHA256)
         require(
             result["tail_manifest_sha256"] in (None, sealed_tail),
             "Tail manifest differs after copy.",
         )
         result["tail_manifest_sha256"] = sealed_tail
-    put_json(
+    publish(
         report / "tail-source-order.json",
         [r["continuation"] for r in union.outcomes if r["continuation"]],
     )
-    put_json(
+    publish(
         report / "attempts.json",
-        sorted(union.outcomes, key=lambda r: (r["admission_order"], r["user_ordinal"])),
+        replay.ordered_attempts(),
     )
-    put_json(
+    publish(
         report / "union.json",
         [
             {
@@ -456,10 +481,45 @@ def _publish_union(  # noqa: PLR0913, PLR0917 - two verified origins and their o
                 "positions": f.record.output_len,
                 "parent_markers": list(f.parent_markers),
             }
-            for f in ordered
+            for f in replay.ordered
         ],
     )
-    put_json(report / "report.json", result)
+    publish(report / "report.json", result)
+
+
+def audit_continuation(  # noqa: PLR0913, PLR0917 - preserve the controller's audit interface
+    source: Path,
+    queues: Path,
+    plan_path: Path,
+    plan_sha256: str,
+    tail_download: Path,
+    report_dir: Path,
+    *,
+    closeout_path: Path | None = None,
+    closeout_sha256: str | None = None,
+    finance_path: Path | None = None,
+    finance_sha256: str | None = None,
+) -> Json:
+    """Reopen both origins; report partial unless all capture and billing checks pass."""
+    report = report_dir.resolve()
+    require(
+        all(disjoint_roots(report, p) for p in (source, queues, plan_path.parent, tail_download))
+        and not report.exists(),
+        "Use disjoint origins and a fresh audit directory.",
+    )
+    replay = replay_continuation(
+        source,
+        queues,
+        plan_path,
+        plan_sha256,
+        tail_download,
+        closeout_path=closeout_path,
+        closeout_sha256=closeout_sha256,
+        finance_path=finance_path,
+        finance_sha256=finance_sha256,
+    )
+    _publish_union(report, replay)
+    return replay.result
 
 
 def main() -> None:

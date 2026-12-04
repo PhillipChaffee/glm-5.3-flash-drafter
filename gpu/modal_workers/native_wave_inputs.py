@@ -41,10 +41,13 @@ from gpu.modal_workers.native_wave_imports import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
+
+    from gpu.modal_workers.native_wave_imports import NativeFile
 
 SHARD_TARGET = 1_000_000
 TRAIN_SHARDS = tuple(f"shard-{i:02d}" for i in range(10))
+UNION_SCHEMA = "batch001-offline-qualified-union-wave-inputs-v1"
 _HEADER = {
     "schema": "batch001-offline-native-wave-inputs-v2",
     "dispatch_authorized": False,
@@ -82,7 +85,18 @@ class WaveFamily:
         return turn, Prompt(turn.offline_opening_ids, [], "opening")
 
 
-def _family_work(turns: list[Turn], pilot: PilotShard | None, renderer: Renderer) -> WaveFamily:
+def _prior_outcome(
+    turn: Turn, pilot: PilotShard | None, tail: PilotShard | None
+) -> tuple[Json, Json]:
+    for segment in (tail, pilot):
+        if segment and turn.turn_id in segment.outcomes:
+            return segment.owner, segment.outcomes[turn.turn_id]
+    return {}, {}
+
+
+def _family_work(
+    turns: list[Turn], pilot: PilotShard | None, renderer: Renderer, tail: PilotShard | None = None
+) -> WaveFamily:
     ancestors: list[tuple[str, Json]] = []
     positions = 0
     family_id = turns[0].family_id
@@ -90,7 +104,7 @@ def _family_work(turns: list[Turn], pilot: PilotShard | None, renderer: Renderer
         balance = FamilyBalance(family_id, 0, len(turns), started=False)
         return WaveFamily(turns, balance, "reconcile_origin", "Missing pilot shard.")
     for ordinal, turn in enumerate(turns):
-        row = pilot.outcomes.get(turn.turn_id, {}) if pilot else {}
+        owner, row = _prior_outcome(turn, pilot, tail)
         state = row.get("state", "pending")
         if state == "committed":
             raw = row["ancestor"]
@@ -104,6 +118,9 @@ def _family_work(turns: list[Turn], pilot: PilotShard | None, renderer: Renderer
             balance = FamilyBalance(family_id, positions, 0, started)
             reason = row["reason"] or row["attempts"][-1]["finish_reason"]
             return WaveFamily(turns, balance, state, reason)
+        require(
+            not tail or turn.admission_order >= PILOT_FAMILIES, "Unsettled turn in qualified union."
+        )
         if state != "pending":
             # Even a complete but unmarked tensor must be reconciled by its original owner.
             return WaveFamily(turns, balance, "reconcile_origin", state)
@@ -111,7 +128,7 @@ def _family_work(turns: list[Turn], pilot: PilotShard | None, renderer: Renderer
             prompt = renderer.prepare(
                 turns[: ordinal + 1],
                 ancestors,
-                owner=pilot.owner if pilot else {},
+                owner=owner,
                 decision=row.get("review"),
             )
         except HistoryHoldError as err:
@@ -134,6 +151,11 @@ class WaveShard:
     name: str
     families: list[WaveFamily]
     pilot: PilotShard | None
+    tail: PilotShard | None = None
+
+    def pilot_segments(self) -> tuple[PilotShard, ...]:
+        """Return only actual journal owners, in generation order."""
+        return tuple(s for s in (self.pilot, self.tail) if s is not None)
 
     def next_inputs(
         self, *, in_flight: frozenset[str] = frozenset()
@@ -142,7 +164,7 @@ class WaveShard:
 
         These are logical candidates. The writer must still reserve space for terminal receipts.
         """
-        if self.pilot and self.pilot.storage_stop is not None:
+        if any(s.storage_stop is not None for s in self.pilot_segments()):
             return
         if any(f.state == "reconcile_origin" for f in self.families):
             return
@@ -165,7 +187,18 @@ class WaveShard:
     def summary(self) -> Json:
         """Quantify retained and outstanding work without forecasting yield from planned turns."""
         positions = sum(f.balance.retained_positions for f in self.families)
-        counts = self.pilot.counts if self.pilot else {}
+        counts: Counter[str] = Counter()
+        for segment in self.pilot_segments():
+            counts.update(segment.counts)
+        if self.tail is not None:
+            counts["attempted_families"] = len(
+                {
+                    row["source_row"]
+                    for segment in self.pilot_segments()
+                    for row in segment.outcomes.values()
+                    if any("external_id" in a for a in row["attempts"])
+                }
+            )
         return {
             "dispatch_authorized": False,
             "target_positions": SHARD_TARGET,
@@ -209,13 +242,15 @@ def _training_turns(batch: Path, receipt: Json) -> list[Turn]:
     return turns
 
 
-def _shards(turns: list[Turn], pilot: PilotImport, receipt: Json) -> Iterator[WaveShard]:
+def _shards(
+    turns: list[Turn], pilot: PilotImport, receipt: Json, tail: Mapping[str, PilotShard]
+) -> Iterator[WaveShard]:
     renderer = Renderer(REFERENCE_ASSETS)
     for index, name in enumerate(TRAIN_SHARDS):
         members = [t for t in turns if t.logical_shard == index]
         origin = pilot.shards.get(name)
         families = [
-            _family_work(list(group), origin, renderer)
+            _family_work(list(group), origin, renderer, tail.get(name))
             for _, group in groupby(members, attrgetter("family_id"))
         ]
         counts = receipt["train_shards"][name]
@@ -225,27 +260,31 @@ def _shards(turns: list[Turn], pilot: PilotImport, receipt: Json) -> Iterator[Wa
             == list(range(counts["candidate_families"])),
             "Incomplete wave shard or incorrect local admission order.",
         )
-        yield WaveShard(name, families, origin)
+        yield WaveShard(name, families, origin, tail.get(name))
+
+
+def _write_shard_input(output: Path, shard: WaveShard, header: Json) -> Json:
+    path = output / f"wave-{shard.name}.json"
+    body = asdict(shard)
+    if header["schema"] != UNION_SCHEMA:
+        del body["tail"]
+    put_json(
+        path,
+        {**header, **body, "source_turn_ids": [t.turn_id for f in shard.families for t in f.turns]},
+    )
+    return {**shard.summary(), "file_sha256": file_sha(path)}
 
 
 def _write_inputs(
-    output: Path, turns: list[Turn], pilot: PilotImport, receipt: Json, admission: str
+    output: Path, turns: list[Turn], shards: Iterable[WaveShard], receipt: Json, evidence: Json
 ) -> None:
-    files = unique_native_files(
-        (f for s in pilot.shards.values() for f in s.native_files()), training=turns
-    )
+    header = {**_HEADER, "schema": UNION_SCHEMA} if "pilot_union" in evidence else _HEADER
     summaries = {}
-    for shard in _shards(turns, pilot, receipt):
-        path = output / f"wave-{shard.name}.json"
-        put_json(
-            path,
-            {
-                **_HEADER,
-                **asdict(shard),
-                "source_turn_ids": [t.turn_id for f in shard.families for t in f.turns],
-            },
-        )
-        summaries[shard.name] = {**shard.summary(), "file_sha256": file_sha(path)}
+    refs: list[NativeFile] = []
+    for shard in shards:
+        refs.extend(f for s in shard.pilot_segments() for f in s.native_files())
+        summaries[shard.name] = _write_shard_input(output, shard, header)
+    files = unique_native_files(refs, training=turns)
     positions = sum(f.record.output_len for f in files)
     require(
         sum(s["credited_positions"] for s in summaries.values()) == positions,
@@ -254,8 +293,8 @@ def _write_inputs(
     put_json(
         output / "wave-inputs.json",
         {
-            **_HEADER,
-            "admission_table_sha256": admission,
+            **header,
+            **evidence,
             "admission_family_ids": [t.family_id for t in turns if t.user_ordinal == 0],
             "generation_recipe": receipt["recipe"],
             "capture_recipe": capture_recipe(),
@@ -263,10 +302,8 @@ def _write_inputs(
             "remaining_possible_turns": sum(
                 s["remaining_possible_turns"] for s in summaries.values()
             ),
-            "pilot_capture_id": pilot.capture_id,
-            "pilot_complete": pilot.complete,
             "pilot_attempted_families": sum(
-                s.counts["attempted_families"] for s in pilot.shards.values()
+                s["pilot_attempted_families"] for s in summaries.values()
             ),
             "retained_replies": len(files),
             "credited_positions": positions,
@@ -308,12 +345,39 @@ def stage_wave_inputs(
         {t.turn_id: t for t in turns},
         expected_capture_id=expected_capture_id,
     )
+    return publish_wave_inputs(
+        batch,
+        output,
+        turns,
+        pilot,
+        receipt,
+        {},
+        {"pilot_capture_id": pilot.capture_id, "pilot_complete": pilot.complete},
+    )
+
+
+def publish_wave_inputs(  # noqa: PLR0913, PLR0917 - a verified release and its evidence
+    batch: Path,
+    output: Path,
+    turns: list[Turn],
+    pilot: PilotImport,
+    receipt: Json,
+    tail: Mapping[str, PilotShard],
+    evidence: Json,
+) -> str:
+    """Publish all ten verified shard inputs together or leave no handoff."""
     admission = read_json(batch / "queues/admission/policy.json")["table_sha256"]
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as temporary:
         staged = Path(temporary) / "snapshot"
         staged.mkdir()
-        _write_inputs(staged, turns, pilot, receipt, admission)
+        _write_inputs(
+            staged,
+            turns,
+            _shards(turns, pilot, receipt, tail),
+            receipt,
+            {**evidence, "admission_table_sha256": admission},
+        )
         digest = file_sha(staged / "wave-inputs.json")
         staged.rename(output)
     return digest
@@ -323,7 +387,8 @@ def _pinned_json(path: Path, digest: str) -> Json:
     require(file_sha(path) == digest, f"Wave input digest differs: {path.name}")
     body = read_json(path)
     require(sha(canonical(body) + b"\n") == digest, f"Wave input changed: {path.name}")
-    require(all(body.get(k) == v for k, v in _HEADER.items()), "Wrong offline wave input contract.")
+    header = {**_HEADER, "schema": UNION_SCHEMA} if body.get("schema") == UNION_SCHEMA else _HEADER
+    require(all(body.get(k) == v for k, v in header.items()), "Wrong offline wave input contract.")
     return body
 
 
@@ -334,7 +399,9 @@ def load_wave_shard(directory: Path, shard: int, *, receipt_sha256: str) -> Wave
     name = TRAIN_SHARDS[shard]
     receipt = _pinned_json(root / "wave-inputs.json", receipt_sha256)
     body = _pinned_json(root / f"wave-{name}.json", receipt["shards"][name]["file_sha256"])
-    require(body["name"] == name, "Wave shard identity differs.")
+    require(
+        body["name"] == name and body["schema"] == receipt["schema"], "Wave shard identity differs."
+    )
     families = [
         WaveFamily(
             [Turn(**t) for t in f["turns"]],
@@ -346,7 +413,12 @@ def load_wave_shard(directory: Path, shard: int, *, receipt_sha256: str) -> Wave
         )
         for f in body["families"]
     ]
-    return WaveShard(name, families, PilotShard(**body["pilot"]) if body["pilot"] else None)
+    return WaveShard(
+        name,
+        families,
+        PilotShard(**body["pilot"]) if body["pilot"] else None,
+        PilotShard(**body["tail"]) if body.get("tail") else None,
+    )
 
 
 def main() -> None:

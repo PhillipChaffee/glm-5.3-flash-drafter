@@ -252,20 +252,23 @@ class VerifiedShards:
 
 def seal_verified_download(root: Path, verified: VerifiedShards, recipe: str) -> str | None:
     """Create or verify the single local trainer manifest and reopen every sample through it."""
+    if verified.records and not (root / NATIVE_CAPTURE_MANIFEST).exists():
+        seal_native_capture(root, verified.records, capture_recipe_sha256=recipe)
+    return verify_sealed_download(root, verified, recipe)
+
+
+def verify_sealed_download(root: Path, verified: VerifiedShards, recipe: str) -> str | None:
+    """Check an existing seal and every training sample without creating any missing evidence."""
     manifest = root / NATIVE_CAPTURE_MANIFEST
     if not verified.records:
         require(not manifest.exists(), "Unexpected native manifest on an empty capture.")
         return None
     ordered = sorted(verified.records, key=lambda r: r.record_id)
-    if manifest.exists():
-        old = read_json(manifest)
-        require(
-            old["records"] == [asdict(r) for r in ordered]
-            and old["capture_recipe_sha256"] == recipe,
-            "Frozen download differs from its immutable native manifest.",
-        )
-    else:
-        seal_native_capture(root, ordered, capture_recipe_sha256=recipe)
+    old = read_json(manifest)
+    require(
+        old["records"] == [asdict(r) for r in ordered] and old["capture_recipe_sha256"] == recipe,
+        "Frozen download differs from its immutable native manifest.",
+    )
     reader = NativeCaptureReader(root, CANONICAL_ARMS["A"])
     try:
         for index, sample in reader.iter_split("train"):

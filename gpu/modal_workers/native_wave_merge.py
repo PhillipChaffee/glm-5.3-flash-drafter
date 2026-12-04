@@ -13,12 +13,18 @@ from typing import TYPE_CHECKING
 from gpu.modal_workers.calibration_contract import (
     Json,
     canonical,
+    capture_id,
     file_sha,
     put_json,
     read_json,
     require,
+    sha,
 )
-from gpu.modal_workers.calibration_readback import VerifiedShards, seal_verified_download
+from gpu.modal_workers.calibration_readback import (
+    VerifiedShards,
+    seal_verified_download,
+    verify_sealed_download,
+)
 from gpu.modal_workers.native_wave_imports import (
     CAPTURE_RECIPE_SHA256,
     NativeFile,
@@ -40,6 +46,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
     from gpu.modal_workers.calibration_contract import Turn
+    from gpu.modal_workers.native_wave_imports import PilotShard
     from gpu.modal_workers.native_wave_inputs import WaveShard
 
 
@@ -50,14 +57,25 @@ class _Origin:
     ref: NativeFile
 
 
+def _segment_files(
+    kind: str, root: Path, segment: PilotShard, pilot_queues: Path
+) -> Iterator[_Origin]:
+    for ref in segment.native_files():
+        if kind == "pilot":
+            ref.resolve_connector(root, pilot_queues=pilot_queues)
+        yield _Origin(kind, root, ref)
+
+
 def _pilot_files(run: WaveRun, shards: list[WaveShard]) -> Iterator[_Origin]:
+    paths = (p.resolve(strict=True) for p in run.pilot_roots)
+    roots = {
+        (capture_id(root), child.name): root for root in paths for child in root.glob("shard-??")
+    }
     for shard in shards:
-        if shard.pilot is None:
-            continue
-        (root,) = [p.resolve(strict=True) for p in run.pilot_roots if (p / shard.name).exists()]
-        for ref in shard.pilot.native_files():
-            ref.resolve_connector(root, pilot_queues=run.pilot_queues)
-            yield _Origin("pilot", root, ref)
+        kinds = ("v2", "tail") if shard.tail else ("pilot",)
+        for kind, segment in zip(kinds, shard.pilot_segments(), strict=False):
+            root = roots[segment.owner["capture_id"], shard.name]
+            yield from _segment_files(kind, root, segment, run.pilot_queues)
 
 
 def _wave_files(root: Path, owner: Json, verified: VerifiedShards) -> Iterator[_Origin]:
@@ -92,7 +110,9 @@ def _collect(
     run: WaveRun, roots: Mapping[int, Path], shards: list[WaveShard]
 ) -> tuple[list[_Origin], dict[str, Json]]:
     origins = list(_pilot_files(run, shards))
-    invocations = {i for s in shards if s.pilot for i in s.pilot.invocation_receipts}
+    invocations = {
+        i for s in shards for segment in s.pilot_segments() for i in segment.invocation_receipts
+    }
     summaries = {}
     for s, root in sorted(roots.items()):
         source = shards[s]
@@ -121,16 +141,19 @@ def _collect(
     return sorted(origins, key=lambda o: o.ref.record.record_id), summaries
 
 
-def _seal(directory: Path, origins: list[_Origin], turns: Mapping[str, Turn]) -> Json:
+def _seal(
+    directory: Path, origins: list[_Origin], turns: Mapping[str, Turn], *, verify_only: bool = False
+) -> Json:
     records = VerifiedShards()
     lineage = []
     for origin in origins:
         ref = origin.ref
         record = ref.record
         name = Path("origins") / origin.kind / ref.owner["capture_id"] / record.file
-        dest = directory / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(origin.root / record.file, dest)
+        if not verify_only:
+            dest = directory / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(origin.root / record.file, dest)
         records.records.append(replace(record, file=name.as_posix()))
         turn = turns[record.record_id]
         lineage.append(
@@ -143,12 +166,15 @@ def _seal(directory: Path, origins: list[_Origin], turns: Mapping[str, Turn]) ->
             }
         )
     require(bool(records.records), "No verified training records to merge.")
-    manifest = seal_verified_download(directory, records, CAPTURE_RECIPE_SHA256)
+    seal = verify_sealed_download if verify_only else seal_verified_download
+    manifest = seal(directory, records, CAPTURE_RECIPE_SHA256)
     provenance = directory / "native-origins.json"
     lineage.sort(key=lambda item: (item["source_address"]["admission_order"], item["user_ordinal"]))
-    put_json(
-        provenance, {"dispatch_authorized": False, "manifest_sha256": manifest, "files": lineage}
-    )
+    index = {"dispatch_authorized": False, "manifest_sha256": manifest, "files": lineage}
+    if verify_only:
+        require(file_sha(provenance) == sha(canonical(index) + b"\n"), "Origin index differs.")
+    else:
+        put_json(provenance, index)
     return {
         "manifest_sha256": manifest,
         "origins_sha256": file_sha(provenance),

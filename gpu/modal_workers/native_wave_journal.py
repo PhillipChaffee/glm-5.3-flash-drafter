@@ -15,6 +15,7 @@ from gpu.modal_workers.calibration_contract import (
     MAX_CONCURRENT_FAMILIES,
     Json,
     canonical,
+    capture_id,
     capture_recipe,
     file_sha,
     put_json,
@@ -38,17 +39,19 @@ from gpu.modal_workers.native_wave_imports import (
     CAPTURE_RECIPE_SHA256,
     PilotShard,
     read_verified_pilot,
+    verified_pilot_queues,
 )
 from gpu.modal_workers.native_wave_inputs import (
     SHARD_TARGET,
     TRAIN_SHARDS,
+    UNION_SCHEMA,
     WaveFamily,
     WaveShard,
     load_wave_shard,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from gpu.modal_workers.calibration_contract import Turn
 
@@ -59,6 +62,36 @@ def disjoint_roots(first: Path, second: Path) -> bool:
     """Return whether neither resolved directory contains the other."""
     a, b = first.resolve(), second.resolve()
     return not a.is_relative_to(b) and not b.is_relative_to(a)
+
+
+def capture_tree_sha256(root: Path) -> str:
+    """Bind a quiescent origin, including tensors, terminal barriers and empty directory claims."""
+    root = root.resolve(strict=True)
+    entries_by_path = {}
+    for p in root.rglob("*"):
+        require(not p.is_symlink(), f"Aliased capture entry: {p}")
+        entries_by_path[p.relative_to(root).as_posix()] = None if p.is_dir() else file_sha(p)
+    return sha(canonical(entries_by_path))
+
+
+def verify_union_origins(
+    binding: Json, roots: Sequence[Path], queues: Path, shards: list[WaveShard]
+) -> None:
+    """Recheck the immutable inputs under the stage receipt without claiming a writer root."""
+    turns = {t.turn_id: t for s in shards for f in s.families for t in f.turns}
+    verified_pilot_queues(queues, turns)
+    ids = {capture_id(p.resolve(strict=True)): p for p in roots}
+    pinned = binding["capture_tree_sha256"]
+    require(
+        binding["capture_ids"].keys() == {"v2", "tail"}
+        and len(ids) == len(roots) == len(pinned) == len(binding["capture_ids"])
+        and set(ids) == set(binding["capture_ids"].values()) == set(pinned),
+        "Expected both distinct pilot origins.",
+    )
+    require(
+        all(capture_tree_sha256(p) == pinned[uid] for uid, p in ids.items()),
+        "Pilot origin differs from the independently verified union.",
+    )
 
 
 @contextmanager
@@ -116,8 +149,7 @@ class WaveRun:
         ]
         receipt = self.inputs.resolve(strict=True) / "wave-inputs.json"
         require(file_sha(receipt) == self.receipt_sha256, "Changed wave input receipt.")
-        pilot_id = read_json(receipt)["pilot_capture_id"]
-        require(self.wave_id != pilot_id, "Wave and pilot must have distinct capture IDs.")
+        body = read_json(receipt)
         require(
             all(
                 disjoint_roots(self.registry, p)
@@ -125,6 +157,15 @@ class WaveRun:
             ),
             "Coordinator registry overlaps a frozen source.",
         )
+        if body["schema"] == UNION_SCHEMA:
+            binding = body["pilot_union"]
+            require(
+                self.wave_id not in binding["capture_ids"].values(), "Wave UUID is a pilot origin."
+            )
+            verify_union_origins(binding, self.pilot_roots, self.pilot_queues, shards)
+            return shards
+        pilot_id = body["pilot_capture_id"]
+        require(self.wave_id != pilot_id, "Wave and pilot must have distinct capture IDs.")
         turns = {t.turn_id: t for s in shards for f in s.families for t in f.turns}
         verified = read_verified_pilot(
             self.pilot_queues, self.pilot_roots, turns, expected_capture_id=pilot_id
@@ -275,16 +316,17 @@ class WaveJournal:
 
 
 def _replay_family(
-    shard: Shard, source: WaveFamily, pilot: PilotShard | None, verified: VerifiedShards
+    shard: Shard, source: WaveFamily, outcomes: dict[str, Json], verified: VerifiedShards
 ) -> _Family:
     family = _Family(source.turns)
     for turn in source.turns:
-        row = pilot.outcomes.get(turn.turn_id, {}) if pilot else {}
+        row = outcomes.get(turn.turn_id, {})
         if row.get("state") != "committed":
             break
         raw = row["ancestor"]
         family.ancestors.append((raw["marker_sha256"], raw))
     if source.next_ordinal is None:
+        family.previously_started = source.balance.started
         return family
     require(source.next_ordinal == len(family.ancestors), "Missing imported predecessor.")
     for depth in range(source.next_ordinal, len(family.turns)):
@@ -335,9 +377,9 @@ def replay_journal(shard: Shard, source: WaveShard) -> WaveJournal:
     directory = shard.root / source.name
     runs, _ = reconcile_receipts(directory, shard.queue, shard.owner)
     verified = VerifiedShards(runs=runs)
+    outcomes = {k: v for s in source.pilot_segments() for k, v in s.outcomes.items()}
     families = {
-        f.balance.family_id: _replay_family(shard, f, source.pilot, verified)
-        for f in source.families
+        f.balance.family_id: _replay_family(shard, f, outcomes, verified) for f in source.families
     }
     barriers = _verify_barriers(shard, families, runs)
     opened = [

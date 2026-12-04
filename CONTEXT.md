@@ -243,6 +243,11 @@ A named verification check that must pass before launching the next paid GPU sta
 **Budget ledger**:
 The single-writer ledger that reserves estimated compute cost before each GPU run and reconciles actual spend and Volume v2 storage afterward.
 
+**Pilot union**:
+The fixed calibration families and their outcomes across the original run and its continuation.
+Each retained reply keeps its original capture identity and counts once.
+A held or zero-yield family still occupies its place in the training queue.
+
 [linear-algebra]: https://dlmf.nist.gov/1.2#v
 [identity-matrix]: https://docs.pytorch.org/docs/2.14/generated/torch.eye.html
 [mean]: https://numpy.org/doc/stable/reference/generated/numpy.mean.html

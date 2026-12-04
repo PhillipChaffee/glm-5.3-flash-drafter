@@ -20,11 +20,11 @@ from gpu.modal_workers.calibration_contract import (
     sha,
 )
 from gpu.modal_workers.calibration_journal import entries, shard_owner, verify_tensor
-from gpu.modal_workers.calibration_queue import Queue, load_queue
+from gpu.modal_workers.calibration_queue import load_queue
 from gpu.modal_workers.calibration_readback import (
     VerifiedShards,
     reconcile_native_shards,
-    seal_verified_download,
+    verify_sealed_download,
 )
 from gpu.modal_workers.calibration_receipts import reconcile_receipts
 from gpu.modal_workers.native_capture import (
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from gpu.modal_workers.calibration_contract import Turn
+    from gpu.modal_workers.calibration_queue import Queue
 
 CAPTURE_RECIPE_SHA256 = sha(canonical(capture_recipe()))
 
@@ -238,28 +239,29 @@ def _import_outcome(root: Path, row: Json, records: dict[str, NativeCaptureRecor
     return result
 
 
-def _import_shard(
-    root: Path, queue: Queue, verified: VerifiedShards, manifest: str | None
+def import_verified_shard(
+    root: Path, name: str, verified: VerifiedShards, manifest: str | None
 ) -> PilotShard:
+    """Keep the actual journal owner and invocation evidence from a verified origin shard."""
     records = {r.record_id: r for r in verified.records}
     rows = {
         row["turn_id"]: _import_outcome(root, row, records)
         for row in verified.order
-        if row["shard"] == queue.name
+        if row["shard"] == name
     }
-    shard = root / queue.name
+    shard = root / name
     storage = shard / "storage-stop.json"
     return PilotShard(
-        shard_owner(root, queue),
-        file_sha(root / queue.name / "owner.json"),
+        read_json(shard / "owner.json"),
+        file_sha(shard / "owner.json"),
         file_sha(root / "calibration-run.json"),
         manifest,
-        verified.shards[queue.name],
+        verified.shards.get(name, dict(verified.counts)),
         rows,
         {
             inv: _invocation_receipts(shard, inv)
             for inv, run in verified.runs.items()
-            if run["shard"] == queue.name
+            if run["shard"] == name
         },
         {"receipt": read_json(storage), "sha256": file_sha(storage)} if storage.exists() else None,
     )
@@ -281,6 +283,19 @@ class PilotImport:
         )
 
 
+def verified_pilot_queues(queues_dir: Path, training: Mapping[str, Turn]) -> list[Queue]:
+    """Match both pinned raw queues, including source text and order, to the frozen train prefix."""
+    directory = queues_dir.resolve(strict=True)
+    entries(directory, {f"{s}.json" for s in SHARD_NAMES})
+    queues = [load_queue(directory / f"{s}.json") for s in SHARD_NAMES]
+    pilot_turns = {t.turn_id: t for q in queues for t in q.turns}
+    require(
+        pilot_turns == {k: t for k, t in training.items() if t.admission_order < PILOT_FAMILIES},
+        "Pilot queues differ from the first 200 families of frozen wave admission.",
+    )
+    return queues
+
+
 def read_verified_pilot(
     queues_dir: Path,
     downloads: Sequence[Path],
@@ -294,14 +309,7 @@ def read_verified_pilot(
     same pilot run. Supply only one quiescent snapshot per owner, never a sequence of updates.
     """
     require(bool(downloads), "Supply at least one quiescent pilot download.")
-    directory = queues_dir.resolve(strict=True)
-    entries(directory, {f"{s}.json" for s in SHARD_NAMES})
-    queues = [load_queue(directory / f"{s}.json") for s in SHARD_NAMES]
-    pilot_turns = {t.turn_id: t for q in queues for t in q.turns}
-    require(
-        pilot_turns == {k: t for k, t in training.items() if t.admission_order < PILOT_FAMILIES},
-        "Pilot queues differ from the first 200 families of frozen wave admission.",
-    )
+    queues = verified_pilot_queues(queues_dir, training)
     roots = [p.resolve(strict=True) for p in downloads]
     runs: set[str] = set()
     shards: dict[str, PilotShard] = {}
@@ -312,11 +320,9 @@ def read_verified_pilot(
         verified = reconcile_native_shards(root, queues)
         require(runs.isdisjoint(verified.runs), "Duplicate pilot invocation across roots.")
         runs.update(verified.runs)
-        # The existing helper validates an existing seal. Its create branch is never needed
-        # here: the reconciler already reopens every accepted tensor, including on partial roots.
         manifest = None
         if (root / NATIVE_CAPTURE_MANIFEST).exists():
-            manifest = seal_verified_download(root, verified, CAPTURE_RECIPE_SHA256)
+            manifest = verify_sealed_download(root, verified, CAPTURE_RECIPE_SHA256)
         for q in present:
-            shards[q.name] = _import_shard(root, q, verified, manifest)
+            shards[q.name] = import_verified_shard(root, q.name, verified, manifest)
     return PilotImport(expected_capture_id, shards)

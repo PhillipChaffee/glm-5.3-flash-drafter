@@ -44,6 +44,10 @@ if TYPE_CHECKING:
 
 @pytest.fixture(scope="module")
 def evidence(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path, str]:
+    return stopped_v2_plan(tmp_path_factory.mktemp("fixture-inputs") / "plan")
+
+
+def stopped_v2_plan(plan: Path) -> tuple[Path, Path, Path, str]:
     if not (os.environ.get("GLM_STOPPED_V2") and os.environ.get("GLM_PILOT_QUEUES")):
         pytest.skip("Set GLM_STOPPED_V2 and GLM_PILOT_QUEUES to the local quiescent snapshot.")
     for lib in ("tokenizers", "jinja2", "safetensors.torch"):
@@ -51,7 +55,6 @@ def evidence(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path
     pytest.importorskip("torch").set_num_threads(2)
     source = Path(os.environ["GLM_STOPPED_V2"]).resolve(strict=True)
     queues = Path(os.environ["GLM_PILOT_QUEUES"]).resolve(strict=True)
-    plan = tmp_path_factory.mktemp("fixture-inputs") / "plan"
     digest = stage_continuation(
         source,
         queues,
@@ -189,11 +192,13 @@ def test_no_enqueue_if_lazy_engine_start_consumes_the_deadline(
     engine.enqueue.assert_not_called()
 
 
-def test_two_mock_tail_returns_include_all_32_reissues_and_cross_origin_readback(
+def mock_tail_returns(
     evidence: tuple[Path, Path, Path, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    *,
+    retain_rows: set[int] | None = None,
+) -> tuple[Path, Path, Json]:
     source, queues, original, digest = evidence
     inputs = tmp_path / "inputs"
     shutil.copytree(original, inputs)
@@ -204,6 +209,7 @@ def test_two_mock_tail_returns_include_all_32_reissues_and_cross_origin_readback
     put_json(root / "calibration-run.json", {"capture_id": uid})
     prior = source / "download/capture"
     identity = read_json(prior / "calibration-run.json")["capture_id"]
+    volume = read_json(source / "control/volume.json")["id"]
     now = time.time()
     auth = {
         "decision": "authorize-separate-two-shard-continuation",
@@ -212,6 +218,9 @@ def test_two_mock_tail_returns_include_all_32_reissues_and_cross_origin_readback
         "plan_sha256": digest,
         "capture_id": uid,
         "source_capture_id": identity,
+        "source_volume_id": volume,
+        "output_volume_id": "vo-local-fixture",
+        "ten_worker_authorized": False,
         "task_returns_sha256": TASK_RETURNS,
         "approved_by": "isolated-test-fixture",
         "approval_ref": "local mock only",
@@ -225,7 +234,7 @@ def test_two_mock_tail_returns_include_all_32_reissues_and_cross_origin_readback
     spool = tmp_path / "spool"
     spool.mkdir()
     engine = Engine(spool, Renderer(REFERENCE_ASSETS))
-    engine.retain_rows = {1116274, 722314}
+    engine.retain_rows = {1116274, 722314} if retain_rows is None else retain_rows
 
     @contextmanager
     def never_remote(*_args: object) -> Iterator[Engine]:
@@ -268,6 +277,8 @@ def test_two_mock_tail_returns_include_all_32_reissues_and_cross_origin_readback
         lease = {
             "slot": name,
             "output_volume_id": close["volume_id"],
+            "source_volume_id": volume,
+            "authority_sha256": file_sha(inputs / "authority.json"),
             "capture_id": uid,
             "app_id": "ap-local-fixture",
             "call_id": "fc-fixture-" + name,
@@ -283,6 +294,16 @@ def test_two_mock_tail_returns_include_all_32_reissues_and_cross_origin_readback
         )
         close["calls"][name] = {**lease, "return_sha256": file_sha(own / "returned.json")}
     assert engine.starts == 2
+    return inputs, download, close
+
+
+def test_two_mock_tail_returns_include_all_32_reissues_and_cross_origin_readback(
+    evidence: tuple[Path, Path, Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, queues, _, digest = evidence
+    inputs, download, close = mock_tail_returns(evidence, tmp_path, monkeypatch)
     proof = tmp_path / "closeout.json"
     put_json(proof, close)
     report = audit_continuation(

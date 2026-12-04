@@ -62,6 +62,7 @@ class _Family:
     turns: list[Turn]
     ancestors: list[tuple[str, Json]] = field(default_factory=list)
     current: TurnState | None = None
+    previously_started: bool = False
 
     def balance(self) -> FamilyBalance:
         ready = self.current is not None and self.current.state not in ("rejected", "held")
@@ -69,7 +70,11 @@ class _Family:
             self.turns[0].family_id,
             sum(len(raw["output_token_ids"]) for _, raw in self.ancestors),
             len(self.turns) - len(self.ancestors) if ready else 0,
-            bool(self.ancestors or (self.current and self.current.attempts)),
+            bool(
+                self.previously_started
+                or self.ancestors
+                or (self.current and self.current.attempts)
+            ),
         )
 
     def advance(
