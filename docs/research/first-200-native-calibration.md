@@ -36,6 +36,12 @@ The 91 replies include two follow-ups. Both frozen openings longer than 2,048 to
 
 The operator authorized two detached continuation calls with up to 80 minutes each and a $69 reservation within the original $108 pilot ceiling. Their scope is the same fixed cohort: preserve all 91 accepted replies, retry only the 32 unsaved openings with the original seeds, then process unattempted families and eligible follow-ups. A retry does not create another family or give double credit for a token. The ten-worker wave remains unapproved.
 
+## Detached calibration calls
+
+Modal acknowledged both calls in [one detached app][tail-app]. Shard 0 starts with 30 untouched openings and 16 retries. Shard 1 starts with 49 untouched openings and 16 retries. Each call uses four H200s. The [call receipt][tail-calls] identifies each one so the observer can reconnect without submitting new work.
+
+The [reservation][tail-funding] brings pilot liabilities to $104.52 and cumulative experiment liabilities to $145.17. These amounts include the full $69 reservation. The provider had posted $31.70 for the pilot when the controller submitted the two calls.
+
 ## Offline handoff for the ten shards
 
 The [shard writer][writer] can continue from verified pilot records without regenerating their replies. The [merger][merge] reopens the original tensors and publishes one trainer-readable manifest. A local fixture crossed the 1M target at a whole-family boundary and saved 1,015,808 positions. Restarting it submitted no further request.
@@ -53,3 +59,6 @@ A separate ten-root fixture merged 14 replies and allowed the trainer to reopen 
 [transfer]: ../../artifacts/runs/glm53-batch001-calibration-v2/readback-recovery/verified-transfer.json
 [partial-v2]: ../../artifacts/runs/glm53-batch001-calibration-v2/partial-observations.json
 [cost-v2]: ../../artifacts/runs/glm53-batch001-calibration-v2/accounting/combined-finance.json
+[tail-app]: ../../artifacts/runs/glm53-batch001-calibration-tail/control/app.json
+[tail-calls]: ../../artifacts/runs/glm53-batch001-calibration-tail/local-execution/observer-started.json
+[tail-funding]: ../../artifacts/runs/glm53-batch001-calibration-tail/funding-handoff.json
