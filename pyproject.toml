@@ -115,7 +115,8 @@ convention = "google"
 max-complexity-allowed = 15
 
 [tool.mypy]
-exclude = ["^reference/", "^upstream/"] # Type-check the integration, not copied framework internals.
+# Experiment archives can contain multiple snapshots of the same Python package.
+exclude = ["^reference/", "^upstream/", "^artifacts/"]
 strict = true
 # strict's own flag list (mypy 2.3.1 --strict): disallow-any-generics,
 # disallow-subclassing-any, disallow-untyped-calls, disallow-untyped-defs,
