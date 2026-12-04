@@ -1,0 +1,80 @@
+{
+  "acknowledged_openers_without_final": 32,
+  "acknowledged_turns": 123,
+  "authorized_continuation": {
+    "chargeable_input_limit_including_all_prior": 6,
+    "operator_scope_sha256": "eda60eab8ee803d9126062bef335d8057d00194093d7b93fe53141c80008cdee",
+    "pilot_cap": "108.00",
+    "usd_inside_same_cap": "69.00"
+  },
+  "by_domain": {
+    "chat": {
+      "positions": 24109,
+      "replies": 11
+    },
+    "code": {
+      "positions": 84890,
+      "replies": 29
+    },
+    "math": {
+      "positions": 13727,
+      "replies": 32
+    },
+    "stem": {
+      "positions": 38338,
+      "replies": 19
+    }
+  },
+  "by_shard": {
+    "shard-00": {
+      "acknowledged_no_final": 16,
+      "acknowledged_turns": 72,
+      "attempted_families": 70,
+      "families": 100,
+      "fresh_positions": 88536,
+      "longer_than_2048_prompt": 0,
+      "not_attempted": 30,
+      "retained_families": 54,
+      "retained_multiturn_replies": 2,
+      "retained_replies": 56,
+      "tensor_bytes": 2416050976
+    },
+    "shard-01": {
+      "acknowledged_no_final": 16,
+      "acknowledged_turns": 51,
+      "attempted_families": 51,
+      "families": 100,
+      "fresh_positions": 72528,
+      "longer_than_2048_prompt": 0,
+      "not_attempted": 49,
+      "retained_families": 35,
+      "retained_multiturn_replies": 0,
+      "retained_replies": 35,
+      "tensor_bytes": 1880435912
+    }
+  },
+  "capture_id": "14e29974-14f0-4815-94e6-314ed29bdeaf",
+  "families_attempted": 121,
+  "families_never_submitted": 79,
+  "no_step_5_forecast": true,
+  "original_family_count": 200,
+  "original_first_reply_preserved": true,
+  "prior_verified_costs_usd": "31.70272644",
+  "reason": "Modal stopped the ephemeral attached App after its local client disconnected. Both collection inputs terminated before returning.",
+  "source_evidence_sha256": {
+    "accounting/combined-finance.json": "d80eac13926fa037ae8ef0bd7e341851c5e2bdb740e64ea81b93e70d1ddaf345",
+    "partial-observations.json": "bcc99547da52c739d2df9c72904f02fca66f5002049d2f81c09664b64b2ae86a",
+    "readback-recovery/independent-census.json": "a3a8b1dc7b913b0d6cf25181eba9f7c5d8ce19670883e9c021a9a91e5f6f0010",
+    "readback-recovery/provider-stop-extract.log": "7ae2f4c175f9379baa4e061edb354dfa63b0d1200ca3fc34691fbf5db4eeb25c",
+    "readback-recovery/provider-terminal-inputs.json": "924b9adbc88ea1d8ac6f4558a941321dac7f1487d3a2cc46a1aadfd0db883dcd",
+    "readback-recovery/verified-transfer.json": "4d4c5f1a86f0271c88753b154579eece2fafe3722435c0d4a898d6c4d781a75e",
+    "reader-report/report.json": "445764f876d3206022a269623aecf9e34b7257a395e593c194f46f8a3a622ae9",
+    "volume-readback.json": "4723de6a0f02ce63047f80622c06e0259312de8045ec81a6c17bf3b734be11f3"
+  },
+  "spend_as_of_utc": "2026-12-04T08:00:24.921354+00:00",
+  "status": "incomplete_fixed_200",
+  "ten_worker_authorized": false,
+  "verified_replies": 91,
+  "verified_tensor_bytes": 4296486888,
+  "verified_unique_positions": 161064
+}
