@@ -24,7 +24,7 @@ from gpu.modal_workers.calibration_contract import (
 )
 from gpu.modal_workers.calibration_engine import open_engine
 from gpu.modal_workers.calibration_history import Renderer
-from gpu.modal_workers.calibration_journal import entries
+from gpu.modal_workers.calibration_journal import check_time, entries
 from gpu.modal_workers.calibration_queue import Queue, load_queue
 from gpu.modal_workers.calibration_receipts import reconcile_receipts
 from gpu.modal_workers.calibration_state import Shard
@@ -167,14 +167,19 @@ def tail_journal(  # noqa: PLR0913, PLR0917 - cross-origin journal binding
 
 class _LazyEngine:
     def __init__(
-        self, factory: Callable[[], AbstractContextManager[NativeEngine]], stack: ExitStack
+        self,
+        factory: Callable[[], AbstractContextManager[NativeEngine]],
+        stack: ExitStack,
+        deadline: float,
     ) -> None:
         self.factory, self.stack = factory, stack
         self.engine: WaveEngine | None = None
+        self.deadline = deadline
 
     def enqueue(self, batch: list[Request]) -> list[tuple[str, str]]:
         if self.engine is None:
             self.engine = self.stack.enter_context(self.factory())
+        check_time(self.deadline)
         return self.engine.enqueue(batch)
 
     def next_completions(self, deadline: float, progress: Callable[[], None]) -> list[Completion]:
@@ -240,7 +245,8 @@ def run_tail_shard(  # noqa: PLR0913 - exact bounded controller interface
     require(plan.name == RECEIPT, "Expected continuation receipt.")
     auth = pinned(plan.with_name("authority.json"), str(authority_pin))
     digest = auth["plan_sha256"]
-    queue = load_queue(Path(queue_path).resolve(strict=True))
+    supplied = Path(queue_path)
+    queue = load_queue(supplied.parent.resolve(strict=True) / supplied.name)
     root, prior, assets = (
         Path(p).resolve(strict=True) for p in (output_root, prior_capture_root, assets_path)
     )
@@ -275,7 +281,7 @@ def run_tail_shard(  # noqa: PLR0913 - exact bounded controller interface
                 "prior_invocations": sorted(prior_runs),
                 "accepted_this_invocation": 0,
             }
-        engine = _LazyEngine(lambda: open_engine(Path(weights_path), assets), stack)
+        engine = _LazyEngine(lambda: open_engine(Path(weights_path), assets), stack, deadline)
         return _invoke(
             journal, source, engine, deadline=deadline, interrupt_after=None, commit=commit
         )
