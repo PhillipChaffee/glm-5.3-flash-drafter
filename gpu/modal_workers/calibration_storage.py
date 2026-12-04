@@ -48,6 +48,7 @@ class _ShardSpace:
     root: Path
     used: int
     peak: int
+    limit: int
     finals: set[Path] = field(default_factory=set)
     reserve_used: bool = False
 
@@ -57,10 +58,10 @@ class _ShardSpace:
         )
 
     def check(self, size: int, reserve: int) -> None:
-        if self.used + size + reserve >= MAX_SHARD_BYTES:
+        if self.used + size + reserve >= self.limit:
             msg = (
                 f"Shard has {self.used} logical bytes; write needs {size} and "
-                f"{reserve} reserved below {MAX_SHARD_BYTES}."
+                f"{reserve} reserved below {self.limit}."
             )
             raise StorageLimitError(msg)
 
@@ -69,10 +70,10 @@ _CURRENT: ContextVar[_ShardSpace | None] = ContextVar("calibration_shard_space",
 
 
 @contextmanager
-def bound_shard_writes(root: Path) -> Iterator[None]:
-    """Scope accounting to the current exclusive writer, including writes made by its journal."""
+def bound_shard_writes(root: Path, *, limit: int = MAX_SHARD_BYTES) -> Iterator[None]:
+    """Scope accounting to one writer's byte cap; the fixed pilot retains its 16 GiB cap."""
     used = logical_bytes(root)
-    token = _CURRENT.set(_ShardSpace(root, used, used))
+    token = _CURRENT.set(_ShardSpace(root, used, used, limit))
     try:
         yield
     finally:
@@ -118,7 +119,7 @@ def lanes_with_terminal_space(wanted: int, *, outstanding: bool) -> int:
         raise RuntimeError(msg)
     current = len(space.finals)
     for count in range(wanted, 0, -1):
-        if space.used + space.reserve(current + count) < MAX_SHARD_BYTES:
+        if space.used + space.reserve(current + count) < space.limit:
             return count
     if not outstanding:
         space.check(0, space.reserve(1))
@@ -144,7 +145,7 @@ def json_write(path: Path, size: int) -> Iterator[None]:
         if size > _FINAL_SLOT or path not in space.finals:
             msg = "Final exceeds its pre-enqueue reservation or no lane claimed it."
             raise ValueError(msg)
-        space.reserve_used |= space.used + size + reserve >= MAX_SHARD_BYTES
+        space.reserve_used |= space.used + size + reserve >= space.limit
     if path.name in _CLOSING_EVENTS:
         reserve = HOST_RESERVE_BYTES + lanes * _FINAL_SLOT
     space.check(size, reserve)
