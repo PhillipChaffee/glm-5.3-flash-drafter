@@ -5,20 +5,34 @@ from __future__ import annotations
 import math
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from gpu.modal_workers.calibration_capture import _Family, _Run
-from gpu.modal_workers.calibration_contract import Json, capture_recipe, file_sha, put_json, require
+from gpu.modal_workers.calibration_contract import (
+    Json,
+    capture_recipe,
+    file_sha,
+    put_json,
+    read_json,
+    require,
+)
 from gpu.modal_workers.calibration_engine import NativeEngine, open_engine
 from gpu.modal_workers.calibration_journal import CaptureDeadlineError, check_time, turn_path
 from gpu.modal_workers.calibration_receipts import publications
 from gpu.modal_workers.calibration_storage import (
     StorageLimitError,
     bound_shard_writes,
+    final_used_reserve,
     observed_peak_shard_bytes,
+)
+from gpu.modal_workers.fixed_clock_core import (
+    CorePause,
+    generation_deadline,
+    remaining_seconds,
+    settlement_deadline,
 )
 from gpu.modal_workers.fixed_clock_inputs import FixedClockSource, load_fixed_clock_source
 from gpu.modal_workers.fixed_clock_journal import (
@@ -65,7 +79,7 @@ class _Worker:
                     state.state in ("pending", "held", "rejected"), "Unconfirmed family frontier."
                 )
 
-    def _has_unconfirmed_frontier(self) -> bool:
+    def _has_unconfirmed_frontier(self, aborting: set[str]) -> bool:
         for family in self.families.values():
             depth = len(family.ancestors)
             if depth == len(family.turns):
@@ -74,11 +88,15 @@ class _Worker:
             if not turn_path(self.shard.root, self.shard.queue, turn).exists():
                 continue
             state = self.shard.inspect(family.turns[: depth + 1], family.ancestors)
+            if state.state == "enqueued" and turn.turn_id in aborting:
+                continue
             if state.state not in ("rejected", "held", "budget_cutoff", "storage_cutoff"):
                 return True
         return False
 
-    def _collect(self, run: _Run, stack: ExitStack, weights: Path, assets: Path) -> str:
+    def _collect(
+        self, run: _Run, stack: ExitStack, weights: Path, assets: Path, window_end: float
+    ) -> tuple[str, CorePause | None]:
         target = self.source.new_position_target
         try:
             self._prepare(run)
@@ -89,34 +107,98 @@ class _Worker:
                     self.engine = stack.enter_context(open_engine(weights, assets))
                 run.engine_progress = self.engine.progress
                 run.progress("engine_ready")
-                self._drain(run, self.engine)
+                check_time(run.deadline)
+                self.engine.begin_fixed_clock_window(run.deadline)
+                run.drain(self.families, target, self.engine)
         except (CaptureDeadlineError, StorageLimitError) as exc:
-            # Only a collector clock or byte bound can close live lanes. A transport timeout cannot.
-            run._cutoffs(exc)  # noqa: SLF001 - native enqueue-bound cutoff receipts
-            return "deadline" if isinstance(exc, CaptureDeadlineError) else "storage_limit"
+            return self._settle(run, exc, settlement_deadline(time.monotonic(), window_end))
         positions = sum(f.balance().retained_positions for f in self.families.values())
-        return "family_boundary" if positions >= target else "complete"
+        return ("family_boundary" if positions >= target else "complete"), None
 
-    def _drain(self, run: _Run, engine: NativeEngine) -> None:
+    def _settle(
+        self, run: _Run, exc: CaptureDeadlineError | StorageLimitError, deadline: float
+    ) -> tuple[str, CorePause | None]:
+        reason = "storage_limit" if isinstance(exc, StorageLimitError) else "deadline"
+        if reason == "storage_limit":
+            run.stop_storage(str(exc))
+        if not run.outstanding:
+            require(not self._has_unconfirmed_frontier(set()), "Unconfirmed submission.")
+            return reason, None
+        if self.engine is None:
+            msg = "Outstanding requests without an engine."
+            raise ValueError(msg)
+        remaining_seconds(deadline)
+        pending = {
+            lane.internal_id: e for e, lane in run.outstanding.items() if e not in run.delivered
+        }
+        results = self.engine.freeze_fixed_clock_window(pending, deadline)
+        returned = {r.request_id for r in results}
+        require(
+            len(results) == len(returned)
+            and all(r.finish in ("stop", "length") for r in results)
+            and returned <= set(pending.values()),
+            "Unconfirmed or duplicate frozen final.",
+        )
+        if results:
+            run.record_finals(results)
+        if final_used_reserve():
+            reason = "storage_limit"
+            run.stop_storage("Returned final evidence used the reserved journal space.")
         try:
-            run.drain(self.families, self.source.new_position_target, engine)
-        except (CaptureDeadlineError, StorageLimitError):
-            live = [
-                lane.internal_id
-                for lane in run.outstanding.values()
-                if not (lane.request.path / "final.json").exists()
-            ]
-            engine.abort_live(live)
-            raise
-        except BaseException:
-            engine.abort([lane.internal_id for lane in run.outstanding.values()])
-            raise
+            run.finish_delivered(self.engine, deadline, closing_storage=reason == "storage_limit")
+        except StorageLimitError as err:
+            run.stop_storage(str(err))
+            run.record_storage_blocked_finals()
+            self.commit()
+            msg = "Unconfirmed final feature bytes at the storage limit."
+            raise ValueError(msg) from err
+        unresolved = {i: e for i, e in pending.items() if e not in returned}
+        require(set(run.outstanding) == set(unresolved.values()), "Missing original final.")
+        aborting = {lane.request.turn.turn_id for lane in run.outstanding.values()}
+        require(not self._has_unconfirmed_frontier(aborting), "Unconfirmed submission or final.")
+        pause = self.engine.abort_frozen_window(unresolved, deadline)
+        require(pause.aborted == unresolved, "Unconfirmed or duplicate pause disposition.")
+        self._record_core_aborts(run, pause, reason, deadline)
+        return reason, pause
 
-    def _window(self, stack: ExitStack, weights: Path, assets: Path) -> str:
+    def _record_core_aborts(
+        self, run: _Run, pause: CorePause, reason: str, deadline: float
+    ) -> None:
+        receipts = []
+        for internal, external in pause.aborted.items():
+            remaining_seconds(deadline)
+            path = run.outstanding[external].request.path
+            ack = read_json(path / "enqueued.json")
+            require(
+                (ack["internal_id"], ack["external_id"]) == (internal, external),
+                "Wrong aborted enqueue.",
+            )
+            receipts.append(
+                (
+                    path / "cutoff.json",
+                    {
+                        "reason": reason,
+                        "time_ns": time.time_ns(),
+                        "enqueue_sha256": file_sha(path / "enqueued.json"),
+                        "core_finish_reason": "abort",
+                        "pause_call_id": pause.call_id,
+                        "internal_id": internal,
+                        "external_id": external,
+                    },
+                )
+            )
+        for destination, receipt in receipts:
+            remaining_seconds(deadline)
+            put_json(destination, receipt)
+        self.commit()
+        remaining_seconds(deadline)
+
+    def _window(self, stack: ExitStack, weights: Path, assets: Path) -> tuple[str, bool]:
         verify_window_chain(self.shard, self.windows)
         invocation = self.directory / "invocations" / str(uuid4())
         started = time.monotonic()
-        deadline = min(self.deadline, started + self.source.window_seconds)
+        window_end = min(self.deadline, started + self.source.window_seconds)
+        deadline = generation_deadline(started, window_end)
         start = {
             **self.shard.owner,
             "invocation_id": invocation.name,
@@ -125,7 +207,8 @@ class _Worker:
             "prior_committed_events": publications(self.directory, self.shard.queue).all,
             "start_time_ns": time.time_ns(),
             "start_monotonic": started,
-            "deadline_monotonic": deadline,
+            "deadline_monotonic": window_end,
+            "generation_deadline_monotonic": deadline,
             "worker_deadline_monotonic": self.deadline,
             "interrupt_after": None,
         }
@@ -140,9 +223,16 @@ class _Worker:
             None,
             external_ids=self.external_ids,
             internal_ids=self.internal_ids,
+            fixed_clock=True,
         )
         try:
-            status = self._collect(run, stack, weights, assets)
+            status, pause = self._collect(run, stack, weights, assets, window_end)
+            settled_at = time.monotonic()
+            if pause is not None:
+                require(
+                    settled_at < pause.deadline <= window_end,
+                    "Settlement exceeded the fixed-clock window.",
+                )
             events = publications(self.directory, self.shard.queue)
             new = events.generated.get(invocation.name, [])
             end = {
@@ -151,6 +241,7 @@ class _Worker:
                 "durable_end": True,
                 "end_time_ns": time.time_ns(),
                 "end_monotonic": time.monotonic(),
+                "settled_monotonic": settled_at,
                 "accepted_events": new,
                 "recovered_events": [],
                 "observed_committed_events": events.all,
@@ -159,6 +250,7 @@ class _Worker:
                 "observed_peak_spool_bytes": run.peak_spool_bytes,
                 "observed_peak_shard_bytes": observed_peak_shard_bytes(),
                 "turns_sha256": journal_sha256(self.directory / "turns"),
+                "core_pause": asdict(pause) if pause is not None else None,
             }
             put_json(invocation / "end.json", end)
             self.commit()
@@ -172,20 +264,15 @@ class _Worker:
         self.windows.append(
             {"invocation_id": invocation.name, "end_sha256": file_sha(invocation / "end.json")}
         )
-        if status in ("deadline", "storage_limit"):
-            require(
-                not self._has_unconfirmed_frontier(),
-                "Unconfirmed submission or missing final feature bytes.",
-            )
-        return status
+        return status, window_end == self.deadline
 
     def run(self, weights: Path, assets: Path) -> Json:
         status, detail = "deadline", None
         try:
             with ExitStack() as stack:
                 while time.monotonic() < self.deadline:
-                    status = self._window(stack, weights, assets)
-                    if status != "deadline":
+                    status, last_window = self._window(stack, weights, assets)
+                    if status != "deadline" or last_window:
                         break
         except Exception as exc:  # noqa: BLE001 - no retry after an unconfirmed writer/engine
             status, detail = "reconcile", f"{type(exc).__name__}: {exc}"

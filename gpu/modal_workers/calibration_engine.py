@@ -36,6 +36,7 @@ from gpu.modal_workers.calibration_contract import (
 )
 from gpu.modal_workers.calibration_journal import CaptureDeadlineError, check_time
 from gpu.modal_workers.calibration_logprobs import compact_logprobs
+from gpu.modal_workers.fixed_clock_core import CorePause, FixedClockCore
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -164,6 +165,8 @@ class NativeEngine:
         """Bind to a single engine instance and its private connector spool."""
         self.llm = llm
         self.spool = spool
+        self.clock_core: FixedClockCore | None = None
+        self.deferred_finals: list[Any] = []
 
     def enqueue(self, batch: list[Request]) -> list[tuple[str, str]]:
         """Return the live internal/external request-ID pair for each submitted prompt."""
@@ -185,11 +188,14 @@ class NativeEngine:
         engine = self.llm.llm_engine
         while engine.has_unfinished_requests():
             check_time(deadline)
-            outputs = engine.step()
+            outputs = self.clock_core.step(deadline) if self.clock_core else engine.step()
             if outputs:
                 try:
                     return [self._completion(output, deadline) for output in outputs]
                 except CaptureDeadlineError as exc:
+                    if self.clock_core:
+                        self.deferred_finals = outputs
+                        raise
                     # vLLM already returned finals. These aren't live requests at a clock cutoff.
                     msg = "Finished engine result has unconfirmed connector bytes at the deadline."
                     raise RuntimeError(msg) from exc
@@ -242,15 +248,37 @@ class NativeEngine:
         if ids:
             self.llm.llm_engine.abort_request(ids, internal=True)
 
-    def abort_live(self, internal: list[str]) -> None:
-        """Confirm that every clock-cutoff request was still live and has left the engine."""
-        states = self.llm.llm_engine.output_processor.request_states
-        require(set(internal) <= states.keys(), "Unknown live request at the window cutoff.")
-        self.abort(internal)
+    def begin_fixed_clock_window(self, deadline: float) -> None:
+        """Bind a supported core before first enqueue, or resume its verified pause."""
+        if self.clock_core is None:
+            self.clock_core = FixedClockCore(self.llm.llm_engine)
+        self.clock_core.resume(deadline)
+
+    def freeze_fixed_clock_window(
+        self, expected: dict[str, str], deadline: float
+    ) -> list[Completion]:
+        """Return completed replies with the producer frozen, including deferred spools."""
+        if self.clock_core is None:
+            msg = "Unbound fixed-clock engine."
+            raise ValueError(msg)
+        deferred = {out.request_id for out in self.deferred_finals}
         require(
-            set(internal).isdisjoint(self.llm.llm_engine.output_processor.request_states),
-            "Unconfirmed engine abort at the window cutoff.",
+            len(deferred) == len(self.deferred_finals) and deferred <= set(expected.values()),
+            "Duplicate or foreign deferred final.",
         )
+        outputs = self.clock_core.freeze(
+            {i: e for i, e in expected.items() if e not in deferred}, deadline
+        )
+        results = [self._completion(out, deadline) for out in [*self.deferred_finals, *outputs]]
+        self.deferred_finals.clear()
+        return results
+
+    def abort_frozen_window(self, expected: dict[str, str], deadline: float) -> CorePause:
+        """Return exact core ABORT identities after all pre-freeze finals have been retained."""
+        if self.clock_core is None:
+            msg = "Unbound fixed-clock engine."
+            raise ValueError(msg)
+        return self.clock_core.abort_frozen(expected, deadline)
 
     def progress(self) -> Json:
         """Snapshot actual decoded token counts and spool bytes without waiting on a writer."""

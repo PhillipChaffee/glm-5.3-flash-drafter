@@ -21,6 +21,7 @@ from gpu.modal_workers.calibration_readback import VerifiedShards, family_states
 from gpu.modal_workers.calibration_receipts import reconcile_receipts
 from gpu.modal_workers.calibration_state import Shard, TurnState
 from gpu.modal_workers.calibration_storage import HOST_RESERVE_BYTES, logical_bytes
+from gpu.modal_workers.fixed_clock_core import PROTOCOL, generation_deadline, settlement_deadline
 from gpu.modal_workers.fixed_clock_inputs import (
     PRIOR_MANIFEST,
     FixedClockSource,
@@ -75,6 +76,7 @@ def open_fixed_clock_shard(
     entries(root, {"calibration-run.json", *TRAIN_SHARDS})
     owner = {
         **shard_owner(root, source.queue),
+        "cutoff_protocol": PROTOCOL,
         "prior_manifest_sha256": PRIOR_MANIFEST,
         "prior_positions": source.prior_positions,
         "target_positions": SHARD_TARGET,
@@ -129,11 +131,34 @@ def _check_window_clock(end: Json, preceding: Json | None) -> None:
     )
     require(
         cutoff == min(hard, started + end["window_seconds"])
+        and end["generation_deadline_monotonic"] == generation_deadline(started, cutoff)
         and hard <= started + end["function_limit_seconds"]
         and end["end_monotonic"] >= started
-        and (end["status"] != "deadline" or end["end_monotonic"] >= cutoff),
+        and (
+            end["status"] != "deadline"
+            or end["end_monotonic"] >= end["generation_deadline_monotonic"]
+        ),
         "Unconfirmed fixed-clock window duration.",
     )
+    pause = end["core_pause"]
+    if pause is not None:
+        require(
+            end["status"] in ("deadline", "storage_limit")
+            and started
+            <= pause["started_at"]
+            <= pause["frozen_at"]
+            <= pause["acknowledged_at"]
+            <= end["settled_monotonic"]
+            < pause["deadline"]
+            <= settlement_deadline(pause["started_at"], cutoff)
+            and pause["freeze_call_id"] != pause["call_id"]
+            and end["settled_monotonic"] <= end["end_monotonic"]
+            and (
+                end["status"] != "deadline"
+                or pause["frozen_at"] >= end["generation_deadline_monotonic"]
+            ),
+            "Core pause exceeded the fixed-clock window.",
+        )
     if preceding:
         require(
             preceding["status"] == "deadline"
@@ -163,6 +188,33 @@ def _reopen(shard: FixedClockShard, runs: dict[str, Json], stop: str) -> Verifie
         "Repeated warm engine request ID across windows.",
     )
     return verified
+
+
+def _verify_core_cutoffs(verified: VerifiedShards) -> None:
+    observed: dict[str, dict[str, str]] = {i: {} for i in verified.runs}
+    for row in verified.order:
+        for attempt in row["attempts"]:
+            if attempt["state"] not in ("budget_cutoff", "storage_cutoff"):
+                continue
+            uid = attempt["invocation_id"]
+            end = verified.runs[uid]
+            cutoff, pause = attempt["cutoff"], end["core_pause"]
+            require(
+                pause is not None
+                and cutoff["reason"] == end["status"]
+                and cutoff["pause_call_id"] == pause["call_id"]
+                and cutoff["core_finish_reason"] == "abort"
+                and cutoff["internal_id"] == attempt["internal_id"]
+                and cutoff["external_id"] == attempt["external_id"],
+                "Cutoff lacks its acknowledged enqueue and core ABORT.",
+            )
+            observed[uid][attempt["internal_id"]] = attempt["external_id"]
+    for uid, end in verified.runs.items():
+        pause = end["core_pause"]
+        require(
+            observed[uid] == (pause["aborted"] if pause else {}),
+            "Lost or extra core ABORT receipt.",
+        )
 
 
 def read_fixed_clock_shard(
@@ -211,6 +263,7 @@ def read_fixed_clock_shard(
         }
     runs = verify_window_chain(shard, end["windows"])
     verified = _reopen(shard, runs, end["status"])
+    _verify_core_cutoffs(verified)
     states = Counter(row["state"] for row in verified.order)
     settled = {
         "committed",

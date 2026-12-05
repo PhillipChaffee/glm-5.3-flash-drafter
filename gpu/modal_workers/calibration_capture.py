@@ -135,6 +135,8 @@ class _Run:
     internal_ids: set[str] = field(default_factory=set)
     engine_progress: Callable[[], Json] = dict
     peak_spool_bytes: int = 0
+    delivered: dict[str, Completion] = field(default_factory=dict)
+    fixed_clock: bool = False
 
     def progress(self, event: str = "decoding") -> None:
         now = time.monotonic()
@@ -187,12 +189,12 @@ class _Run:
         validate_reply(final, ack, {"prompt_token_ids": request.prompt.ids})
         put_json(path / "final.json", final)
 
-    def _persist(self, request: Request, result: Completion) -> TurnState:
+    def _persist(self, request: Request, result: Completion, deadline: float) -> TurnState:
         path = request.path
         expected = source_intent(request.turn, request.prompt, self.shard.owner)
         if result.finish == "stop" and result.connector is not None:
             inspect_attempt(self.shard.root, path, request.turn, expected)
-            copy_connector(result.connector, path, self.deadline)
+            copy_connector(result.connector, path, deadline)
         attempt = inspect_attempt(self.shard.root, path, request.turn, expected)
         if attempt.state == "recoverable":
             attempt = admit(self.shard.root, attempt, self.commit, self.invocation.name)
@@ -207,7 +209,12 @@ class _Run:
         pairs = engine.enqueue(requests)
         try:
             self._ack(families, requests, pairs)
-        except BaseException:
+        except BaseException as exc:
+            if self.fixed_clock:
+                if not isinstance(exc, Exception):
+                    raise
+                msg = f"Unconfirmed enqueue acknowledgement: {exc}"
+                raise RuntimeError(msg) from exc
             engine.abort([i for i, _ in pairs])
             raise
 
@@ -225,14 +232,20 @@ class _Run:
                     request.path / "cutoff.json",
                     {"reason": reason, "time_ns": time.time_ns(), "enqueue_sha256": file_sha(ack)},
                 )
-            elif reason == "storage_limit" and final.exists():
+        if reason == "storage_limit":
+            self.record_storage_blocked_finals()
+        self.commit()
+
+    def record_storage_blocked_finals(self) -> None:
+        """Retain original stopped-result evidence even when its connector cannot fit."""
+        for lane in self.outstanding.values():
+            path = lane.request.path
+            final = path / "final.json"
+            if final.exists() and not (path / "connector.safetensors").exists():
                 end = read_json(final)
-                if (
-                    end["finish_reason"] == "stop"
-                    and not (request.path / "connector.safetensors").exists()
-                ):
+                if end["finish_reason"] == "stop":
                     put_json(
-                        request.path / "storage.json",
+                        path / "storage.json",
                         {
                             "final_sha256": file_sha(final),
                             "connector_bytes": end["stored_bytes"],
@@ -240,7 +253,6 @@ class _Run:
                             "detail": "Mounted shard storage stop.",
                         },
                     )
-        self.commit()
 
     def stop_storage(self, detail: str) -> None:
         path = self.shard.root / self.shard.queue.name / "storage-stop.json"
@@ -257,15 +269,21 @@ class _Run:
             self.commit()
 
     def _finish(
-        self, family: _Family, request: Request, result: Completion, engine: NativeEngine
+        self,
+        family: _Family,
+        request: Request,
+        result: Completion,
+        engine: NativeEngine,
+        deadline: float,
     ) -> None:
-        family.current = state = self._persist(request, result)
+        family.current = state = self._persist(request, result, deadline)
         if state.state == "committed":
             family.ancestors.append(state.ancestor())
             self.accepted += 1
         if result.connector is not None:
             engine.cleanup(result.connector)
         del self.outstanding[result.request_id]
+        del self.delivered[result.request_id]
         self.progress(state.state)
 
     def _ack(
@@ -311,23 +329,39 @@ class _Run:
         self.peak_spool_bytes = max(
             self.peak_spool_bytes, self.engine_progress().get("spool_bytes", 0)
         )
+        self.record_finals(results)
+        return self.finish_delivered(engine, self.deadline)
+
+    def record_finals(self, results: list[Completion]) -> None:
+        """Retain the delivered spool references until their terminal records are durable."""
         external = {r.request_id for r in results}
         require(
-            len(external) == len(results) and bool(results) and external <= self.outstanding.keys(),
+            len(external) == len(results)
+            and bool(results)
+            and external <= self.outstanding.keys()
+            and external.isdisjoint(self.delivered),
             "Unknown or repeated final delivery.",
         )
+        self.delivered.update((r.request_id, r) for r in results)
         # Materialize every returned final before any tensor copy, cleanup or bounded stop.
         for result in results:
             self._record_final(self.outstanding[result.request_id].request, result)
         self.commit()
-        if final_used_reserve():
+
+    def finish_delivered(
+        self, engine: NativeEngine, deadline: float, *, closing_storage: bool = False
+    ) -> list[_Family]:
+        """Persist already returned results within the copy deadline; this submits no work."""
+        if final_used_reserve() and (
+            not closing_storage or any(r.finish == "stop" for r in self.delivered.values())
+        ):
             msg = "Returned final evidence used the reserved journal space."
             raise StorageLimitError(msg)
         finished = []
-        for result in results:
-            check_time(self.deadline)
+        for result in list(self.delivered.values()):
+            check_time(deadline)
             lane = self.outstanding[result.request_id]
-            self._finish(lane.family, lane.request, result, engine)
+            self._finish(lane.family, lane.request, result, engine, deadline)
             finished.append(lane.family)
         return finished
 
