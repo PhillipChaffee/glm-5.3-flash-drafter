@@ -52,11 +52,15 @@ _EVENTS = {
 }
 
 
+class CaptureDeadlineError(TimeoutError):
+    """The collector reached its own monotonic cutoff, rather than an I/O or engine timeout."""
+
+
 def check_time(deadline: float) -> None:
     """Stop starting or copying work past the controller's monotonic deadline."""
     if time.monotonic() >= deadline:
         msg = "Calibration deadline reached."
-        raise TimeoutError(msg)
+        raise CaptureDeadlineError(msg)
 
 
 def shard_owner(root: Path, queue: Queue) -> Json:

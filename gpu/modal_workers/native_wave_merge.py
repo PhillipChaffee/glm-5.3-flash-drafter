@@ -78,31 +78,25 @@ def _pilot_files(run: WaveRun, shards: list[WaveShard]) -> Iterator[_Origin]:
             yield from _segment_files(kind, root, segment, run.pilot_queues)
 
 
-def _wave_files(root: Path, owner: Json, verified: VerifiedShards) -> Iterator[_Origin]:
+def wave_native_files(root: Path, owner: Json, verified: VerifiedShards) -> Iterator[NativeFile]:
+    """Bind reopened wave records to their original generator and publication receipts."""
     directory = root / owner["shard"]
     for record in verified.records:
         path = root / record.file
         intent = read_json(path.with_name("intent.json"))
         marker = path.with_name("accepted.json")
         publisher = read_json(marker)["accepted_by_invocation"]
-        yield _Origin(
-            "wave",
-            root,
-            NativeFile(
-                owner,
-                None,
-                file_sha(marker),
-                tuple(intent["parent_markers"]),
-                intent["source_revision"],
-                intent["source_row"],
-                intent["user_ordinal"],
-                record,
-                publisher,
-                {
-                    i: _invocation_receipts(directory, i)
-                    for i in {publisher, intent["invocation_id"]}
-                },
-            ),
+        yield NativeFile(
+            owner,
+            None,
+            file_sha(marker),
+            tuple(intent["parent_markers"]),
+            intent["source_revision"],
+            intent["source_row"],
+            intent["user_ordinal"],
+            record,
+            publisher,
+            {i: _invocation_receipts(directory, i) for i in {publisher, intent["invocation_id"]}},
         )
 
 
@@ -124,7 +118,10 @@ def _collect(
             "Duplicate invocation across wave or pilot roots.",
         )
         invocations.update(journal.verified.runs)
-        origins.extend(_wave_files(root, opened.owner, journal.verified))
+        origins.extend(
+            _Origin("wave", root, ref)
+            for ref in wave_native_files(root, opened.owner, journal.verified)
+        )
         pilot = sum(f.balance.retained_positions for f in source.families)
         fresh = journal.verified.counts["fresh_positions"]
         summaries[source.name] = {

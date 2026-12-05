@@ -34,7 +34,7 @@ from gpu.modal_workers.calibration_contract import (
     sampling_settings,
     sha,
 )
-from gpu.modal_workers.calibration_journal import check_time
+from gpu.modal_workers.calibration_journal import CaptureDeadlineError, check_time
 from gpu.modal_workers.calibration_logprobs import compact_logprobs
 
 if TYPE_CHECKING:
@@ -186,9 +186,14 @@ class NativeEngine:
         while engine.has_unfinished_requests():
             check_time(deadline)
             outputs = engine.step()
-            progress()
             if outputs:
-                return [self._completion(output, deadline) for output in outputs]
+                try:
+                    return [self._completion(output, deadline) for output in outputs]
+                except CaptureDeadlineError as exc:
+                    # vLLM already returned finals. These aren't live requests at a clock cutoff.
+                    msg = "Finished engine result has unconfirmed connector bytes at the deadline."
+                    raise RuntimeError(msg) from exc
+            progress()
         msg = "Engine drained without all enqueued results."
         raise RuntimeError(msg)
 
@@ -236,6 +241,16 @@ class NativeEngine:
         ids = [i for i in internal if i in live]
         if ids:
             self.llm.llm_engine.abort_request(ids, internal=True)
+
+    def abort_live(self, internal: list[str]) -> None:
+        """Confirm that every clock-cutoff request was still live and has left the engine."""
+        states = self.llm.llm_engine.output_processor.request_states
+        require(set(internal) <= states.keys(), "Unknown live request at the window cutoff.")
+        self.abort(internal)
+        require(
+            set(internal).isdisjoint(self.llm.llm_engine.output_processor.request_states),
+            "Unconfirmed engine abort at the window cutoff.",
+        )
 
     def progress(self) -> Json:
         """Snapshot actual decoded token counts and spool bytes without waiting on a writer."""

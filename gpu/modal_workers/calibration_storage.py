@@ -160,6 +160,8 @@ def json_write(path: Path, size: int) -> Iterator[None]:
         space.peak = max(space.peak, space.used + size)
         space.used += size - old
         space.finals.discard(path)
+        if path.name == "cutoff.json":
+            space.finals.discard(path.with_name("final.json"))
 
 
 @contextmanager

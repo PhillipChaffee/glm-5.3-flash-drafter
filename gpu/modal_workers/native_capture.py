@@ -233,25 +233,39 @@ def seal_native_capture(
     from the exact recipe used. A sealed root cannot be overwritten.
     """
     root = root_dir.resolve(strict=True)
-    _check_sha256(capture_recipe_sha256, "capture_recipe_sha256")
-    ordered = tuple(sorted(records, key=lambda r: r.record_id))
-    _validate_records(ordered)
-    for record in ordered:
+    retained = tuple(records)
+    body = _native_manifest_body(retained, capture_recipe_sha256)
+    for record in retained:
         with _root_file(root, record.file).open("rb") as source:
             _check_file_sha256(source, record)
-    body = {
-        "format": _FORMAT,
-        "contract": _CONTRACT,
-        "capture_recipe_sha256": capture_recipe_sha256,
-        "records": [asdict(r) for r in ordered],
-    }
-    digest = _manifest_digest(body)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root) as staged:
+        digest = _manifest_digest(body)
         json.dump({**body, "manifest_sha256": digest}, staged, indent=2, sort_keys=True)
         staged.write("\n")
         staged.flush()
         os.link(staged.name, root / NATIVE_CAPTURE_MANIFEST)
     return digest
+
+
+def _native_manifest_body(
+    records: Iterable[NativeCaptureRecord], capture_recipe_sha256: str
+) -> dict[str, Any]:
+    _check_sha256(capture_recipe_sha256, "capture_recipe_sha256")
+    ordered = tuple(sorted(records, key=lambda r: r.record_id))
+    _validate_records(ordered)
+    return {
+        "format": _FORMAT,
+        "contract": _CONTRACT,
+        "capture_recipe_sha256": capture_recipe_sha256,
+        "records": [asdict(r) for r in ordered],
+    }
+
+
+def native_manifest_sha256(
+    records: Iterable[NativeCaptureRecord], capture_recipe_sha256: str
+) -> str:
+    """Return the canonical seal digest without publishing a partial manifest."""
+    return _manifest_digest(_native_manifest_body(records, capture_recipe_sha256))
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -374,17 +388,7 @@ class NativeCaptureReader:
             message = f"Invalid global native capture sample index {index!r}."
             raise IndexError(message)
         record = self._records[index]
-        token_ids, hidden_states = _read_tensors(self._root, record)
-        return NativeCaptureSample(
-            sample_index=index,
-            record_id=record.record_id,
-            family=record.family,
-            split=record.split,
-            domain=record.domain,
-            token_ids=token_ids,
-            loss_mask=build_current_turn_loss_mask(record.prompt_len, record.output_len),
-            hidden_states=hidden_states,
-        )
+        return read_native_sample(self._root, record, index)
 
     def iter_split(
         self, split: str, start_index: int = 0
@@ -403,3 +407,18 @@ class NativeCaptureReader:
     def close(self) -> None:
         """Close the reader; tensors already returned retain their own backing storage."""
         self._closed = True
+
+
+def read_native_sample(root: Path, record: NativeCaptureRecord, index: int) -> NativeCaptureSample:
+    """Reopen one record with the trainer's original row alignment and current-reply mask."""
+    token_ids, hidden_states = _read_tensors(root, record)
+    return NativeCaptureSample(
+        sample_index=index,
+        record_id=record.record_id,
+        family=record.family,
+        split=record.split,
+        domain=record.domain,
+        token_ids=token_ids,
+        loss_mask=build_current_turn_loss_mask(record.prompt_len, record.output_len),
+        hidden_states=hidden_states,
+    )

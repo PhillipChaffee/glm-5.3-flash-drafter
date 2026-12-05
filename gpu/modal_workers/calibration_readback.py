@@ -21,7 +21,7 @@ from gpu.modal_workers.calibration_contract import (
     require,
 )
 from gpu.modal_workers.calibration_history import Renderer
-from gpu.modal_workers.calibration_journal import entries, shard_owner, turn_path, verify_tensor
+from gpu.modal_workers.calibration_journal import entries, shard_owner, turn_path
 from gpu.modal_workers.calibration_queue import Queue, load_queue
 from gpu.modal_workers.calibration_receipts import reconcile_receipts
 from gpu.modal_workers.calibration_state import Shard, TurnState
@@ -29,6 +29,7 @@ from gpu.modal_workers.calibration_storage import HOST_RESERVE_BYTES, MAX_SHARD_
 from gpu.modal_workers.native_capture import (
     NATIVE_CAPTURE_MANIFEST,
     NativeCaptureReader,
+    read_native_sample,
     seal_native_capture,
 )
 
@@ -67,7 +68,10 @@ _COUNTS = (
 )
 
 
-def _family_states(shard: Shard, family: list[Turn]) -> list[TurnState]:
+def family_states(
+    shard: Shard, family: list[Turn], *, cutoff_ancestor: str = "awaiting_ancestor"
+) -> list[TurnState]:
+    """Replay the committed prefix and classify every descendant behind its first barrier."""
     ancestors: list[tuple[str, Json]] = []
     states = []
     barrier = ""
@@ -86,6 +90,8 @@ def _family_states(shard: Shard, family: list[Turn]) -> list[TurnState]:
                     "held": "held_ancestor",
                     "rejected": "rejected_ancestor",
                     "storage_blocked": "awaiting_ancestor",
+                    "budget_cutoff": cutoff_ancestor,
+                    "storage_cutoff": cutoff_ancestor,
                 }.get(state.state, "awaiting_ancestor")
         states.append(state)
     return states
@@ -180,7 +186,12 @@ class VerifiedShards:
             if record is None:
                 msg = "Acceptance without a native record."
                 raise ValueError(msg)
-            verify_tensor(shard.root, record)
+            sample = read_native_sample(shard.root, record, len(self.records))
+            require(
+                sample.token_ids[-1] == record.terminal_label
+                and sample.loss_mask == (0,) * record.prompt_len + (1,) * record.output_len,
+                "Reopened native terminal label or current reply mask differs.",
+            )
             self.records.append(record)
             counts["retained_replies"] += 1
             counts["fresh_positions"] += record.output_len
@@ -230,7 +241,7 @@ class VerifiedShards:
             )
             self.runs.update(invocations)
         for family in queue.families:
-            self.add_family(_family_states(shard, family), shard, counts)
+            self.add_family(family_states(shard, family), shard, counts)
         counts["downloaded_shard_bytes"] = logical_bytes(directory)
         counts["durable_storage_stops"] = int((directory / "storage-stop.json").exists())
         counts["observed_peak_shard_bytes"] = max(
