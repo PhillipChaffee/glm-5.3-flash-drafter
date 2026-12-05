@@ -1,6 +1,6 @@
 # Step 5: price of the ten-shard capture
 
-**Decision:** approve or decline up to **$2,522 of additional capture spend**, with a **$2,658 cumulative experiment ceiling**. The expected additional cost is **$1,643.07**. The operator approved preparing this estimate only. No production worker started, no money was reserved for the wave, and the current experiment ceiling is still $148.59.
+The operator [approved the ten-shard capture](../../artifacts/runs/glm53-batch001-fixed-clock-wave-01/operator-approval.json) with an additional limit of **$2,522** and a cumulative experiment ceiling of **$2,658**. The expected additional cost is **$1,643.07**. The approval covers capture only. The original pricing receipt records the state before approval.
 
 ## What the estimate buys
 
@@ -13,7 +13,9 @@ The [pilot](first-200-native-calibration.md) earned 513,103 unique reply positio
 | 2 through 9, each | 0 | 1,000,000 | 390 | 480 |
 | **Total** | **513,103** | **9,486,897** | **3,700** | **4,600** |
 
-The estimate divides all 513,103 positions by all 200 attempted families: **2,565.515 positions per family**. It rounds family counts up separately for each shard. The ten local pricing indexes preserve the original admission order and exclude the 200 pilot families. Validation and sealed test stay separate.
+Each family has one distinct source row in OpenPerfectBlend. The estimate is **3,900 training rows in total**: 200 already attempted and about 3,700 more. The full reserve has 4,800 training rows, 600 validation rows, and 600 sealed test rows. Follow-up replies do not add source rows.
+
+The estimate divides all 513,103 positions by all 200 attempted families: **2,565.515 positions per family**. It rounds family counts up separately for each shard. The ten local pricing indexes preserve the original admission order and exclude the 200 pilot families.
 
 ## Expected bill and proposed limits
 
@@ -36,6 +38,6 @@ The proposed policy uses collection windows of at most 80 minutes **inside** eac
 
 Only two shards supplied the measured yield. Applying each shard's yield to all ten gives examples of **$1,568 to $1,727** before the spending margin. These are sensitivity checks, not confidence limits. Repeated windows on warm workers and ten-way concurrent writes were not measured in the pilot.
 
-If approved, verify window rollover and budget stops offline, then check current rates, liabilities, and GPU availability before dispatch. The approval would cover **at most ten GPU calls**, with no automatic retries. Training and evaluation require a separate decision.
+Before dispatch, verify window rollover and budget stops offline. Then check current rates, liabilities, and GPU availability. The approval covers **at most ten GPU calls**, with no automatic retries. Training and evaluation require a separate decision.
 
 [Price and per-shard limits](first-10m-time-limited-estimate.json) · [Independent arithmetic and queue check](../../artifacts/runs/glm53-batch001-time-limited-wave-estimate/independent-check.json) · [Pilot result](first-200-native-calibration-result.json)

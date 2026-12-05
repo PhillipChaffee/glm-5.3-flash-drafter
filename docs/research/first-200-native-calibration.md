@@ -1,6 +1,6 @@
 # First 200 native capture families
 
-All 200 fixed training families reached the model. The [combined reader][combined] reopened 184 complete replies with 513,103 unique training positions. The pilot cost $87.16 in posted charges. Both workers stopped at their deadlines with 22 openings unfinished. The [recorded result][result] is partial. The separate [Step 5 estimate][timed-price] prices the time-limited capture and awaits launch approval.
+All 200 fixed training families reached the model. The [combined reader][combined] reopened 184 complete replies with 513,103 unique training positions. The pilot cost $87.16 in posted charges. Both workers stopped at their deadlines with 22 openings unfinished. The [recorded result][result] is partial. The operator separately approved the [time-limited capture][timed-price].
 
 ## First startup
 
