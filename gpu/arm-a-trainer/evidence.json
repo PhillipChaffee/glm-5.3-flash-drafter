@@ -1,0 +1,321 @@
+{
+  "qualified": {
+    "platform": "linux",
+    "machine": "x86_64",
+    "python": "3.12.1",
+    "installed_distributions": 231,
+    "torch_runtime": "2.14.0+cu130",
+    "inventory_sha256": "50afd583aadeac161926065f490d3862f3e8284bede1f9cd654e8f835403e02f",
+    "input_verified_sha256": "148ae3f15fc048257251cc868dea99526464779deca74650fd640b9eb2061bd4",
+    "original_setuptools": {
+      "version": "80.10.2",
+      "metadata_sha256": "dbcc9841388b7fb55c2190288fd683b183b0fb557f57a338d86553ef471d287d",
+      "advisory_groups": [
+        [
+          "PYSEC-2026-3447",
+          "GHSA-h35f-9h28-mq5c"
+        ],
+        [
+          "GHSA-xmj3-9gf7-h52w"
+        ]
+      ]
+    }
+  },
+  "lock_sha256": "068727fbbd6ef8769e95cbd18f511e8f04ed92cfaa6c326366a470f2d4cbdb7c",
+  "site_packages_sha256": "c5537f06ee5040595972f83e0235ddbc31aa8a5eeb572930db6b625cc5f02e09",
+  "audit": {
+    "utc_date": "2026-12-05",
+    "uv_version": "0.11.3",
+    "osv_scanner_version": "2.5.1",
+    "packages_scanned": 31,
+    "advisories": [],
+    "license_violations": {
+      "cuda-toolkit": [
+        "UNKNOWN"
+      ],
+      "jinja2": [
+        "non-standard"
+      ],
+      "numpy": [
+        "non-standard"
+      ],
+      "nvidia-cublas": [
+        "non-standard"
+      ],
+      "nvidia-cuda-cupti": [
+        "non-standard"
+      ],
+      "nvidia-cuda-nvrtc": [
+        "non-standard"
+      ],
+      "nvidia-cuda-runtime": [
+        "non-standard"
+      ],
+      "nvidia-cudnn-cu13": [
+        "non-standard"
+      ],
+      "nvidia-cufft": [
+        "non-standard"
+      ],
+      "nvidia-cufile": [
+        "non-standard"
+      ],
+      "nvidia-curand": [
+        "non-standard"
+      ],
+      "nvidia-cusolver": [
+        "non-standard"
+      ],
+      "nvidia-cusparse": [
+        "non-standard"
+      ],
+      "nvidia-cusparselt-cu13": [
+        "non-standard"
+      ],
+      "nvidia-nccl-cu13": [
+        "non-standard"
+      ],
+      "nvidia-nvjitlink": [
+        "non-standard"
+      ],
+      "nvidia-nvshmem-cu13": [
+        "non-standard"
+      ],
+      "safetensors": [
+        "non-standard"
+      ],
+      "sympy": [
+        "non-standard"
+      ],
+      "torch": [
+        "Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT AND Apache-2.0 WITH LLVM-exception"
+      ]
+    }
+  },
+  "packages": {
+    "cuda-bindings": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "b405723c0b27ad4591a768043e63def9e5de102775b482113e3f3ae90d5858d2",
+      "qualified_record_sha256": "230b9ea8be3dc61c91f4c9da8d7cd68adc66c6bdaca7078117e9fb63263bf313"
+    },
+    "cuda-pathfinder": {
+      "required_by": [
+        "cuda-bindings"
+      ],
+      "metadata_sha256": "4f33c04adb841415fff37b1bcf4515ff481d8d01224a3d95ecfd2cfaece98dce",
+      "qualified_record_sha256": "0c94312564d8b35923e0fccd1ca727cca4d5d93653264b6bd7d30cd102bef96c"
+    },
+    "cuda-toolkit": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "3e28bf0013ae8db8cf863ae392897248f4a1ff6c946fe966547fd4b6c44c0057",
+      "qualified_record_sha256": "04bf2d250e9229a7b80aca1efef1545d662534e39cedbefaf69103859e852768"
+    },
+    "filelock": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "2c065c60af9331d77ce8ba03ec443eea00a2b6d93cf69fc92f17fbf587cdbf9f",
+      "qualified_record_sha256": "ce86a7f3d2666d56884990a340192698355c41edd04d0d9d80c4deb46fb84e7f"
+    },
+    "fsspec": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "68f5a262767510638e9b1933b1493f2baadc9616fe1e696f62aedd59c8c0a37c",
+      "qualified_record_sha256": "bb5b9da352a9f77e761fec5d02f2feec1d2ae55c5b8737d3250bbc201957ffe3"
+    },
+    "jinja2": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "68c5548fb67c4132a13898d9b31ec50c6bea2abdd915d921f214355c3a6499c8",
+      "qualified_record_sha256": "0c53d32a3ab7315c84d8278414af16134b29f7ec30fe3d41d90331430a31e525"
+    },
+    "markupsafe": {
+      "required_by": [
+        "jinja2"
+      ],
+      "metadata_sha256": "66767d76388ece15d49d50dafb655891ef5d868715e7128e7f7d737a70b353c4",
+      "qualified_record_sha256": "ade0e86cd46fb4090c66455ebb1ed93b3335eefb9709a14efb98f087bc01f0a5"
+    },
+    "mpmath": {
+      "required_by": [
+        "sympy"
+      ],
+      "metadata_sha256": "44b66ea444b9c0d19ae94815d356bf047ae6b680c19268b5c265687cd6a81406",
+      "qualified_record_sha256": "6e0dc4362026a41beb2ad7081ec8f6fc9be0c48d9ce65784733aedc223c60100"
+    },
+    "networkx": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "ffcf42a343af6ffc54ff9cc4c09cf9638cd73b131370f395abd11b630186c90c",
+      "qualified_record_sha256": "e54e66f1d38e010cdfce7a1944631c39bbf71124f25385362eda5765aa0ea527"
+    },
+    "numpy": {
+      "required_by": [
+        "trainer"
+      ],
+      "metadata_sha256": "6002f29765e5bc1a3be4a1b92ed56b64968a0fecba73e7f81cd536d0c40f4fa3",
+      "qualified_record_sha256": "7fd57d0a606ad269547c8417b95099c2c4ba6a9085a0e9e1a7881a1df0b21ad4"
+    },
+    "nvidia-cublas": {
+      "required_by": [
+        "cuda-toolkit",
+        "nvidia-cudnn-cu13",
+        "nvidia-cusolver"
+      ],
+      "metadata_sha256": "775b12e0b38858a03e93019f6a18104b10fce80f64f969fe9bb7ed6153ab2804",
+      "qualified_record_sha256": "1963fb50f50313d620b22cc098f7946fbfdf1e8d7e8fd0bc015d4ea6085563b1"
+    },
+    "nvidia-cuda-cupti": {
+      "required_by": [
+        "cuda-toolkit"
+      ],
+      "metadata_sha256": "ae42b56aa16feaa9994af204b6c82ac546fed7d67cf584cc10d1f2b7119b5eac",
+      "qualified_record_sha256": "9c0e1e8610dbbc3549507b21d33dae230ba32b05fed0674370f0b9510583fe46"
+    },
+    "nvidia-cuda-nvrtc": {
+      "required_by": [
+        "cuda-toolkit",
+        "nvidia-cublas"
+      ],
+      "metadata_sha256": "27505676fa8577b448021d935306228d06c6236b2bf5247c148425e5130ad4c8",
+      "qualified_record_sha256": "3e4fbe4fe6ba85ea2bcb12d1372b64180a5c91ca685286f29a163f6d44c9aaed"
+    },
+    "nvidia-cuda-runtime": {
+      "required_by": [
+        "cuda-toolkit"
+      ],
+      "metadata_sha256": "30699e3ca76f6f41f5252e7a0fce2c2d303c465b86c1b022e03a2799bd15098b",
+      "qualified_record_sha256": "b6aec990847145158c702d03834f19f6a3af54246d1002b5b49a205756622de2"
+    },
+    "nvidia-cudnn-cu13": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "0d45a568329942cad6411f45758e265e54809a41a11b9572addcd749d6db8748",
+      "qualified_record_sha256": "97aaa7c2930d246d3e808d3c0bf8b343fe4103795199fa66906d2f1ebafb3f7d"
+    },
+    "nvidia-cufft": {
+      "required_by": [
+        "cuda-toolkit"
+      ],
+      "metadata_sha256": "f519e642db9f4983f5e24d131a52972210b3222800a07e099d40926d18d183d8",
+      "qualified_record_sha256": "24ac0bdeb4d467fd31422c21de28b16c2ee1bcd8ff5ceb3b990103a105ed2923"
+    },
+    "nvidia-cufile": {
+      "required_by": [
+        "cuda-toolkit"
+      ],
+      "metadata_sha256": "35ef649dd5370d74512351b45aa9ddc81715ae8c806326c2c5ec61d80dc97aca",
+      "qualified_record_sha256": "a91d3c45dfe2cb6c2d24cbb2228206e570a3d40fb0e9cc8f7524abe64d60ae14"
+    },
+    "nvidia-curand": {
+      "required_by": [
+        "cuda-toolkit"
+      ],
+      "metadata_sha256": "0a7d6e8b87aa972f3f2bc454f12fee898e8ef5d1a09d92b418acd38e8582076d",
+      "qualified_record_sha256": "f37703d2c71d8eb894578aec63aaca6da7a07c0af08e58fdae8b2661911444fa"
+    },
+    "nvidia-cusolver": {
+      "required_by": [
+        "cuda-toolkit"
+      ],
+      "metadata_sha256": "88d296b4407f82253bf358667db12776dcb521170c7ff5b8eff38eb272ff729f",
+      "qualified_record_sha256": "e3f1b1cc81528d127b105e81aa1c1e529e5e1126d0f76b3bea64fd30122c735a"
+    },
+    "nvidia-cusparse": {
+      "required_by": [
+        "cuda-toolkit",
+        "nvidia-cusolver"
+      ],
+      "metadata_sha256": "d7b8582e9cf38072a8bb9960822e89f41a64bc7f68995eec783304c828e9734e",
+      "qualified_record_sha256": "245b3c1902cd1b08c3c7c72d27e0a37edf332a5270516f6afc4ffcea43f993a7"
+    },
+    "nvidia-cusparselt-cu13": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "353669bafb80cbf22f1324121ac05049d36a6b0fb44b1fed3fab00b513231171",
+      "qualified_record_sha256": "b3665b62a1db0d9397973c1015e8d0a191d7c52250f14ab19cd0723b07899dc4"
+    },
+    "nvidia-nccl-cu13": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "14be4a2df0684114f9c7fb568ae42a4098268a0d35c9747c3a1c8c6f248305a6",
+      "qualified_record_sha256": "5459b97a2937866060bff19a30ce5bf2d9db493a7f89d41077bd7f51c965d843"
+    },
+    "nvidia-nvjitlink": {
+      "required_by": [
+        "cuda-toolkit",
+        "nvidia-cufft",
+        "nvidia-cusolver",
+        "nvidia-cusparse"
+      ],
+      "metadata_sha256": "aef21b1e86bc82147f6fbf5823a544b203d8ac150959fa4e05470dfdada0a9a0",
+      "qualified_record_sha256": "cddf5b487ec914efa5bc28c0065539b65329ddb8cc8752bcaa772ff56cb71c6e"
+    },
+    "nvidia-nvshmem-cu13": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "825ae32b105cfd50f7b375b9132e551f24dc32896c67c425349f6565d3b3fe46",
+      "qualified_record_sha256": "909342f278aa685d021896403869e14d31ba345000625a6cc119610956cb0d25"
+    },
+    "nvidia-nvtx": {
+      "required_by": [
+        "cuda-toolkit"
+      ],
+      "metadata_sha256": "4777c4d7b040cdead515e13febe9da861052e4690bdfc2c67664b13aaf605be5",
+      "qualified_record_sha256": "c2c05b893ae3a17978b1a8bc6700eb348793a67009bf97eff96003ea9976ffaf"
+    },
+    "safetensors": {
+      "required_by": [
+        "trainer"
+      ],
+      "metadata_sha256": "645be7b8d55e91534f991d144dc9e279581ea8dbea1a8c5b0be14e529d01e345",
+      "qualified_record_sha256": "6c1d427cc178640a47643e29f1eba2d10400c014df8edc2a9fc34c730838f206"
+    },
+    "setuptools": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "adc9c90a8475c9efce59d6dbe2bfdfc3a68a9806a83b7771245ac6e9bb0e8649",
+      "qualified_record_sha256": "45bd8ba33e28c8b5d8b6dd532acf4cc4b860a9084cfc03210daa8a1cff6229f5"
+    },
+    "sympy": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "b756c2fbfd5be05ac5bdb0ebca61f55618f30f633ed92d88a5687429313a7595",
+      "qualified_record_sha256": "c13e4038f73016c3d21ba9df68ba26e8619e75dc3aedca00a18bf251dc8225c5"
+    },
+    "torch": {
+      "required_by": [
+        "trainer"
+      ],
+      "metadata_sha256": "1d471a6fa0395637a63ed7d324ad375e39bd6d31ce15287150b8475b20bd0168",
+      "qualified_record_sha256": "6a083059d6813e5e6832713ffd7ceea3621ae0fd1e72cd3565222913ca40525f"
+    },
+    "triton": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "d97a89f102848d1b74c4ce40e76150c3bbbbced8912eb5e0f56c203914788bd0",
+      "qualified_record_sha256": "24f465c91d67ed8fb542c84ebdb351a6554b500969a9c95e1938d1bef2e73c3a"
+    },
+    "typing-extensions": {
+      "required_by": [
+        "torch"
+      ],
+      "metadata_sha256": "dd0df3cfb89b931f234c2704422e2dc3d911511430bb2ddfdff63b59ced3e8b3",
+      "qualified_record_sha256": "0c367c7a4f49e53b7262e3df026588d94a971db6922dbc1eb89fb3a1e94444ab"
+    }
+  }
+}

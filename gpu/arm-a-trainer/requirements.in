@@ -1,0 +1,5 @@
+# The native reader and frozen target tensors use safetensors. The checkpoint
+# and shared-initialization digests call Tensor.numpy(). The drafter uses torch.
+numpy==2.3.5
+safetensors==0.8.0
+torch==2.14.0

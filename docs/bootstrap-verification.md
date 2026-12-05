@@ -61,6 +61,10 @@ Before running training, create a compatible project-owned GPU environment,
 resolve its advisory/license issues, and commit its audited lockfile. The
 reference requirements are provenance, not an approved installation recipe.
 
+The [Arm A trainer lock and audit](../gpu/arm-a-trainer/README.md) cover the
+native trainer and offline evaluator. The license check blocks their use on
+the H200.
+
 ## Execution boundary
 
 GPU loading, feature/logit parity, recurrent-state recovery, training, latency,
