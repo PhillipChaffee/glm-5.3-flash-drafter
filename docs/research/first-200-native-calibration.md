@@ -1,6 +1,6 @@
 # First 200 native capture families
 
-The interrupted pilot retained 161,064 verified training positions from 91 complete replies. It attempted 121 of the fixed 200 families. The posted pilot cost at readback was $31.70, including the failed startup and the CPU check. The ten-worker decision requires the full calibration.
+All 200 fixed training families reached the model. The [combined reader][combined] reopened 184 complete replies with 513,103 unique training positions. The pilot cost $87.16 in posted charges. Both workers stopped at their deadlines with 22 openings unfinished. The [recorded result][result] is partial, and the ten-worker wave has no price or approval.
 
 ## First startup
 
@@ -42,6 +42,42 @@ Modal acknowledged both calls in [one detached app][tail-app]. Shard 0 starts wi
 
 The [reservation][tail-funding] brings pilot liabilities to $104.52 and cumulative experiment liabilities to $145.17. These amounts include the full $69 reservation. The provider had posted $31.70 for the pilot when the controller submitted the two calls.
 
+Both collectors returned at their deadlines. Modal recorded two successful function returns and zero active tasks. The local observer stalled while checking whether the app had stopped. Both results were already on disk, and the observer had not started the download.
+
+The [recovery record][tail-recovery] matches the provider input IDs to the saved returns. The replacement observer ran its status and download requests on the same event loop as the Modal client. It continued the original readback without starting either worker again.
+
+## What the reader verified
+
+The [transfer][tail-get] saved 567 files totaling 9,366,231,879 bytes from the continuation volume. No transfer block was requested twice. All 32 previously interrupted openings were retried with their original seeds. None of the 91 previously accepted replies ran again. The reader retained six follow-ups and four replies to prompts longer than 2,048 tokens.
+
+| Shard | Families attempted | Complete replies | Fresh positions | Openings cut off at deadline |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 100 | 100 | 244,258 | 6 |
+| 1 | 100 | 84 | 268,845 | 16 |
+| Total | 200 | 184 | 513,103 | 22 |
+
+The [turn ledger][shortfall] assigns zero positions to every deadline cutoff. Eight possible follow-ups depend on those unfinished openings. Another 19 turns were held, and 13 depend on a held turn. These outcomes account for all 246 frozen turn addresses.
+
+| Task | Retained replies | Reply share | Target reply share | Token share |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 63 | 34.2% | 40% | 51.6% |
+| Math | 58 | 31.5% | 30% | 10.4% |
+| Other STEM | 44 | 23.9% | 20% | 31.2% |
+| Chat | 19 | 10.3% | 10% | 6.7% |
+
+Seventeen of the 22 unfinished openings were code prompts. Treating all 22 as final zero-yield attempts measures this time-limited run. It does not establish the reply mix or cost when longer replies can finish.
+
+The [measurements][measured] show 2,565.5 retained positions per attempted family and $169.87 per million positions observed. The pilot produced 34.51 positions per billed four-H200 worker-second. From first submission through independent verification, including downtime, the rate was 4.92 positions per second. The two capture volumes contained 13,663,951,036 bytes, including prompt and history rows.
+
+The [settlement][tail-bill] includes all six GPU calls and the CPU mount check. At 01:20 UTC on December 5, Modal had posted $87.16, including $55.46 for the two continuation calls. After storage and outstanding allowances, $12.74 remained under the pilot ceiling and $12.68 under the cumulative ceiling. The ten-worker forecast stayed empty.
+
+## Decision before pricing ten workers
+
+The existing rule requires both workers to finish all eligible work or record a legitimate hold. Both returned at the deadline. All families were attempted, but this rule did not pass. The 513,103 verified positions count once toward the first 10M under either decision. No production training ran.
+
+- A separately approved time-limited analysis needs no new GPU calls. It can price a scenario from the observed run, with 22 cutoffs earning zero and eight dependent follow-ups unattempted. The original audit remains partial.
+- Keeping the original rule requires a new calibration authorization. The [retry option][residual] allows one attempt per unfinished opening and only its eligible follow-ups. Two four-H200 calls of up to 150 minutes each would require a reservation of up to $117. At the settled balances, the pilot cap must rise to at least $213 and the cumulative cap to $253. Reaching the output or time limit can still leave an opening without a usable reply.
+
 ## Offline handoff for the ten shards
 
 The [shard writer][writer] can continue from verified pilot records without regenerating their replies. The [merger][merge] reopens the original tensors and publishes one trainer-readable manifest. A local fixture crossed the 1M target at a whole-family boundary and saved 1,015,808 positions. Restarting it submitted no further request.
@@ -62,3 +98,11 @@ A separate ten-root fixture merged 14 replies and allowed the trainer to reopen 
 [tail-app]: ../../artifacts/runs/glm53-batch001-calibration-tail/control/app.json
 [tail-calls]: ../../artifacts/runs/glm53-batch001-calibration-tail/local-execution/observer-started.json
 [tail-funding]: ../../artifacts/runs/glm53-batch001-calibration-tail/funding-handoff.json
+[tail-recovery]: ../../artifacts/runs/glm53-batch001-calibration-tail/local-execution/readback-recovery.json
+[tail-get]: ../../artifacts/runs/glm53-batch001-calibration-tail/volume-readback.json
+[combined]: ../../artifacts/runs/glm53-batch001-calibration-tail/postflight-20261205T011957380229Z/readback/report.json
+[measured]: ../../artifacts/runs/glm53-batch001-calibration-tail/postflight-20261205T011957380229Z/measurements.json
+[shortfall]: ../../artifacts/runs/glm53-batch001-calibration-tail/deadline-shortfall.json
+[tail-bill]: ../../artifacts/runs/glm53-batch001-calibration-tail/combined-finance.json
+[residual]: ../../artifacts/runs/glm53-batch001-calibration-tail/unapproved-residual-options.json
+[result]: first-200-native-calibration-result.json

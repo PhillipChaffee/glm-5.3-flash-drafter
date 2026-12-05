@@ -1,0 +1,86 @@
+{
+  "accepted_families": 178,
+  "all_six_gpu_calls_used": true,
+  "compatible_followups": 6,
+  "first_recovery_checkpoint_counted_once": true,
+  "fixed_families_attempted": {
+    "shard-00": 100,
+    "shard-01": 100
+  },
+  "native_qualification": "partial",
+  "openings_cut_off_by_domain": {
+    "chat": 1,
+    "code": 17,
+    "math": 2,
+    "stem": 2
+  },
+  "original_long_openers_retained": [
+    1116274
+  ],
+  "position_credit_remaining_to_first_10m": 9486897,
+  "previously_accepted_replies_repeated": 0,
+  "production_training_started": false,
+  "retry_attempts_of_original_32": 32,
+  "schema": "first-200-native-calibration-result-v1",
+  "settlement": {
+    "as_of_utc": "2026-12-05T01:20:01.691081+00:00",
+    "cumulative_headroom_usd": "12.6842488721263493669029663",
+    "cumulative_liabilities_usd": "135.9057511278736506330970337",
+    "pilot_headroom_usd": "12.73950676131143599231719971",
+    "pilot_liabilities_usd": "95.26049323868856400768280029",
+    "posted_pilot_usd": "87.16004607"
+  },
+  "source_outcomes": {
+    "awaiting_ancestor": 8,
+    "budget_cutoff": 22,
+    "committed": 184,
+    "held": 19,
+    "held_ancestor": 13
+  },
+  "source_sha256": {
+    "artifacts/runs/glm53-batch001-calibration-tail/combined-finance.json": "91bc0bdcfdb097bfe9c9b972a3a1bef17b17afafa576d24a26092e7703f17c39",
+    "artifacts/runs/glm53-batch001-calibration-tail/control/provider-stop.json": "ee074b1338d5da1cdec841886add5c8f4c1159f7333b6c541269cc8551d2f0be",
+    "artifacts/runs/glm53-batch001-calibration-tail/deadline-shortfall.json": "c3dda0bb934dff75a21feb35941403d243ee6ba8a289f46aa5fb81f1b78d5389",
+    "artifacts/runs/glm53-batch001-calibration-tail/postflight-20261205T011957380229Z/completion.json": "2359060deac66f20dd2f384bf3e0b8454dc0fccbce9cf9eb8bb822dc883b83a9",
+    "artifacts/runs/glm53-batch001-calibration-tail/postflight-20261205T011957380229Z/measurements.json": "72f9a87e95b8468bc3fb7401c68593fbd11eac4aa02fc2862a9072376b8f63f5",
+    "artifacts/runs/glm53-batch001-calibration-tail/postflight-20261205T011957380229Z/readback/attempts.json": "9106a56ff8bef63536ad5f0f32dadab95b78db65f1937005bcd089d664151c61",
+    "artifacts/runs/glm53-batch001-calibration-tail/postflight-20261205T011957380229Z/readback/combined-capture/native-capture.json": "28a4c25221f269b0a50e3dd4849decd2e2aa2e21883a5aea1649c72beb4953f6",
+    "artifacts/runs/glm53-batch001-calibration-tail/postflight-20261205T011957380229Z/readback/report.json": "1b17cf239196a4a3cf532f004a5c65494cf1b8dfd25ce70af8e8699560858b66",
+    "artifacts/runs/glm53-batch001-calibration-tail/unapproved-residual-options.json": "21d0a8199e51b028580eb9423dcbdb115513d8b5cd822c8207b29e8c51f68821",
+    "artifacts/runs/glm53-batch001-calibration-tail/volume-readback.json": "de40c749cd305b50c145374e1163e9e93c711c6dcd5256487ba92f2d05572e26"
+  },
+  "step_5_quote": null,
+  "tail_readback": {
+    "block_attempts": 1632,
+    "bytes": 9366231879,
+    "maximum_attempted_bytes": 9366231879,
+    "objects": 567,
+    "volume_id": "vo-ep7B5Rdn4tj43MPbqxQan3"
+  },
+  "ten_worker_authorized": false,
+  "unapproved_calibration_retry": {
+    "minimum_rounded_cumulative_ceiling_usd": 253,
+    "minimum_rounded_pilot_ceiling_usd": 213,
+    "new_calls": 2,
+    "per_worker_minutes": 150,
+    "reservation_usd": 117
+  },
+  "unique_fresh_positions": 513103,
+  "unique_retained_replies": 184,
+  "verified_positions_by_domain": {
+    "chat": 34496,
+    "code": 264853,
+    "math": 53477,
+    "stem": 160277
+  },
+  "verified_positions_by_shard": {
+    "shard-00": 244258,
+    "shard-01": 268845
+  },
+  "verified_replies_by_domain": {
+    "chat": 19,
+    "code": 63,
+    "math": 58,
+    "stem": 44
+  }
+}
