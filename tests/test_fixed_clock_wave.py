@@ -8,7 +8,6 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -27,12 +26,12 @@ from gpu.modal_workers.calibration_contract import (
     put_json,
     read_json,
 )
-from gpu.modal_workers.calibration_engine import NativeEngine
 from gpu.modal_workers.calibration_history import Renderer
 from gpu.modal_workers.calibration_journal import check_time
 from gpu.modal_workers.calibration_queue import generation_seed
 from gpu.modal_workers.calibration_readback import REFERENCE_ASSETS
 from gpu.modal_workers.calibration_storage import HOST_RESERVE_BYTES, logical_bytes
+from gpu.modal_workers.fixed_clock_core import CorePause
 from gpu.modal_workers.native_capture import (
     NativeCaptureReader,
     NativeCaptureRecord,
@@ -79,9 +78,29 @@ class Trial:
 
 
 class ClockEngine(Engine):
-    def abort_live(self, internal: list[str]) -> None:
-        assert all(i.removeprefix("internal-") in self.live for i in internal)
-        self.abort(internal)
+    def begin_fixed_clock_window(self, deadline: float) -> None:
+        check_time(deadline)
+
+    def freeze_fixed_clock_window(
+        self, expected: dict[str, str], deadline: float
+    ) -> list[Completion]:
+        check_time(deadline)
+        assert expected == {"internal-" + e: e for e in self.live}
+        return []
+
+    def abort_frozen_window(self, expected: dict[str, str], deadline: float) -> CorePause:
+        check_time(deadline)
+        assert expected == {"internal-" + e: e for e in self.live}
+        self.abort(list(expected))
+        return CorePause(
+            str(uuid4().int >> 64),
+            time.monotonic(),
+            expected.copy(),
+            str(uuid4().int >> 64),
+            time.monotonic(),
+            time.monotonic(),
+            deadline,
+        )
 
 
 @pytest.fixture(scope="module")
@@ -228,7 +247,7 @@ def test_window_rollover_keeps_prefixes_skips_cutoffs_and_reopens_once(
     assert control["status"] == "complete"
     assert "wave_positions" not in control
     assert engine.starts == 1
-    assert steps == [4900.0, 4900.0, 9700.0]
+    assert steps == [4840.0, 4840.0, 9580.0]
     assert [len(batch) for batch in engine.batches] == [16, 3, 6]
     assert [r.turn.source_row for r in engine.batches[-1]] == list(range(19, 25))
     sent = [r.turn.turn_id for b in engine.batches for r in b]
@@ -310,9 +329,12 @@ def test_prior_credit_crosses_one_million_and_drains_the_crossing_family(
     ] == "pending"
 
 
-@pytest.mark.parametrize(("seconds", "expected"), [(37, [137]), (50_000, [4900, 5100]), (0, [])])
+@pytest.mark.parametrize(("seconds", "expected"), [(37, [118.5]), (50_000, [4840, 5040]), (0, [])])
 def test_whichever_deadline_is_shorter_stops_live_work(
-    stage: Callable[..., Trial], monkeypatch: pytest.MonkeyPatch, seconds: int, expected: list[int]
+    stage: Callable[..., Trial],
+    monkeypatch: pytest.MonkeyPatch,
+    seconds: int,
+    expected: list[float],
 ) -> None:
     trial = stage([[f"Opening {i}."] for i in range(45)], function=5000)
     deadlines = []
@@ -373,6 +395,46 @@ def test_storage_stop_precedes_partial_file_and_preserves_host_reserve(
     assert logical_bytes(trial.root / "shard-00") + HOST_RESERVE_BYTES < cap
     assert trial.read()["native_files"] == []
     assert trial.run()["status"] == "already_claimed"
+
+
+def test_length_final_in_reserved_space_ends_collection_without_losing_the_terminal(
+    stage: Callable[..., Trial],
+) -> None:
+    cap = 2 * HOST_RESERVE_BYTES + 70_000
+    trial = stage([["Cut off."]], cap=cap)
+    assert trial.run()["status"] == "storage_limit"
+    result = trial.read()
+    assert result["status"] == "verified"
+    assert result["counts"]["length_cutoffs"] == 1
+    assert result["wave_positions"] == 0
+    assert not list(trial.root.rglob("cutoff.json"))
+    assert logical_bytes(trial.root / "shard-00") + HOST_RESERVE_BYTES < cap
+
+
+def test_independent_reader_rejects_a_cutoff_missing_from_its_core_abort_set(
+    stage: Callable[..., Trial],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trial = stage([["First."], ["Second."]])
+
+    def expire(deadline: float, progress: Callable[[], None]) -> list[Completion]:
+        trial.clock[0] = deadline
+        check_time(deadline)
+        raise AssertionError("Passed generation cutoff.")
+
+    monkeypatch.setattr(trial.engine, "next_completions", expire)
+    control = trial.run(seconds=200)
+    assert control["status"] == "deadline"
+    directory = trial.root / "shard-00"
+    end = directory / "invocations" / control["windows"][0]["invocation_id"] / "end.json"
+    window = read_json(end)
+    window["core_pause"]["aborted"].popitem()
+    put_json(end, window, replace=True)
+    terminal = read_json(directory / "end.json")
+    terminal["windows"][0]["end_sha256"] = file_sha(end)
+    put_json(directory / "end.json", terminal, replace=True)
+    with pytest.raises(ValueError, match="Lost or extra core ABORT"):
+        trial.read()
 
 
 @pytest.mark.parametrize("damage", ["unknown_window", "extra_attempt", "cutoff", "stale_digest"])
@@ -454,8 +516,9 @@ def test_opening_id_mismatch_never_opens_the_engine(stage: Callable[..., Trial])
     assert not trial.engine.starts
 
 
-def test_delivered_final_without_complete_bytes_is_not_a_window_cutoff(
-    stage: Callable[..., Trial], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("lose_spool", [False, True])
+def test_delivered_final_at_the_cutoff_keeps_only_verified_bytes(
+    stage: Callable[..., Trial], monkeypatch: pytest.MonkeyPatch, lose_spool: bool
 ) -> None:
     trial = stage([["Opening."], ["Opening two."]])
     normal = trial.engine.next_completions
@@ -466,35 +529,21 @@ def test_delivered_final_without_complete_bytes_is_not_a_window_cutoff(
         return delivered
 
     monkeypatch.setattr(trial.engine, "next_completions", finished_at_cutoff)
-    assert trial.run()["status"] == "reconcile"
+
+    def remove_missing_spool() -> None:
+        if lose_spool and any(trial.root.rglob("final.json")):
+            for path in trial.engine.spool.glob("*.safetensors"):
+                path.unlink()
+
+    assert trial.run(commit=remove_missing_spool)["status"] == (
+        "reconcile" if lose_spool else "complete"
+    )
     assert len(list(trial.root.rglob("final.json"))) == 2
     assert not list(trial.root.rglob("cutoff.json"))
-    assert not list(trial.root.rglob("accepted.json"))
-    assert trial.read()["native_files"] == []
+    assert len(list(trial.root.rglob("accepted.json"))) == (0 if lose_spool else 2)
+    assert len(trial.read()["native_files"]) == (0 if lose_spool else 2)
     assert trial.run()["status"] == "already_claimed"
     assert len(trial.engine.batches) == 1
-
-
-def test_cutoff_requires_confirmed_live_native_ids(tmp_path: Path) -> None:
-    states = {"a": object(), "b": object()}
-
-    def abort(ids: list[str], *, internal: bool) -> None:
-        assert internal
-        for i in ids:
-            del states[i]
-
-    core = SimpleNamespace(
-        output_processor=SimpleNamespace(request_states=states), abort_request=abort
-    )
-    native = NativeEngine(SimpleNamespace(llm_engine=core), tmp_path)
-    with pytest.raises(ValueError, match="Unknown live request"):
-        native.abort_live(["a", "gone"])
-    assert set(states) == {"a", "b"}
-    native.abort_live(["b"])
-    assert set(states) == {"a"}
-    core.abort_request = lambda *_args, **_kwargs: None
-    with pytest.raises(ValueError, match="Unconfirmed engine abort"):
-        native.abort_live(["a"])
 
 
 def test_unknown_invocation_blocks_the_next_window(
@@ -588,7 +637,7 @@ def test_actual_new_shard_rolls_on_its_pinned_inputs_and_hard_deadline(
     trial = Trial(root, queue, source.queue.families, engine, clock, uid)
     assert trial.run(seconds=5000)["status"] == "deadline"
     verified = trial.read()
-    assert (engine.starts, times) == (1, [4900, 4900, 5100])
+    assert (engine.starts, times) == (1, [4840, 4840, 5040])
     assert verified["status"] == "verified"
     assert (
         verified["prior_positions"],
