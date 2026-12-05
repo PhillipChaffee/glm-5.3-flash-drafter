@@ -15,6 +15,8 @@ The [pilot](first-200-native-calibration.md) earned 513,103 unique reply positio
 
 Each family has one distinct source row in OpenPerfectBlend. The estimate is **3,900 training rows in total**: 200 already attempted and about 3,700 more. The full reserve has 4,800 training rows, 600 validation rows, and 600 sealed test rows. Follow-up replies do not add source rows.
 
+The [launch queue check](../../artifacts/runs/glm53-batch001-fixed-clock-wave-01/execution-row-counts.json) found 4,590 eligible openings among the 4,600 remaining rows. Up to 5,631 user turns remain available before generation, including follow-ups. The final number of rows attempted depends on how many complete reply positions each shard retains.
+
 The estimate divides all 513,103 positions by all 200 attempted families: **2,565.515 positions per family**. It rounds family counts up separately for each shard. The ten local pricing indexes preserve the original admission order and exclude the 200 pilot families.
 
 ## Expected bill and proposed limits
