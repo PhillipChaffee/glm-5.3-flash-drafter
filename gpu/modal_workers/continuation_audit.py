@@ -33,7 +33,7 @@ from gpu.modal_workers.continuation_evidence import EXTERNAL, TASK_RETURNS, pinn
 from gpu.modal_workers.continuation_plan import RETRY_ALL, SCHEMA, load_shard_plan
 from gpu.modal_workers.native_wave_imports import CAPTURE_RECIPE_SHA256, unique_native_files
 from gpu.modal_workers.native_wave_journal import disjoint_roots, replay_journal
-from gpu.modal_workers.native_wave_merge import _Origin, _seal, _wave_files
+from gpu.modal_workers.native_wave_merge import _Origin, _seal, wave_native_files
 
 if TYPE_CHECKING:
     from gpu.modal_workers.calibration_contract import Turn
@@ -259,7 +259,7 @@ def _tail_records(  # noqa: PLR0913, PLR0917 - replay and bind this shard's host
             and replayed.finished(journal.owner["target_positions"])
             and _worker_return(root.parent, queue.name, inv, close)
         )
-    return current, clean, [o.ref for o in _wave_files(root, journal.owner, current)]
+    return current, clean, list(wave_native_files(root, journal.owner, current))
 
 
 @dataclass

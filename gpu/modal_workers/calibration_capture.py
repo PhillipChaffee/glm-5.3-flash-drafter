@@ -331,20 +331,24 @@ class _Run:
             finished.append(lane.family)
         return finished
 
+    def drain(self, indexed: dict[str, _Family], target: int | None, engine: NativeEngine) -> bool:
+        """Run rolling lanes on a supplied engine. The caller retires live lanes on a cutoff."""
+        while True:
+            check_time(self.deadline)
+            if available := self._window(indexed, target):
+                self._enqueue(engine, available)
+            if not self.outstanding:
+                return True
+            finished = self._retire(engine)
+            if self.accepted == self.interrupt_after:
+                require(not self.outstanding, "Controlled interrupt left live lanes.")
+                return False
+            for family in finished:
+                family.advance(self.shard, self.commit, self.deadline, self.invocation.name)
+
     def _drain(self, indexed: dict[str, _Family], target: int | None, engine: NativeEngine) -> bool:
         try:
-            while True:
-                check_time(self.deadline)
-                if available := self._window(indexed, target):
-                    self._enqueue(engine, available)
-                if not self.outstanding:
-                    return True
-                finished = self._retire(engine)
-                if self.accepted == self.interrupt_after:
-                    require(not self.outstanding, "Controlled interrupt left live lanes.")
-                    return False
-                for family in finished:
-                    family.advance(self.shard, self.commit, self.deadline, self.invocation.name)
+            return self.drain(indexed, target, engine)
         except (TimeoutError, StorageLimitError) as exc:
             self._cutoffs(exc)
             raise

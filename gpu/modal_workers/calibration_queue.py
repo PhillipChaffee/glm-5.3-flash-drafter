@@ -89,6 +89,12 @@ def release_receipt(batch: Path) -> Json:
     return receipt
 
 
+def generation_seed(family_id: str, ordinal: int) -> int:
+    """Derive the original sampling seed from the frozen batch-001 turn address."""
+    key = ["opb-turn-seed-v1", ROOT_SEED, SOURCE_REVISION, GENERATION_RECIPE, family_id, ordinal]
+    return int.from_bytes(hashlib.sha256(canonical(key)).digest()[:8], "big") & ((1 << 63) - 1)
+
+
 def _reviewed_turn(row: Json) -> Turn:
     ordinal = row["user_ordinal"]
     opening = ordinal == 0
@@ -114,16 +120,10 @@ def _reviewed_turn(row: Json) -> Turn:
         check_ids(ids, len(ids))
     else:
         require(ids is None and row["offline_opening_length"] is None, "Frozen successor IDs.")
-    key = [
-        "opb-turn-seed-v1",
-        ROOT_SEED,
-        SOURCE_REVISION,
-        GENERATION_RECIPE,
-        row["family_id"],
-        ordinal,
-    ]
-    seed = int.from_bytes(hashlib.sha256(canonical(key)).digest()[:8], "big") & ((1 << 63) - 1)
-    require(row["generation_seed"] == seed, "Wrong per-turn generation seed.")
+    require(
+        row["generation_seed"] == generation_seed(row["family_id"], ordinal),
+        "Wrong per-turn generation seed.",
+    )
     row["user_text_sha256"] = row["user_text_sha256"].hex()
     require(sha(row["user_content"].encode()) == row["user_text_sha256"], "Wrong user text.")
     turn = Turn(**{key: row[key] for key in Turn.__dataclass_fields__})
