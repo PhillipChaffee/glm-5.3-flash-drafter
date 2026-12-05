@@ -1,6 +1,6 @@
 # First 200 native capture families
 
-All 200 fixed training families reached the model. The [combined reader][combined] reopened 184 complete replies with 513,103 unique training positions. The pilot cost $87.16 in posted charges. Both workers stopped at their deadlines with 22 openings unfinished. The [recorded result][result] is partial, and the ten-worker wave has no price or approval.
+All 200 fixed training families reached the model. The [combined reader][combined] reopened 184 complete replies with 513,103 unique training positions. The pilot cost $87.16 in posted charges. Both workers stopped at their deadlines with 22 openings unfinished. The [recorded result][result] is partial. The separate [Step 5 estimate][timed-price] prices the time-limited capture and awaits launch approval.
 
 ## First startup
 
@@ -75,7 +75,7 @@ The [settlement][tail-bill] includes all six GPU calls and the CPU mount check. 
 
 The existing rule requires both workers to finish all eligible work or record a legitimate hold. Both returned at the deadline. All families were attempted, but this rule did not pass. The 513,103 verified positions count once toward the first 10M under either decision. No production training ran.
 
-- A separately approved time-limited analysis needs no new GPU calls. It can price a scenario from the observed run, with 22 cutoffs earning zero and eight dependent follow-ups unattempted. The original audit remains partial.
+- The operator approved a time-limited analysis with no new GPU calls. The [estimate][timed-price] assigns zero positions to the 22 cutoffs and their eight dependent follow-ups. The original audit remains partial.
 - Keeping the original rule requires a new calibration authorization. The [retry option][residual] allows one attempt per unfinished opening and only its eligible follow-ups. Two four-H200 calls of up to 150 minutes each would require a reservation of up to $117. At the settled balances, the pilot cap must rise to at least $213 and the cumulative cap to $253. Reaching the output or time limit can still leave an opening without a usable reply.
 
 ## Offline handoff for the ten shards
@@ -106,3 +106,4 @@ A separate ten-root fixture merged 14 replies and allowed the trainer to reopen 
 [tail-bill]: ../../artifacts/runs/glm53-batch001-calibration-tail/combined-finance.json
 [residual]: ../../artifacts/runs/glm53-batch001-calibration-tail/unapproved-residual-options.json
 [result]: first-200-native-calibration-result.json
+[timed-price]: first-10m-time-limited-estimate.md
