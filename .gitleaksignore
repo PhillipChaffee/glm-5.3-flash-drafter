@@ -1,0 +1,4 @@
+# Frozen GLM embedding weight checksum, not a credential. Only this archived line.
+c2cf3023609c2140992571ddda2e80f49bea42cb:experiments/arm-a-10m/drivers/training_operation.py.txt:generic-api-key:19
+# Matches the SHA-256 of reference/glm-5.3-flash/tokenizer.json.
+c2cf3023609c2140992571ddda2e80f49bea42cb:experiments/arm-a-10m/selection/queues/make_shards.py.txt:generic-api-key:22
