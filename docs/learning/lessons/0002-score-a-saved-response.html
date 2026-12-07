@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Target replay: score a saved response</title>
+  <link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+  <nav><a href="0001-follow-one-token-through-mhc.html">Previous: mHC streams</a> · <a href="../guides/pilot-controls-and-metrics.html">Controls, top-p, and measurement reference</a></nav>
+  <header>
+    <p class="eyebrow">Lesson 2 · one response, two collection routes</p>
+    <h1>Why replay does not choose new tokens</h1>
+    <p class="lead">Target replay computes states for saved tokens. It lets us prepare drafter training data after response generation.</p>
+    <p>Start with the full recorded prefix <code>P</code> and the saved response <code>A B C</code>. A token is a numbered vocabulary unit. Here, the letters stand for response tokens, while <code>P</code> abbreviates the entire prompt and history.</p>
+    <p>Finish with three aligned records: <code>P → A</code>, <code>P A → B</code>, and <code>P A B → C</code>. Each arrow links a visible prefix to the next-token position it scores. This alignment connects saved target representations to later drafter training.</p>
+    <p class="caption">Terms follow the <a href="../../../CONTEXT.md">shared glossary</a>. For the next planning question, see <a href="../guides/pilot-controls-and-metrics.html#stages">where each control belongs</a>.</p>
+    <p class="caption">If a table or code panel is wider than the screen, scroll it sideways.</p>
+  </header>
+  <nav aria-label="Replay questions"><a href="#routes">Collection routes</a> · <a href="#alignment">Token alignment</a> · <a href="#readout">Teacher state</a> · <a href="#retention">One pass and retention</a></nav>
+
+  <section id="routes">
+    <h2>1. Two ways to get training features</h2>
+    <p>Drafter training needs target representations for the recorded sequence. A hidden state is a token's internal numerical representation. A forward pass computes representations from supplied inputs.</p>
+    <p>The output head maps a hidden state to vocabulary scores. These unnormalized scores are logits. Choosing a new token from their probabilities is a separate operation.</p>
+    <div class="step">
+      <h3>Generate and capture together</h3>
+      <p>When we control the target, we can capture states during response generation. The target processes the current prefix and chooses a new token. We save the states and chosen token, then continue.</p>
+      <pre tabindex="0" aria-label="Generation and simultaneous capture"><code>current prefix → target forward → states and scores
+                                      ↓
+                                choose next token
+                                      ↓
+                              append and continue</code></pre>
+      <p class="caption">Inference state is the model's accumulated state for processed tokens. Generation normally reuses it as the prefix grows.</p>
+    </div>
+    <div class="step">
+      <h3>Generate first, replay later</h3>
+      <p>A hosted API produces the response. We save its full prefix, reasoning, and answer. Later, target replay processes that recorded sequence and captures its states.</p>
+      <pre tabindex="0" aria-label="Generation followed by target replay"><code>hosted generation → saved tokens → target replay → saved features</code></pre>
+      <p>We proposed this route because ordinary hosted chat APIs return text without our required internal layer states. Replay still runs the target and costs compute.</p>
+    </div>
+    <div class="note">A feature cache stores representations for later drafter training. Inference state supports ongoing response generation. Saving one does not automatically save the other.</div>
+    <p class="sources"><a href="../../research/hosted-generation-and-feature-capture.md">Why the proposed pipeline separates these jobs</a> · <a href="https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/scripts/data/prepare_target_cache.py#L83-L134">Supplied-token feature extraction</a></p>
+  </section>
+
+  <section id="inputs">
+    <h2>2. Replay receives the answer too</h2>
+    <p>To recover states along this response, replay needs the sequence that produced it. Supply the exact generation prefix and completion, including reasoning, the final answer, and control tokens.</p>
+    <pre tabindex="0" aria-label="Recorded input"><code>recorded input: [P ..., A, B, C]</code></pre>
+    <p>Reasoning text is a sequence of tokens. Hidden states are numerical representations computed from those tokens. The target's parameters stay frozen during capture.</p>
+    <p>A response token can represent a word piece, punctuation, or a protocol marker. Replay supplies the recorded response instead of asking the question again.</p>
+    <details>
+      <summary>What does the model call look like?</summary>
+      <p><code>recorded_prompt_and_response_ids</code> contains the complete input sequence. <code>real_token_mask</code> is a padding mask: it marks real tokens and padding positions.</p>
+      <pre tabindex="0" aria-label="Target replay call shape"><code class="language-python">target_model(
+    input_ids=recorded_prompt_and_response_ids,
+    attention_mask=real_token_mask,
+    use_cache=False,
+)</code></pre>
+      <p>This shows the call shape for a sequence that fits one invocation. Capture hooks record states at selected computation points. They can save training features when <code>use_cache=False</code>.</p>
+      <p>That flag concerns inference state. Positions, document boundaries, and target state handling also need correct implementation. A padding mask alone does not isolate documents.</p>
+      <p>A supervision mask selects positions that contribute to training loss. It does not hide the prompt from the target.</p>
+    </details>
+  </section>
+
+  <section id="alignment">
+    <h2>3. A state scores the next position</h2>
+    <p>The one-position shift prevents an incorrect training record. To score B's position, use the state after <code>P A</code>, before the target processes B.</p>
+    <p>Causal visibility permits current and earlier tokens, never later ones. In the same <code>P A B C</code> sequence:</p>
+    <div class="scroll" role="region" aria-label="Replay alignment" tabindex="0"><table id="alignment-table">
+      <caption>Each row uses the state at the end of its visible prefix.</caption>
+      <thead><tr><th scope="col">Visible prefix</th><th scope="col">Next-token position</th><th scope="col">Hidden suffix</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><code>P</code></th><td><code>A</code></td><td><code>A B C</code></td></tr>
+        <tr><th scope="row"><code>P A</code></th><td><code>B</code></td><td><code>B C</code></td></tr>
+        <tr><th scope="row"><code>P A B</code></th><td><code>C</code></td><td><code>C</code></td></tr>
+      </tbody>
+    </table></div>
+    <p>Supplying the completed sequence lets the target process known positions without choosing replacement tokens. GLM's attention and recurrent computations still execute.</p>
+    <p>Scoring B's position does not make B the most likely token. Generation can select B while another token has higher probability. Replay still supplies the saved B next.</p>
+    <p>Teacher forcing supplies recorded previous tokens as input. It describes the input history, not whether parameters change.</p>
+    <div class="note">This table describes the target. Our drafter's synthetic input block contains an anchor and mask embeddings. Its future rows do not contain the recorded future response tokens.</div>
+    <p class="sources"><a href="https://github.com/huggingface/transformers/blob/50e35cc0ca18ec19b80653690de553e6decf74f5/src/transformers/models/glm5_next/modeling_glm5_next.py#L923-L934">GLM causal visibility</a> · <a href="https://arxiv.org/abs/1506.03099v3">Recorded versus generated previous tokens</a></p>
+  </section>
+
+  <section id="readout">
+    <h2>4. Which states do we save?</h2>
+    <p>We save two kinds of representation because drafter inputs and training targets serve different purposes. A context feature is a target representation supplied to the drafter. The approved feature set selects intermediate completed-block means.</p>
+    <p>The raw teacher state is the representation before final normalization. Our approved raw teacher state, <code>M45</code>, is the mean of the four final residual streams. The teacher state is the normalized representation immediately before the output head.</p>
+    <p>The target's returned final state is already normalized. To store raw <code>M45</code>, capture the completed final-block streams. Take their mean before final normalization.</p>
+    <p>For B's position, use these quantities from the state after <code>P A</code>. Here, <code>target_norm</code> and <code>output_head</code> are copied frozen target components. The approved readout follows this data-flow sketch:</p>
+    <p>Softmax converts logits to probabilities that sum to one. Teacher probabilities describe possible next tokens at B's position. The approved loss uses them without temperature adjustment.</p>
+    <pre id="teacher-readout" tabindex="0" aria-label="Approved teacher readout"><code># Raw teacher state after P A:
+raw_teacher_state = M45
+
+# Frozen final norm, exactly once:
+teacher_state = target_norm(
+    raw_teacher_state
+)
+teacher_logits = output_head(
+    teacher_state
+)
+teacher_probabilities = softmax(
+    teacher_logits
+)</code></pre>
+    <p>Capture can call the text backbone without running the vocabulary output head. The backbone returns its normalized <code>last_hidden_state</code>. Our raw <code>M45</code> still needs a capture point before final normalization.</p>
+    <p>Later training reconstructs teacher logits with the copied frozen norm and output head. Avoiding the output head during capture does not remove that later computation. An already-normalized teacher state goes directly to the head.</p>
+    <p>The result is a feature cache with aligned tokens, masks, context features, and raw teacher states. The optimizer is the parameter-update rule. Later training uses it to update the drafter from that cache.</p>
+    <p>Generation temperature affects which response tokens were saved. Replay processes those fixed tokens. Changing the training temperature is a separate change to the loss.</p>
+    <p>Matching generation-time and replay states requires the same complete tokens, model, numerical assumptions, and state handling. Compare them within appropriate numerical tolerances. Replay cannot recover missing reasoning or hidden prompt additions from the visible answer alone.</p>
+    <p class="sources"><a href="https://github.com/huggingface/transformers/blob/50e35cc0ca18ec19b80653690de553e6decf74f5/src/transformers/models/glm5_next/modeling_glm5_next.py#L1494-L1511">Final mean and normalization</a> · <a href="https://github.com/huggingface/transformers/blob/50e35cc0ca18ec19b80653690de553e6decf74f5/src/transformers/models/glm5_next/modeling_glm5_next.py#L2254-L2258">Output head</a> · <a href="../../research/first-drafter-recommendation.md#approved-model-contract">Approved model contract</a></p>
+  </section>
+
+  <section id="retention">
+    <h2>5. Can one replay expose every layer?</h2>
+    <p>Yes, one supplied-sequence forward can expose per-token states from every target block. For a fitting <code>P A B C</code> sequence, hooks can record each block's output during that invocation.</p>
+    <p>The blocks still execute in order. One invocation does not mean all layers run simultaneously or that the entire corpus fits one call.</p>
+    <p>A capture job repeats this operation for fitting sequences or batches. Long records can need chunks that preserve positions, causal visibility, and recurrent state. The unchunked call above does not supply that chunking implementation.</p>
+
+    <h3>Producing a state and retaining it are different costs</h3>
+    <p>All 45 target blocks execute even when we keep only six context features. At each selected block, a hook can compute the four-stream mean. Retaining more means adds memory use, transfers, and storage.</p>
+    <p>For one token position, each mean contains 4,096 elements. Compare the approved six context features plus raw teacher state with all 45 completed-block means. The broad set already includes raw <code>M45</code>.</p>
+    <div class="scroll" role="region" aria-label="Capture retention counts" tabindex="0"><table id="retention-table">
+      <caption>Saved elements equal saved means multiplied by 4,096, for each token position.</caption>
+      <thead><tr><th scope="col">Capture choice</th><th scope="col">Blocks executed</th><th scope="col">Means saved</th><th scope="col">Elements saved per position</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Six context features + raw teacher state</th><td>45</td><td>7</td><td>28,672</td></tr>
+        <tr><th scope="row">All completed-block means</th><td>45</td><td>45</td><td>184,320</td></tr>
+      </tbody>
+    </table></div>
+    <p>These counts cover saved mean values only. Full four-stream states, metadata, temporary buffers, and inference state require separate accounting.</p>
+    <p>The counts explain why saving all available features is not free. They do not measure a replay/generation speed ratio or a dollar cost.</p>
+    <p class="sources"><a href="https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/scripts/data/prepare_target_cache.py#L83-L134">Several capture hooks in one forward</a> · <a href="https://github.com/huggingface/transformers/blob/50e35cc0ca18ec19b80653690de553e6decf74f5/src/transformers/models/glm5_next/modeling_glm5_next.py#L1426-L1511">GLM's ordered text blocks and backbone return</a> · <a href="../../target-contract.md#target-identity-and-features">Approved feature dimensions</a></p>
+  </section>
+
+  <section id="check">
+    <h2>6. Make sure that the alignment and counts are right</h2>
+    <p>The runnable example reproduces the alignment rows and retention counts. It makes the one-position shift and saved-value counts visible without model weights.</p>
+    <p>From the repository root, run the <a href="0002-score-a-saved-response/replay_example.py">alignment example</a>:</p>
+    <pre tabindex="0" aria-label="Run the alignment example"><code>python docs/learning/lessons/0002-score-a-saved-response/replay_example.py</code></pre>
+    <p>The script treats <code>P</code> as one displayed abbreviation for the whole prefix. It computes alignment labels and storage counts, not numerical GLM hidden states.</p>
+    <details><summary>Which saved state supplies the next-token distribution for B's position?</summary><p>The state after <code>P A</code>, before B has been processed. The state after B is for the following position.</p></details>
+    <details><summary>During replay, the model prefers D where the saved response contains B. Does replay replace B?</summary><p>No. It can record the scores, then processes the saved B. Choosing a replacement creates a new continuation.</p></details>
+    <details><summary>Can we capture states while generating instead?</summary><p>Yes. That is the first route. The two-pass route lets a hosted service provide responses before our target-backed feature-extraction job.</p></details>
+    <details><summary>Do six saved context features mean that the target executes only six blocks?</summary><p>No. All 45 blocks still execute. The capture choice controls which outputs we retain, not the target's depth.</p></details>
+  </section>
+
+  <footer>
+    <p>Primary reading: <a href="https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/scripts/data/prepare_target_cache.py#L83-L134">the supplied-token cache forward</a>, followed by <a href="https://github.com/huggingface/transformers/blob/50e35cc0ca18ec19b80653690de553e6decf74f5/src/transformers/models/glm5_next/modeling_glm5_next.py#L1448-L1511">GLM's positions, layers, and final readout</a>.</p>
+    <p>These are explanatory sequences, not model measurements. Ask the agent to walk through any step that is still unclear.</p>
+    <p><a href="../guides/pilot-controls-and-metrics.html#stages">Next: generation, replay, training, and evaluation controls</a> · <a href="../RESOURCES.md">Learning sources</a></p>
+  </footer>
+</main>
+</body>
+</html>

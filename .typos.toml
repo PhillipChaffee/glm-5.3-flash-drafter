@@ -9,3 +9,11 @@ extend-exclude = ["reference/**", "upstream/**", "requirements-lock.txt"]
 CPY001 = "CPY001"
 recieve = "recieve"
 calender = "calender"
+# Creative Commons uses ND for its NoDerivatives license condition.
+ND = "ND"
+# Memex session IDs are immutable provenance, not prose.
+ses_e93deb0d5ffetjFoDIjdq42B33 = "ses_e93deb0d5ffetjFoDIjdq42B33"
+
+[default.extend-words]
+# HASS is a drafter method cited in the research notes.
+hass = "hass"

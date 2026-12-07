@@ -1,5 +1,13 @@
-# gitleaks configuration. The default ruleset runs as-is; this repository has
-# no allowlist entries. Add one only with a reason (for example, a test
-# fixture that carries a fake credential on purpose).
+# Keep the default rules and narrowly exempt verified public asset checksums.
 [extend]
 useDefault = true
+
+[[allowlists]]
+description = "Pinned tokenizer SHA-256 values in the CPU contract checker"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^docs/research/token-record-and-recovery/check-contract\.sh$''']
+regexes = [
+  '''^19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d$''',
+  '''^98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc$''',
+]

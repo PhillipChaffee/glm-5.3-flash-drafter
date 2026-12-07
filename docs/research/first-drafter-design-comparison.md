@@ -111,14 +111,16 @@ streams, but the capture must include the completed block's residual updates.
 | Serialized IDs | `[20,28,32,36,40,44]` | `[1,12,23,34,42,43,44]` |
 | Context boundaries | Mean of `B_20,B_28,B_32,B_36,B_40,B_44` | Mean of `B_2,B_13,B_24,B_35,B_43,B_44`, then normalized mean of `B_45` |
 | Context normalization | Raw stream means, followed by normalization after the learned context projection | First six are raw means; final feature already has target final normalization; projection has its own norm |
-| Separate teacher state | Mean of `B_45`, before target final norm | Mean of `B_45`, already target-final-normalized |
+| Separate supervision representation | Raw teacher state: mean of `B_45`, before target final norm | Teacher state: mean of `B_45`, already target-final-normalized |
 | Teacher logits | Apply copied target final norm once, then copied output head | Apply copied output head directly; no extra target norm |
 
 For example, public boundary 20 follows completed zero-based block 19. Old ID
 23 follows completed block 23, so it corresponds to boundary 24. Old ID 44 is
 exceptional: it means the normalized final readout, not raw block-44 output.
-Both recipes store a separate teacher state; the public recipe has six context
-features plus teacher supervision, not seven conditioning features.
+Both recipes store their supervision representation separately from context features.
+The public recipe has six context features plus a raw teacher state for supervision,
+not seven conditioning features.
+The old recipe stores a teacher state that is already normalized.
 [Current public capture][public-capture] · [Public dataset split][public-data] ·
 [Public teacher projection][public-backbone] · [Old feature helper][old-features] ·
 [Old teacher alignment][old-forward]
@@ -165,7 +167,7 @@ constructor initialization in the inspected fresh path. Therefore identical
 head dimensions do not imply identical initialization.
 
 The public training path also loads a frozen target final norm for its
-pre-norm teacher states. The old teacher states are already normalized and
+raw teacher states. The old teacher states are already normalized and
 need no copied teacher norm. The publisher reports a common fresh initialization
 but does not provide its exact initialization artifact; the export's recorded
 Transformers version also falls outside the cited training project's dependency

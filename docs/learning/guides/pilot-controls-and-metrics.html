@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pilot controls and measurements, explained</title>
+  <link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+  <nav><a href="../lessons/0002-score-a-saved-response.html">Target replay walkthrough</a> · <a href="drafter-config.html">Model configuration reference</a></nav>
+  <header>
+    <p class="eyebrow">Reference · meanings before comparisons</p>
+    <h1>What the controls and measurements mean</h1>
+    <p class="lead">Use this guide to place each control at response generation, target replay, drafter training, or runtime evaluation.</p>
+    <p>The worked examples connect token choices, saved responses, training visits, parameter updates, and verification counts. Each section answers one planning question with its inputs and result.</p>
+    <p class="caption">These are illustrative inputs, not model measurements or new approved settings. Terms follow the <a href="../../../CONTEXT.md">shared glossary</a>.</p>
+    <p class="caption">If a table or code panel is wider than the screen, scroll it sideways.</p>
+  </header>
+  <nav aria-label="Guide sections"><a href="#stages">Stages</a> · <a href="#sampling-path">Where top-p acts</a> · <a href="#top-p">Top-p example</a> · <a href="#responses-epochs">Responses and epochs</a> · <a href="#collection-time">Munito collection time</a> · <a href="#optimizer">Optimizer example</a> · <a href="#warmup-batch">Warmup and batch</a> · <a href="#controls">Control reference</a> · <a href="#parallel-drafting">Parallel drafting</a> · <a href="#one-check">Verification counts</a> · <a href="#elsi-training">ELSI training</a> · <a href="#eagle3">EAGLE-3 origins</a> · <a href="#measurements">Measurements</a> · <a href="#run">Run the examples</a></nav>
+
+  <section id="stages">
+    <h2>Place the control before comparing values</h2>
+    <p>Each stage produces something the next stage needs. This tells us whether a comparison needs new responses, new features, new training, or another evaluation.</p>
+    <p class="caption">This is the planned offline route, from response collection to evaluation.</p>
+    <div class="step">
+      <h3>Response generation</h3>
+      <p>This stage supplies complete token sequences for later replay. Prompts become saved response tokens. Sampling controls select new tokens while model parameters stay fixed.</p>
+    </div>
+    <div class="step">
+      <h3>Target replay</h3>
+      <p>This stage supplies target states for later drafter training. The target processes the saved prefixes and responses. It neither selects replacement tokens nor updates parameters.</p>
+      <p>A feature cache stores the captured training examples.</p>
+    </div>
+    <div class="step">
+      <h3>Drafter training</h3>
+      <p>This stage changes drafter parameters to reduce loss, the training objective. The optimizer is the parameter-update rule. It uses compatible cached examples to update trainable drafter parameters.</p>
+      <p>The target components stay frozen. A training checkpoint stores drafter parameters and configuration for later use.</p>
+    </div>
+    <div class="step">
+      <h3>Runtime evaluation</h3>
+      <p>This stage measures a trained checkpoint under a serving configuration. Verification is the target's check of proposed tokens. Evaluation prompts produce verified responses and measurements.</p>
+      <p>Serving controls change execution. The checkpoint's parameters stay fixed.</p>
+    </div>
+    <p>An epoch is one pass through the declared training dataset. Another epoch revisits training examples. It does not require new response generation or target replay when the feature cache remains compatible.</p>
+    <p>Loss gradients describe how the loss changes with parameters. The optimizer uses those gradients to update the drafter.</p>
+    <p>Learning rate controls update size. Warmup raises the learning rate during an initial interval. These controls belong to training, even when training uses states collected earlier.</p>
+    <p>Training exposure counts supervised prediction occurrences, including repeats. Equal epoch counts need not give equal exposure when datasets or supervised positions differ.</p>
+    <p class="sources"><a href="https://docs.pytorch.org/tutorials/beginner/basics/optimization_tutorial.html">Epochs, loss gradients, and optimizer updates</a> · <a href="https://huggingface.co/docs/transformers/main_classes/optimizer_schedules#transformers.get_linear_schedule_with_warmup">Learning-rate warmup</a> · <a href="../../research/hosted-generation-and-feature-capture.md">Our proposed stage boundaries</a></p>
+  </section>
+
+  <section id="sampling-path">
+    <h2>Where does top-p act?</h2>
+    <p>Top-p acts on next-token probabilities after the target computes logits and applies the positive sampling temperature. It selects vocabulary candidates, not target layers or stored token positions.</p>
+    <p>Softmax converts scaled logits to probabilities that sum to one.</p>
+    <p>Use the prefix <code>P A</code> from the replay lesson. A teacher state is the normalized representation before the output head. The following path chooses one next token:</p>
+    <pre tabindex="0" aria-label="Next-token generation stages"><code>prefix P A
+  ↓ target blocks
+raw teacher state
+  ↓ final normalization
+teacher state
+  ↓ output head
+logits for 154880 choices
+  ↓ positive-temperature scaling
+scaled logits
+  ↓ Softmax
+probabilities
+  ↓ top-p filter and renormalize
+eligible-token probabilities
+  ↓ sample ONE token
+selected token</code></pre>
+    <p>The head scores 154,880 vocabulary choices from the current teacher state. It does not run each possible next token through all target blocks.</p>
+    <p>Suppose the sampler selects B. The recorded prefix becomes <code>P A B</code>. To obtain its next state, process B with the preceding prefix or its inference state.</p>
+    <p>Generation repeats this path while the response continues. Implementations can combine some probability and filtering operations. Temperature zero uses a separate greedy path, not division by zero.</p>
+    <p>Replay supplies fixed tokens and does not sample replacements. Our approved training loss uses the full, untempered teacher and draft distributions without top-p filtering.</p>
+    <p>Predictive entropy measures next-token uncertainty at a sequence position. Activation Wave selects the highest-entropy 30% of positions for feature analysis. That selection is separate from top-p's vocabulary filtering.</p>
+    <p class="sources"><a href="https://github.com/huggingface/transformers/blob/50e35cc0ca18ec19b80653690de553e6decf74f5/src/transformers/models/glm5_next/modeling_glm5_next.py#L2240-L2258">The target output head</a> · <a href="../../target-contract.md#target-identity-and-features">Vocabulary width</a> · <a href="https://docs.pytorch.org/docs/2.14/generated/torch.nn.Softmax.html">Softmax definition</a> · <a href="https://github.com/vllm-project/speculators/blob/b9c51bcfc134923eae2b6a6f8246ae3500d5c42f/src/speculators/losses/eager.py#L92-L142">Training distributions</a> · <a href="https://arxiv.org/pdf/2610.12939v1#page=4">Entropy-based position selection</a></p>
+  </section>
+
+  <section id="top-p">
+    <h2>Top-p: how much probability stays eligible?</h2>
+    <p>Top-p sampling restricts which next tokens remain eligible. Temperature changes how concentrated their probabilities are. The top-p filter acts after temperature adjustment.</p>
+    <p>Start with four token labels, A/B/C/D, and probabilities 60%, 25%, 10%, and 5%. These teaching values already sum to 100%. Use a threshold of 0.95 to find the retained set.</p>
+    <div class="scroll" role="region" aria-label="Top-p probability example" tabindex="0"><table class="matrix" id="top-p-table">
+      <caption>Keep the smallest highest-probability set that reaches the top-p threshold.</caption>
+      <thead><tr><th scope="col">Token</th><th scope="col">Probability</th><th scope="col">Cumulative probability</th><th scope="col">Eligible at top-p 0.95?</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">A</th><td>60%</td><td>60%</td><td>Yes</td></tr>
+        <tr><th scope="row">B</th><td>25%</td><td>85%</td><td>Yes</td></tr>
+        <tr><th scope="row">C</th><td>10%</td><td>95%</td><td>Yes</td></tr>
+        <tr><th scope="row">D</th><td>5%</td><td>100%</td><td>No</td></tr>
+      </tbody>
+    </table></div>
+    <p>A/B/C reach 95%, so D is excluded. Divide each retained probability by 0.95 so that the remaining probabilities sum to one. The resulting probabilities for A/B/C are approximately 63.1579%, 26.3158%, and 10.5263%.</p>
+    <p>Sample one next token from that retained set. At threshold 0.80, A/B already reach 85%, so only those two remain. At 1.0, the filter removes none of these four tokens.</p>
+    <div class="note">The threshold counts model probability. It does not count vocabulary entries or measure answer correctness. In this example, 0.95 retains three of four tokens.</div>
+    <p>At greedy temperature zero, the inspected vLLM path resets these filters. Changing top-p through that path does not create distinct sampling policies.</p>
+    <details><summary>Recall check: with top-p 0.80, does the model choose both A and B?</summary><p>No. They are the eligible candidates. It samples one next token from that set, then computes new probabilities for the following position.</p></details>
+    <p class="sources"><a href="https://github.com/vllm-project/vllm/blob/4e591657157a021cab997f911d67f50c0d18a71e/vllm/v1/sample/ops/topk_topp_sampler.py#L545-L565">Top-p implementation</a> · <a href="https://github.com/vllm-project/vllm/blob/4e591657157a021cab997f911d67f50c0d18a71e/vllm/sampling_params.py#L615-L620">Greedy handling</a></p>
+  </section>
+
+  <section id="responses-epochs">
+    <h2>How do response count and epochs differ?</h2>
+    <p>Temperature and top-p do not set response count. More responses require separate requests or an explicitly supported multiple-response control.</p>
+    <p>Some APIs use <code>n</code>. Appropriate Transformers generation methods use <code>num_return_sequences</code>. The reviewed Munito schema does not establish support or quota accounting for <code>n &gt; 1</code>.</p>
+
+    <h3>Follow twenty saved examples into training</h3>
+    <p>An epoch revisits saved examples, so count visits separately from collected responses. Use two distinct prompts and retain ten completed responses per prompt. Collect one response per request for this illustration.</p>
+    <p>Assume no retries, filtering, deduplication, dropped examples, or replacement sampling. Each epoch visits each saved example exactly once. The twenty records need not contain twenty distinct texts.</p>
+    <pre id="response-counts" tabindex="0" aria-label="Response collection counts"><code>distinct prompts = 2
+responses per prompt = 10
+saved examples = 2 × 10 = 20
+collection requests = 20</code></pre>
+    <div class="scroll" role="region" aria-label="Epoch and response counts" tabindex="0"><table id="epoch-table">
+      <caption>Both training durations reuse the same compatible feature cache.</caption>
+      <thead><tr><th scope="col">Epochs</th><th scope="col">Saved examples</th><th scope="col">Example visits</th><th scope="col">New generation / replay calls</th></tr></thead>
+      <tbody>
+        <tr><td>3</td><td>20</td><td>60</td><td>0 / 0</td></tr>
+        <tr><td>10</td><td>20</td><td>200</td><td>0 / 0</td></tr>
+      </tbody>
+    </table></div>
+    <p>The twenty collection requests happen once. Extra offline epochs require no further response generation or full target replay when the feature cache stays compatible.</p>
+    <p>Training still computes drafter predictions and teacher logits through the copied frozen components. Zero new collection calls does not mean zero training computation.</p>
+    <p>Example visits do not determine training exposure. Sequence lengths, supervision masks, and chosen draft anchors change the number of supervised predictions.</p>
+
+    <h3>What can a repeated prompt reuse?</h3>
+    <p>Prompt caching can reuse a matching input prefix across requests. Munito applies it automatically, but a hit is not guaranteed. New outputs still consume output-token quota.</p>
+    <p>Divergent response suffixes need their own matching target states. Keep each prompt family entirely in training or entirely in held-out evaluation.</p>
+    <p>Starting with one response per distinct usable input favors prompt coverage before repeated draws. This is a cost/coverage heuristic, not a proven optimum or newly approved policy.</p>
+    <p class="sources"><a href="https://docs.munito.ai/api/createChatCompletion">Munito Chat schema</a> · <a href="https://docs.munito.ai/api-compatibility">Compatibility boundaries</a> · <a href="https://docs.munito.ai/prompt-caching">Automatic prompt caching</a> · <a href="https://huggingface.co/docs/transformers/main/en/main_classes/text_generation">Generation response counts</a> · <a href="https://arxiv.org/html/2602.06036v1#S4.SS2">A drafter study's data-collection example</a></p>
+  </section>
+
+  <section id="collection-time">
+    <h2>How do we estimate Munito collection time?</h2>
+    <p>Collection time depends on both request counts and token counts. Munito's documented free base rates for GLM-5.3-Flash on 2026-10-24 are:</p>
+    <ul>
+      <li>20 requests per minute.</li>
+      <li>100,000 input tokens per minute.</li>
+      <li>15,000 output tokens per minute.</li>
+    </ul>
+    <p>These limits are shared per organization and model. Free eligibility and available capacity remain unverified. The review found no numerical daily/lifetime free allowance or fixed expiry, which does not establish unlimited access.</p>
+    <p class="sources"><a href="https://docs.munito.ai/rate-limits">Base rates and capacity limits</a> · <a href="https://docs.munito.ai/models/zai-org-glm-5-3-flash">Model access and rate table</a></p>
+
+    <h3>Compute a steady-rate planning floor</h3>
+    <p>A steady-rate planning floor uses the slowest of the request, input-token, and output-token constraints. Assume one completion per request, exclusive quota use, enough concurrency, and no retries.</p>
+    <p>Let <code>N</code> be the response count. Let <code>I</code> and <code>O</code> be total input and output tokens. At sustained base rates:</p>
+    <pre tabindex="0" aria-label="Collection planning formula"><code>planning minutes = max(
+    N / 20,
+    I / 100000,
+    O / 15000
+)</code></pre>
+    <p>Collect 1,000 responses with 1,000 input tokens each and an assumed mean of 2,000 output tokens. These inputs give the first scenario:</p>
+    <pre id="quota-example" tabindex="0" aria-label="First quota scenario"><code>request minutes = 50
+input minutes = 10
+output minutes = 400 / 3
+
+planning minutes = 400 / 3
+planning hours ≈ 2.22</code></pre>
+    <div class="scroll" role="region" aria-label="Collection time scenarios" tabindex="0"><table id="quota-table">
+      <caption>Hours are rounded to two decimal places. All scenarios assume 1,000 input tokens per request and the same base rates.</caption>
+      <thead><tr><th scope="col">Responses</th><th scope="col">Assumed mean output tokens</th><th scope="col">Planning hours</th></tr></thead>
+      <tbody>
+        <tr><td>1,000</td><td>2,000</td><td>2.22</td></tr>
+        <tr><td>1,000</td><td>8,000</td><td>8.89</td></tr>
+        <tr><td>10,000</td><td>2,000</td><td>22.22</td></tr>
+        <tr><td>10,000</td><td>8,000</td><td>88.89</td></tr>
+      </tbody>
+    </table></div>
+    <p>The final scenario is approximately 3.70 days. The mean max-effort response length is still unknown. Windows, bursts, spare capacity, queueing, and account restrictions can change elapsed time.</p>
+    <p>These are planning floors under sustained-rate assumptions, not exact wall-clock guarantees. The calculation retains exact fractions and rounds only the displayed hours and days.</p>
+
+    <h3>Count reasoning tokens once</h3>
+    <p>Output-token counts include reasoning and the answer. Munito's <code>completion_tokens</code> already includes reasoning, so do not add the reasoning count again.</p>
+    <p>Include all input tokens conservatively in this estimate. The reviewed documentation does not specify how cached input tokens count against the input-token rate limit.</p>
+    <p>The 50-request/250,000-output-token measurement proposal remains unapproved. It is a collection measurement proposal, not a total training-corpus size.</p>
+    <p>If that output ceiling is entirely consumed, 250,000 output tokens use 1,000 seconds of output quota at the base rate. That is 16 minutes 40 seconds of output quota, not a measured completion time.</p>
+    <p class="sources"><a href="https://docs.munito.ai/reasoning">Reasoning-token accounting</a> · <a href="https://docs.munito.ai/streaming">Completion usage</a> · <a href="https://docs.munito.ai/prompt-caching">Cached input fields</a> · <a href="../../research/hosted-provider-qualification.md">Provider evidence and unverified conditions</a></p>
+  </section>
+
+  <section id="optimizer">
+    <h2>Does the optimizer learn how to update the model?</h2>
+    <p>Humans program the optimizer's update rule. Training learns model parameter values, not a new update algorithm. Backpropagation computes loss gradients through the chain rule.</p>
+    <p>The chain rule combines derivatives along the computation. The optimizer then uses those gradients and its configured learning rate to change trainable parameters.</p>
+    <p class="sources"><a href="https://docs.pytorch.org/tutorials/beginner/basics/optimization_tutorial.html">Programmed optimizer steps</a> · <a href="https://docs.pytorch.org/tutorials/beginner/basics/autogradqs_tutorial.html">Backpropagation and the chain rule</a></p>
+
+    <h3>One complete SGD update</h3>
+    <p>Stochastic gradient descent (SGD) moves parameters against loss gradients. This example shows one update for a small linear model. Its endpoint is a new prediction and a lower loss for the same input.</p>
+    <p>Use input <code>[2, -1]</code>, initial parameters <code>[0.5, 0.25]</code>, numeric target <code>1.5</code>, and learning rate <code>0.1</code>. The numeric target is the desired output here, not the frozen GLM target model.</p>
+    <p>The prediction is the dot product of input and parameters. Define loss as <code>0.5 × (prediction - numeric target)²</code>. Use no bias term.</p>
+    <p>Momentum carries gradient information between updates. Weight decay shrinks weights toward zero. This teaching calculation uses neither, so its update rule is:</p>
+    <pre tabindex="0" aria-label="SGD update rule"><code>new parameter = old parameter
+    - learning rate × loss gradient</code></pre>
+
+    <div class="step" id="optimizer-before">
+      <h3>1. Measure the current error</h3>
+      <p>We need the current prediction before choosing a parameter change. The dot product is <code>2 × 0.5 + (-1) × 0.25</code>. Subtract the numeric target to obtain the error.</p>
+      <p>Squaring that error gives a loss that penalizes either error direction. The factor 0.5 makes its derivative equal the prediction error.</p>
+      <pre id="sgd-before" tabindex="0" aria-label="Prediction and loss before the update"><code>prediction = 0.75
+prediction_error = -0.75
+loss = 0.28125</code></pre>
+    </div>
+    <div class="step" id="optimizer-gradients">
+      <h3>2. Find a direction for each parameter</h3>
+      <p>A loss gradient describes the effect of a small parameter change. For this loss, the derivative with respect to prediction is <code>-0.75</code>. The prediction's derivatives with respect to its parameters are the input values <code>[2, -1]</code>.</p>
+      <p>The chain rule multiplies those derivatives for each parameter: <code>-0.75 × [2, -1]</code>. The result feeds the update rule:</p>
+      <pre id="sgd-gradients" tabindex="0" aria-label="Loss gradients"><code>loss_gradients = [-1.5, 0.75]</code></pre>
+      <p>A small increase in the first parameter lowers this loss. A small decrease in the second parameter also lowers it.</p>
+    </div>
+    <div class="step" id="optimizer-update">
+      <h3>3. Scale the change and update</h3>
+      <p>The learning rate sets how far this rule moves along the gradient. Multiply each loss gradient by 0.1. Subtract the scaled gradients from the original parameters.</p>
+      <pre id="sgd-update" tabindex="0" aria-label="Scaled gradients and updated parameters"><code>scaled_gradients = [
+    -0.15, 0.075
+]
+updated_parameters = [
+    0.65, 0.175
+]</code></pre>
+      <p>Subtracting the negative first step increases the first parameter. Subtracting the positive second step decreases the second parameter.</p>
+    </div>
+    <div class="step" id="optimizer-after">
+      <h3>4. Measure the effect on the same example</h3>
+      <p>Reuse the original input and numeric target so the comparison measures only the parameter change. The new prediction is <code>2 × 0.65 + (-1) × 0.175</code>.</p>
+      <pre id="sgd-after" tabindex="0" aria-label="Prediction and loss after the update"><code>updated_prediction = 1.125
+updated_error = -0.375
+updated_loss = 0.0703125</code></pre>
+      <p>This update reduced the toy loss from 0.28125 to 0.0703125. It does not establish improvement on new examples or show that a trained drafter finished improving.</p>
+    </div>
+    <p>The <a href="pilot-controls-and-metrics/optimizer_example.py">runnable SGD example</a> uses exact fractions throughout this calculation. Our drafter uses its <a href="drafter-config.html#loss">approved loss</a>, rather than this illustrative squared error.</p>
+    <p class="sources"><a href="https://docs.pytorch.org/docs/2.14/generated/torch.optim.SGD.html">SGD without momentum or weight decay</a></p>
+
+    <h3>Why the optimizer name matters</h3>
+    <p>AdamW keeps running statistics of gradients and their squares to rescale updates. It applies weight decay separately. Muon transforms matrix updates using accumulated gradient information before applying them.</p>
+    <p>The same learning-rate number does not imply the same parameter update across SGD, AdamW, and Muon. The programmed transformation matters too.</p>
+    <p>The public Red Hat card reports Muon and AdamW learning rates of 0.001 with a linear schedule. It does not specify a warmup duration or complete effective-batch recipe. Our optimizer, learning rate, warmup, and batch choices remain unchosen.</p>
+    <p class="sources"><a href="https://docs.pytorch.org/docs/2.14/generated/torch.optim.AdamW.html">AdamW update</a> · <a href="https://docs.pytorch.org/docs/2.14/generated/torch.optim.Muon.html">Muon update</a> · <a href="https://huggingface.co/RedHatAI/GLM-5.3-Flash-speculator.dspark-preview/raw/1972f1f0ebb5c1219e0a1f3344d642c857f5dfb4/README.md">Public training report</a></p>
+  </section>
+
+  <section id="warmup-batch">
+    <h2>What do warmup and effective batch size change?</h2>
+    <h3>Warmup controls early update size</h3>
+    <p>Warmup starts with a smaller learning rate and raises it toward the configured schedule. It can reduce early instability while layers and optimizer statistics adjust.</p>
+    <p>Training runs during warmup. Later batches already contribute gradients to later updates. Shuffling and data-mixture sampling control example order and how often examples appear.</p>
+    <p>Its main purpose is not fairness for examples visited later. It also does not guarantee better performance on new examples. A lower training loss alone cannot establish that.</p>
+    <p>Normalization placement and variability in early adaptive updates can both matter. The two cited studies examine these different mechanisms. Neither establishes warmup needs or duration for our RMSNorm/Muon combination.</p>
+    <p class="sources"><a href="https://docs.pytorch.org/tutorials/beginner/basics/optimization_tutorial.html">Training updates</a> · <a href="https://docs.pytorch.org/docs/2.14/data.html#data-loading-order-and-sampler">Example order and sampling</a> · <a href="https://arxiv.org/html/2002.04745v2">Transformer normalization placement</a> · <a href="https://arxiv.org/html/1908.03265v4">RAdam and early adaptive-update variability</a></p>
+
+    <h3>Count examples in one optimizer update</h3>
+    <p>Gradient accumulation combines gradients from several training batches before an update. Data-parallel workers process different examples and combine their gradients for that update.</p>
+    <p>Return to the twenty-example dataset above. Use local batches of five examples, two accumulation passes, and two data-parallel workers. Assume full, equal-sized batches.</p>
+    <pre id="effective-batch-example" tabindex="0" aria-label="Effective batch size calculation"><code>effective batch size
+    = local batch
+    × accumulation passes
+    × data-parallel workers
+    = 5 × 2 × 2
+    = 20 examples per update</code></pre>
+    <p>The formula counts data-parallel workers. GPUs that partition one model do not automatically multiply this example count.</p>
+    <p>For comparison, one accumulation pass gives an effective batch size of 10. The same sixty example visits then produce twice as many updates:</p>
+    <div class="scroll" role="region" aria-label="Effective batch comparison" tabindex="0"><table id="batch-table">
+      <caption>Fixing example visits and fixing update counts are different comparisons.</caption>
+      <thead><tr><th scope="col">Effective batch size</th><th scope="col">Updates for 60 visits</th><th scope="col">Visits in 3 updates</th></tr></thead>
+      <tbody>
+        <tr><td>10</td><td>6</td><td>30</td></tr>
+        <tr><td>20</td><td>3</td><td>60</td></tr>
+      </tbody>
+    </table></div>
+    <p>At fixed example visits, a larger effective batch gives fewer updates. At fixed update count, it processes more examples. Larger batches or proportional learning-rate increases are not automatically better.</p>
+    <p class="sources"><a href="https://docs.pytorch.org/docs/2.14/notes/amp_examples.html#gradient-accumulation">Effective-batch accounting</a> · <a href="https://jmlr.org/papers/v20/18-789.html">Limits to larger-batch benefits</a></p>
+  </section>
+
+  <section id="controls">
+    <h2 id="controls-heading">Controls: what each one changes</h2>
+    <p>A training batch groups examples processed together. Effective batch size counts the examples combined for one optimizer update. Serving concurrency counts requests served at the same time.</p>
+    <div class="scroll" role="region" aria-labelledby="controls-heading" tabindex="0"><table>
+      <caption>Comparing a training recipe needs trained candidates. Runtime-only settings can often reuse a checkpoint.</caption>
+      <thead><tr><th scope="col">Control</th><th scope="col">What it is and does</th><th scope="col">Why it matters</th><th scope="col">Comparison cost</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Generation: temperature / top-p</th><td>Choose how the target samples saved responses. Temperature changes probability concentration. Top-p restricts eligible choices.</td><td>Changes the reasoning and code paths represented in training.</td><td>Collect matching responses and features. Train variants to compare drafting benefits.</td></tr>
+        <tr><th scope="row">Generation: conversation and reasoning history</th><td>Choose which earlier messages and assistant reasoning remain in the next turn's input.</td><td>Changes context, lengths, and what later requests mean. History clearing is inactive without earlier reasoning.</td><td>Changed prefixes need matching responses and states.</td></tr>
+        <tr><th scope="row">Generation and training: length limits</th><td>Bound input, output, or training sequence length. Define how unfinished or oversized records are handled.</td><td>Controls cost and the lengths and difficulty of retained examples.</td><td>Filtering complete records can reuse them. Changed prefixes or missing continuations can require new collection and capture.</td></tr>
+        <tr><th scope="row">Training: data mixture / exposure</th><td>The mixture sets task proportions. Training exposure counts supervised predictions shown during training, including repeats.</td><td>Controls breadth, specialization, and how much practice each task receives.</td><td>Reweight compatible cached examples. Train variants to compare learning.</td></tr>
+        <tr><th scope="row">Training: optimizer / learning rate / warmup / batch</th><td>The optimizer updates parameters. Learning rate scales updates. Warmup raises it initially. Effective batch size counts examples combined per update.</td><td>Controls learning behavior and memory and computation requirements.</td><td>Reuse a compatible feature cache. Train comparison variants.</td></tr>
+        <tr><th scope="row">Capture and training: feature set</th><td>Select the target representations supplied to the drafter and their order. The target still executes its full model.</td><td>Changes available information, projection size, and feature storage and transfer.</td><td>Reuse stored candidates or capture missing ones. Train comparison variants.</td></tr>
+        <tr><th scope="row">Runtime: target / draft temperatures</th><td>The target temperature sets the requested output policy. The draft temperature controls candidate proposals during serving.</td><td>Changes sampled paths and acceptance. Verification must use the actual transformed probabilities.</td><td>If the backend supports the controls correctly, evaluate the existing checkpoint again.</td></tr>
+        <tr><th scope="row">Runtime: verification length</th><td>The number of submitted draft tokens in one verification round.</td><td>More proposals can advance output further but waste work after an early rejection.</td><td>A checkpoint can be reused. A shorter submitted prefix must preserve the trained synthetic input block.</td></tr>
+        <tr><th scope="row">Runtime: concurrency / prompt length</th><td>Serving concurrency counts simultaneous requests. Prompt length counts input and history tokens in the measured workload.</td><td>Changes hardware use and individual waiting time.</td><td>Measure the same checkpoint under the new workload.</td></tr>
+        <tr><th scope="row">Training: loss temperature / loss weights</th><td>Loss temperature changes training probabilities. Loss weights set the relative penalties for different errors.</td><td>Changes the training objective. It does not resample recorded tokens.</td><td>Reuse compatible raw teacher states. Train variants to compare learning.</td></tr>
+        <tr><th scope="row">Training: position weighting</th><td>Scales each prediction loss by its offset within the proposed block.</td><td>Earlier errors prevent later proposals from being retained in that round.</td><td>Reuse compatible cached data. Train a comparison variant.</td></tr>
+        <tr><th scope="row">Training and serving: draft architecture</th><td>Depth counts draft layers. Width counts representation elements. Attention and its window determine which input positions each row can read.</td><td>Changes model capacity and computation. This is separate from choosing a target feature set.</td><td>Train the changed architecture with matching serving behavior. Compatible target features can be reused.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Token alignment, masks, target normalization, stopping, and state recovery after rejection are correctness requirements. An invalid continuation cannot count as a faster configuration.</p>
+    <p class="sources"><a href="../../research/configuration-pilot-plan.md">Detailed pilot audit and source links</a> · <a href="drafter-config.html#loss">Approved loss reference</a></p>
+  </section>
+
+  <section id="one-check">
+    <h2>One verification round: eight submissions, four output tokens</h2>
+    <p>We need separate counts for draft acceptance and response progress. A submitted draft token is a candidate sent for verification. A proposed block groups those candidate continuation tokens.</p>
+    <p>Start with eight submitted tokens, A through H. Assume greedy verification accepts A/B/C, rejects D, and supplies target correction token X. Assume no stopping or length limit trims the result.</p>
+    <p>These are illustrative verification outcomes. The already-confirmed prefix is omitted. A target correction token replaces the first rejected proposal.</p>
+    <pre id="verification-sequence" tabindex="0" aria-label="Illustrative verification outcome"><code>Draft submits:       A B C D E F G H
+Target accepts:      A B C
+At D:                reject; produce X instead
+Append to output:    A B C X
+Discard from block:        D E F G H</code></pre>
+    <div class="scroll" role="region" aria-label="Verification counts" tabindex="0"><table id="verification-table">
+      <caption>The same verification round has two different useful counts.</caption>
+      <thead><tr><th scope="col">Measurement</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Submitted draft tokens</th><td>8</td><td>Eight candidate tokens were passed for checking.</td></tr>
+        <tr><th scope="row">Accepted draft tokens</th><td>3</td><td>Only A/B/C survive as draft-generated output.</td></tr>
+        <tr><th scope="row">Draft-token acceptance fraction</th><td>3 / 8 = 37.5%</td><td>The fraction of submitted draft tokens accepted.</td></tr>
+        <tr><th scope="row">Verification progress</th><td>4</td><td>Three accepted draft tokens plus one target correction token.</td></tr>
+      </tbody>
+    </table></div>
+    <p>The result is <code>A B C X</code>: three accepted draft tokens, but four added output tokens. Verification progress counts all output tokens added by the round.</p>
+    <p>E–H are not necessarily independently wrong. They followed D. Replacing D invalidates that proposed continuation.</p>
+    <p>For a comparison, suppose all eight submitted tokens are accepted. A target bonus token is an extra token after full acceptance. If the target emits bonus token I, the round adds nine tokens.</p>
+    <p>Stopping and length limits can prevent the extra token. Count the tokens actually retained. Record verification acceptance and later output trimming separately.</p>
+    <p>If eight guesses were computed but only four submitted, the submitted-token denominator is four. Record unused guesses separately because computing them still costs work.</p>
+    <details><summary>Recall check: does 37.5% acceptance mean only 37.5% of the final answer is correct?</summary><p>No. It measures how many submitted draft tokens passed verification. The target can still produce a correct or incorrect answer. Answer quality is a separate measurement.</p></details>
+    <p class="sources"><a href="https://github.com/vllm-project/vllm/blob/4e591657157a021cab997f911d67f50c0d18a71e/vllm/v1/sample/rejection_sampler.py#L821-L847">Greedy prefix verification</a> · <a href="https://github.com/vllm-project/vllm/blob/4e591657157a021cab997f911d67f50c0d18a71e/vllm/v1/sample/rejection_sampler.py#L926-L967">Sampled acceptance and recovery</a></p>
+  </section>
+
+  <section id="parallel-drafting">
+    <h2>Does parallel drafting make longer blocks free?</h2>
+    <p>No. DSpark computes its expensive backbone and base logits across synthetic input rows in parallel. Its layers still execute in sequence.</p>
+    <p>Sequential correction adjusts logits using the previous token. Base logits are the scores before that adjustment. DSpark's Markov head applies this correction as proposed tokens become available.</p>
+    <p>During generation, the previous sampled token feeds the next correction and sampling step. Those lightweight steps are sequential, even when the backbone processes the rows together.</p>
+    <p>EAGLE-style drafting is autoregressive: later drafter computations use earlier proposed tokens. The two methods place sequential work in different parts of the computation.</p>
+    <p class="sources"><a href="https://arxiv.org/html/2607.05147v1#S3.SS1">DSpark's parallel backbone and sequential correction</a> · <a href="https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/deepspec/modeling/dspark/markov_head.py#L55-L90">Markov head</a> · <a href="https://arxiv.org/html/2503.01840v3#S3.SS1">EAGLE-3 drafting</a> · <a href="https://arxiv.org/html/2602.06036v1">DFlash baseline</a></p>
+
+    <h3>Keep the three lengths separate</h3>
+    <p>The synthetic input block is the drafter's anchor and mask rows. The proposed block contains its candidate continuation tokens. Verification length counts candidates submitted to the target.</p>
+    <p>Our approved baseline has an anchor plus seven mask rows and proposes eight successors. Its initial verification length is eight. DFlash's usual sixteen-row input instead produces fifteen proposals.</p>
+    <p>More synthetic rows add attention, representation, and output-head work. Parallel execution does not imply constant cost.</p>
+
+    <h3>Reuse the same A–H example with a shorter submitted prefix</h3>
+    <p>Keep the eight-row synthetic input block and all eight sampled proposals. Reuse the previous outcomes: accept A/B/C, reject D, and retain correction X without stopping.</p>
+    <p>The verifier input contains the known anchor plus the submitted proposals. With verification length four, that input is <code>anchor A B C D</code>. It contains five rows, but only four proposed tokens.</p>
+    <div class="scroll" role="region" aria-label="Verification length comparison" tabindex="0"><table id="verification-length-table">
+      <caption>Both rows retain A B C X under these supplied outcomes.</caption>
+      <thead><tr><th scope="col">Synthetic input rows</th><th scope="col">Proposed tokens</th><th scope="col">Verification length</th><th scope="col">Verifier input rows</th><th scope="col">Draft-token acceptance fraction</th><th scope="col">Verification progress</th></tr></thead>
+      <tbody>
+        <tr><td>8</td><td>8</td><td>8</td><td>9</td><td>37.5%</td><td>4</td></tr>
+        <tr><td>8</td><td>8</td><td>4</td><td>5</td><td>75.0%</td><td>4</td></tr>
+      </tbody>
+    </table></div>
+    <p>The percentage rises because the submitted-token denominator shrinks. This does not establish a faster runtime or a better trained drafter.</p>
+    <p>The full eight-row backbone computation still happens. The inspected DeepSpec path also samples before truncating, so that sampling work is already paid.</p>
+    <p>Reducing the synthetic input block itself changes bidirectional representations. It is a different change from submitting a shorter prefix of an eight-row result.</p>
+    <p>No runtime timing exists for our custom model. Acceptance alone cannot identify a universally best verification length.</p>
+    <p class="sources"><a href="../../research/first-drafter-recommendation.md#approved-model-contract">Our eight-row contract</a> · <a href="https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/deepspec/eval/dspark/draft_ops.py#L96-L153">Sampling before truncation</a> · <a href="https://github.com/vllm-project/speculators/blob/b9c51bcfc134923eae2b6a6f8246ae3500d5c42f/src/speculators/models/dflash/attention.py#L42-L100">Bidirectional input visibility</a></p>
+  </section>
+
+  <section id="elsi-training">
+    <h2>Did Activation Wave train working drafters?</h2>
+    <p>Yes. Activation Wave reports training EAGLE-style drafters for the selected feature sets, including an explicit low-entropy control.</p>
+    <p>Distillation trains a model to imitate another model's outputs or representations. The authors report ShareGPT and UltraChat distillation data and eight H100 GPUs.</p>
+    <p>The 200 ShareGPT examples support feature selection. They are not a stated full training corpus of only 200 examples.</p>
+    <p>A full drafter means a working proposal network here. It does not establish full-target retraining or that every comparison finished improving.</p>
+    <p>The paper does not say whether training starts from new or previously trained parameters. Its full training-corpus size and supervised exposure remain unspecified.</p>
+    <p>It also leaves the optimizer, freezing policy, complete architecture, and step count unspecified. Learning curves, seed repeats, and complete stopping and checkpoint-selection rules are missing.</p>
+    <p>Acceptance tests show functioning drafters at the tested checkpoints. They cannot establish that all variants finished improving. The missing details do not prove undertraining.</p>
+    <p class="sources"><a href="https://arxiv.org/pdf/2610.12939v1#page=3">Feature-set method</a> · <a href="https://arxiv.org/pdf/2610.12939v1#page=4">Selection procedure</a> · <a href="https://arxiv.org/pdf/2610.12939v1#page=6">Reported training setup</a> · <a href="https://arxiv.org/pdf/2610.12939v1#page=7">Controls and reported results</a> · <a href="https://arxiv.org/pdf/2610.12939v1#page=8">Acceptance results</a></p>
+
+    <h3>Follow one feature set into the drafter</h3>
+    <p>The paper gives the example feature set <code>S = {5, 23, 35}</code>. These paper labels do not establish actual capture hooks for GLM.</p>
+    <p>Each feature is a token-by-width matrix. Let <code>T</code> count token positions and <code>d</code> count elements per feature vector. Concatenation gives shape <code>T × 3d</code>, then a learned context projection returns shape <code>T × d</code>.</p>
+    <p>A context projection maps concatenated features into the drafter's hidden width. Training learns its coefficients and the drafter's use of those features. Feature selection chooses the inputs.</p>
+
+    <h3>Illustrative inputs and endpoint</h3>
+    <p>Use two token positions and width two, so <code>T = 2</code> and <code>d = 2</code>. The three matrices below are chosen teaching values, not captured model outputs. Their rows refer to the same two token positions.</p>
+    <pre id="feature-inputs" tabindex="0" aria-label="Three illustrative context features"><code>F5 = [[1, 2],
+      [3, 4]]
+
+F23 = [[5, 6],
+       [7, 8]]
+
+F35 = [[9, 10],
+       [11, 12]]</code></pre>
+    <p><code>F5</code>, <code>F23</code>, and <code>F35</code> name the matrices for the three paper labels. Columns hold the two elements of each feature vector.</p>
+    <p>Use the following fixed context projection matrix <code>W</code> with no bias term. Rows match the six concatenated input elements. Columns match the two output elements.</p>
+    <pre id="projection-input" tabindex="0" aria-label="Chosen context projection matrix"><code>W = [[ 1,  0],  # F5 element 1
+     [ 0,  1],  # F5 element 2
+     [ 1,  1],  # F23 element 1
+     [ 0, -1],  # F23 element 2
+     [-1,  0],  # F35 element 1
+     [ 1,  2]]  # F35 element 2</code></pre>
+    <p>The endpoint is one two-element projected vector for each original token position. The following steps preserve those row identities.</p>
+    <div class="step" id="feature-concatenation">
+      <h3>1. Combine features without mixing token positions</h3>
+      <p>Concatenation lets the projection read all three features for the same token. Keep the order 5, 23, 35 in every row.</p>
+      <pre id="concatenated-features" tabindex="0" aria-label="Concatenated features"><code>C = [[1, 2, 5, 6, 9, 10],
+     [3, 4, 7, 8, 11, 12]]
+
+shape = 2 × 6</code></pre>
+    </div>
+    <div class="step" id="feature-projection">
+      <h3>2. Return to the drafter's width</h3>
+      <p>The drafter expects two elements per position in this illustration. Multiply <code>C</code> by <code>W</code> to combine the six inputs into two outputs.</p>
+      <p>The first output row is <code>[1 + 5 - 9 + 10, 2 + 5 - 6 + 20]</code>. Each term comes from that token's input row and the corresponding projection weight.</p>
+      <pre id="projected-features" tabindex="0" aria-label="Projected context features"><code>C × W = [[7, 21],
+         [11, 27]]
+
+shape = 2 × 2</code></pre>
+      <p>Both original token positions now have a vector at the drafter's width. In training, the projection matrix is learned. The fixed matrix here only demonstrates the operation.</p>
+    </div>
+    <p>A conditioned drafter uses these projected features with its other inputs to propose tokens. The selected feature set stays fixed when evaluating that trained variant.</p>
+    <p>A budgeted comparison needs the actual approved drafter architecture, held-out learning curves, target verification, and explicit checkpoint selection. A toy surrogate cannot decide the final feature ranking. A short run that still fits its training data poorly can also give an unstable ranking.</p>
+    <p class="sources"><a href="https://arxiv.org/pdf/2610.12939v1#page=3">Concatenation and context projection</a> · <a href="../../research/elsi-evaluation-review.md">Detailed paper review and evidence limits</a> · <a href="pilot-controls-and-metrics/feature_projection_example.py">Runnable projection example</a></p>
+  </section>
+
+  <section id="eagle3">
+    <h2>Where did EAGLE-3's three feature depths come from?</h2>
+    <p>The inspected code uses deterministic low, middle, and high depths. It does not draw three random layers.</p>
+    <p>The authors motivate this mixture because the final feature closely follows the immediate next-token objective. Drafting must also predict farther ahead. Their fusion ablation supports combining depths over using the final feature alone.</p>
+    <p>For a 32-block model, the inspected code captures states after 2, 16, and 29 blocks complete. Those follow zero-based blocks 1, 15, and 28. The <a href="../../research/elsi-evaluation-review.md">research review</a> records the capture and tuple-index conventions.</p>
+    <p>The exact offsets and optimality of three features are not explained. The ablation does not compare every feature count or every possible layer combination.</p>
+    <p>Its learned context projection maps <code>3d</code> elements to <code>d</code>. Three context features do not mean three layers inside the drafter. Our approved six-feature control remains separate.</p>
+    <p class="sources"><a href="https://arxiv.org/html/2503.01840v3#S1">Authors' motivation</a> · <a href="https://arxiv.org/html/2503.01840v3#S3.SS1">Feature fusion</a> · <a href="https://arxiv.org/html/2503.01840v3#S4.T2">Fusion ablation</a> · <a href="https://github.com/SafeAILab/EAGLE/blob/91ae5f2ffa44a6e2cf50b7a1d19d899c7bbd5817/eagle/model/modeling_llama_kv.py#L1132-L1183">Capture points in code</a> · <a href="https://github.com/SafeAILab/EAGLE/issues/213#issuecomment-2829591857">Maintainer explanation</a></p>
+  </section>
+
+  <section id="measurements">
+    <h2>What each measurement tells us</h2>
+    <div class="scroll" role="region" aria-label="Measurement definitions" tabindex="0"><table>
+      <caption>Keep the units, counting rules, and comparison conditions beside every result.</caption>
+      <thead><tr><th scope="col">Measurement</th><th scope="col">Plain-English meaning</th><th scope="col">Why record it?</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Accepted / submitted draft tokens</th><td>How much of the drafter's proposed work survives checking.</td><td>Shows proposal efficiency, not answer correctness or speed by itself.</td></tr>
+        <tr><th scope="row">Mean verification progress</th><td>Total added output tokens divided by the number of verification rounds. Include target corrections and bonuses when retained.</td><td>Shows how far each round advances the response. Report how stop tokens and length limits affect counts.</td></tr>
+        <tr><th scope="row">End-to-end latency</th><td>Time from request submission to the declared completion event.</td><td>This measures the user's wait. State whether it includes network and queue time.</td></tr>
+        <tr><th scope="row">Time to first token</th><td>Time until the first streamed output event. It can contain reasoning tokens.</td><td>Measures responsiveness. Time to the first final-answer token is a separate measurement.</td></tr>
+        <tr><th scope="row">Decode tokens per second</th><td>How quickly output tokens arrive after output begins, using declared timing boundaries.</td><td>Separates ongoing generation speed from initial waiting time. Streaming chunks can contain several tokens.</td></tr>
+        <tr><th scope="row">Aggregate throughput</th><td>Total output tokens across all requests divided by elapsed time.</td><td>Measures bulk capacity. Serving more requests together can raise throughput while individual requests wait longer.</td></tr>
+        <tr><th scope="row">Output lengths</th><td>Reasoning-token, answer-token and total-token counts.</td><td>A faster token rate can still mean a longer wait if the response grows substantially.</td></tr>
+        <tr><th scope="row">Cutoff and error rates</th><td>How often requests hit limits or fail, rather than finish naturally.</td><td>Stopping early must not count as a successful speed improvement.</td></tr>
+        <tr><th scope="row">Answer quality</th><td>Whether the output solves the task. Examples include passing tests, correct math, and the required format.</td><td>Agreement with the target does not establish correctness of the target's answer.</td></tr>
+        <tr><th scope="row">Domain and length breakdowns</th><td>The same measurements separately for code, math, general tasks, short and long contexts, and response segments.</td><td>An overall mean can hide regressions in a smaller or harder group.</td></tr>
+        <tr><th scope="row">Counts and uncertainty</th><td>The evidence behind each result and its variation across prompts, samples, or training runs.</td><td>A small numerical lead can reflect measurement variation.</td></tr>
+      </tbody>
+    </table></div>
+    <p>Libraries do not always use the same names or formulas. DeepSpec's inspected <code>verify_rate</code> includes target-generated progress in its ratio. It differs from our draft-token acceptance fraction.</p>
+    <p>Record the formula beside each external field name. This preserves the implementation's identifier while making its meaning explicit.</p>
+    <p>Correct exact speculation preserves the chosen target's output distribution. Changing target temperature changes that policy. Compare acceleration against target-only decoding under the same policy, hardware, and workload.</p>
+    <p class="sources"><a href="https://github.com/vllm-project/vllm/blob/4e591657157a021cab997f911d67f50c0d18a71e/docs/benchmarking/cli.md#understanding-the-latency-metrics">Timing and reasoning-stream definitions</a> · <a href="https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/deepspec/eval/base_evaluator.py#L407-L490">Example counter conventions</a> · <a href="https://arxiv.org/abs/2211.17192v2">Speculative sampling correctness</a></p>
+  </section>
+
+  <section id="run">
+    <h2>Run the same examples</h2>
+    <p>Each script computes the displayed results from the stated inputs. They use exact fractions or integers for arithmetic and round only displayed values.</p>
+    <p>From the repository root, run the <a href="pilot-controls-and-metrics/pilot_examples.py">top-p and verification examples</a>:</p>
+    <pre tabindex="0" aria-label="Run the pilot arithmetic examples"><code>python docs/learning/guides/pilot-controls-and-metrics/pilot_examples.py</code></pre>
+    <p>Run the <a href="pilot-controls-and-metrics/collection_examples.py">response, epoch, batch, and quota calculations</a>:</p>
+    <pre tabindex="0" aria-label="Run the collection and counting examples"><code>python docs/learning/guides/pilot-controls-and-metrics/collection_examples.py</code></pre>
+    <p>Run the <a href="pilot-controls-and-metrics/optimizer_example.py">SGD update</a>:</p>
+    <pre tabindex="0" aria-label="Run the optimizer example"><code>python docs/learning/guides/pilot-controls-and-metrics/optimizer_example.py</code></pre>
+    <p>Run the <a href="pilot-controls-and-metrics/feature_projection_example.py">context projection and EAGLE-3 index calculation</a>:</p>
+    <pre tabindex="0" aria-label="Run the feature projection example"><code>python docs/learning/guides/pilot-controls-and-metrics/feature_projection_example.py</code></pre>
+    <p>These scripts perform local arithmetic. They do not call a provider, capture target states, or train the drafter.</p>
+  </section>
+
+  <footer>
+    <p>The scripts reproduce illustrative arithmetic. They do not establish the behavior of a trained GLM drafter. Reported paper experiments belong to the cited authors.</p>
+    <p>Ask the agent about any unfamiliar control or measurement. Define each control before choosing its value.</p>
+    <p><a href="../lessons/0002-score-a-saved-response.html">Return to the replay walkthrough</a> · <a href="../../research/elsi-evaluation-review.md">How the ELSI paper tested its layer sets</a></p>
+  </footer>
+</main>
+</body>
+</html>

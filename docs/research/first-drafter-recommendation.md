@@ -163,7 +163,7 @@ be its unweighted mean over four mHC streams.
 | Context projection | Concatenate six vectors; bias-free `24576 -> 4096`, then draft RMSNorm; each draft layer forms its context K/V |
 | Seven-feature candidates | Same model except context projection input width becomes 28,672 and its ordered feature definitions change |
 | Stream reduction | Unweighted mean of completed mHC streams; no separate target-final-normalization operation on the initial six context taps |
-| Separate teacher payload | `M45`, before final target normalization; not an extra conditioning tap |
+| Separate raw teacher state | `M45`, before final target normalization; not an extra conditioning tap |
 | Teacher logits | Copied frozen target final RMSNorm applied once to `M45`, then copied frozen output head |
 | Token alignment | Synthetic row `j` predicts token `a+j+1`; teacher state comes from position `a+j` |
 | Sequential correction | Vanilla Markov, rank 256; previous-token embedding then vocabulary-wide additive logit correction |
@@ -224,7 +224,7 @@ Those definitions must remain explicit through implementation.
 
 1. Capture all 45 completed raw stream means, `M1...M45`, on a representative
    analysis set. Keep normalization status and token alignment explicit.
-2. Keep the final normalized readout `R45 = target_norm(M45)` separately labelled.
+2. Keep the teacher state `R45 = target_norm(M45)` separately labelled.
    A mixed analysis pool may include it as an additional candidate; the primary
    raw-only pool and any mixed-pool rankings must remain distinguishable.
 3. Run corrected ELSI/ELSI-C at cardinalities six and seven, with common valid-token

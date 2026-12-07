@@ -8,33 +8,39 @@
 </head>
 <body>
 <main>
-  <nav><a href="../lessons/0001-follow-one-token-through-mhc.html">Four-stream mHC worked example</a></nav>
+  <nav><a href="../lessons/0001-follow-one-token-through-mhc.html">Four-stream mHC worked example</a> · <a href="pilot-controls-and-metrics.html#stages">Training stages and controls</a></nav>
   <header>
     <p class="eyebrow">Quick reference · approved first-run settings</p>
     <h1>What those configuration words mean</h1>
-    <p class="lead">The selected initial values describe our drafter. They are not all properties of GLM itself or requirements of DSpark.</p>
+    <p class="lead">Use this guide to read the approved drafter configuration. Follow representations into attention and the MLP, then follow probabilities into the training loss.</p>
+    <p>The selected values describe our experimental drafter. They are not universal DSpark requirements or all properties of GLM itself.</p>
+    <p class="caption">Terms follow the <a href="../../../CONTEXT.md">shared glossary</a>. The numerical examples use illustrative inputs. A <a href="drafter-config/configuration_examples.py">runnable example file</a> computes their results without model weights.</p>
+    <p class="caption">If a table or code panel is wider than the screen, scroll it sideways.</p>
   </header>
   <nav aria-label="Reference topics"><a href="#mlp">Gated SiLU</a> · <a href="#heads">Attention heads</a> · <a href="#rope">RoPE theta</a> · <a href="#stops">Stop IDs</a> · <a href="#loss">Loss</a> · <a href="#position">Position weighting</a></nav>
 
   <section id="mlp">
     <h2>Gated SiLU MLP, width 12,288</h2>
-    <p><strong>SiLU</strong> is an activation function. <strong>ELSI-C</strong> is a separate analysis method for selecting target layers. They are not the same term.</p>
-    <p>An MLP is the feed-forward network that transforms each token's representation. In the selected gated MLP:</p>
-    <pre><code>up   = x @ W_up             # 4,096 numbers → 12,288
+    <p>An MLP transforms each token's representation. An activation function adds nonlinear behavior between linear transformations. SiLU is the sigmoid linear unit activation function.</p>
+    <p>The gated SiLU MLP lets one branch modify the other before the final projection. Start with input vector <code>x</code>, which has 4,096 elements. The result also has 4,096 elements.</p>
+    <p><code>W_up</code> and <code>W_gate</code> are learned matrices with 4,096 rows and 12,288 columns. <code>W_down</code> has 12,288 rows and 4,096 columns. Rows match input elements, while columns match output elements.</p>
+    <p><code>@</code> means matrix multiplication. <code>*</code> multiplies matching elements. Here, <code>z</code> is one input element. Sigmoid is the function <code>1 / (1 + exp(-z))</code>, where <code>exp</code> is the exponential function.</p>
+    <pre tabindex="0" aria-label="Gated SiLU MLP shapes"><code>up   = x @ W_up             # 4,096 numbers → 12,288
 gate = SiLU(x @ W_gate)     # 4,096 numbers → 12,288
 out  = (up * gate) @ W_down # 12,288 numbers → 4,096
 
 SiLU(z) = z * sigmoid(z)</code></pre>
-    <p><code>@</code> is matrix multiplication; <code>*</code> is element-by-element multiplication. The gate continuously modifies the expanded features. SiLU can be negative or greater than one: this is not a binary switch or a percentage restricted to zero through one.</p>
-    <p><strong>Width 12,288 means 12,288 intermediate features per token.</strong> Both branches have that width; their product has the same width. It does not count tokens, streams, or experts. This gated form is also called SwiGLU.</p>
+    <p>The formula shows shapes and operations, not chosen values for the learned matrices. SiLU can produce negative values or values greater than one. Its result is not a probability.</p>
+    <p>Width 12,288 counts intermediate features per token. Both branches and their product have that width. The source paper calls this gated form SwiGLU.</p>
+    <p>ELSI-C is a separate method for selecting target context features. Its name does not refer to the SiLU activation function.</p>
     <p class="sources"><a href="https://arxiv.org/html/2002.05202v1#S2">Gated-FFN paper</a> · <a href="https://arxiv.org/abs/2610.12939v1">ELSI/ELSI-C paper</a></p>
   </section>
 
   <section id="heads">
     <h2>Query heads and KV heads</h2>
-    <p>Each query head computes its own pattern of attention over available positions, producing its own output vector. A KV head provides one set of key and value representations.</p>
-    <p>These come from learned projections. For our selected 64-head, 64-dimensional layout, the query projection produces 4,096 numbers, then reshapes them into 64 groups of 64. We do not simply chop the original input into fixed semantic categories.</p>
-    <div class="scroll"><table>
+    <p>Query heads let different learned queries combine information from available positions. A query head computes attention weights over key vectors. A KV head supplies key and value vectors.</p>
+    <p>For the selected layout, the query projection produces 4,096 numbers. It reshapes them into 64 groups of 64. These learned projections do not assign fixed semantic jobs to the groups.</p>
+    <div class="scroll" role="region" aria-label="Query and KV head arrangements" tabindex="0"><table>
       <caption>Different ways to share the key/value representations</caption>
       <thead><tr><th scope="col">Arrangement</th><th scope="col">Example</th><th scope="col">What is shared?</th></tr></thead>
       <tbody>
@@ -43,79 +49,130 @@ SiLU(z) = z * sigmoid(z)</code></pre>
         <tr><th scope="row">Multi-query attention</th><td>64 query / 1 KV</td><td>All query heads share one KV pair.</td></tr>
       </tbody>
     </table></div>
-    <pre><code>query head 1 ─┐
+    <pre tabindex="0" aria-label="Shared keys and values"><code>query head 1 ─┐
 query head 2 ─┼─ read the same keys and values
 query head 3 ─┘
 
-Different queries → different attention weights → different outputs.</code></pre>
-    <p>Sharing K/V saves their stored representations. With equal dimensions and precision, eight KV heads need one-eighth the K/V-cache storage of 64 KV heads; total model memory does not shrink by that factor.</p>
-    <details><summary>A tiny example with two query heads sharing K/V</summary><p>Use keys <code>(1,0)</code> and <code>(0,1)</code>, with scalar values ten and twenty. Query <code>(1,0)</code> favors the first; query <code>(0,1)</code> favors the second. Scaled dot-product attention produces approximately <strong>13.302</strong> and <strong>16.698</strong>. Same K/V, different results.</p></details>
+Different queries → different attention weights → different weighted-value results.</code></pre>
+    <p>Sharing KV heads reduces stored key and value representations in inference state. With equal dimensions and precision, eight KV heads use one-eighth the storage of 64. Total model memory does not shrink by that factor.</p>
+    <details id="shared-kv-example"><summary>A tiny example with two query heads sharing K/V</summary>
+      <p>We want two different results from the same stored keys and values. Use queries <code>(1,0)</code> and <code>(0,1)</code>. Use the same key vectors <code>(1,0)</code> and <code>(0,1)</code> for both queries.</p>
+      <p>The two keys correspond to values <code>10</code> and <code>20</code>, in that order. Values have one element here to keep the arithmetic small. These are illustrative inputs, not learned model values.</p>
+      <p>Compute query-key dot products. Divide them by <code>sqrt(2)</code> to obtain attention scores. The divisor uses the query vector's two elements. Softmax converts those scores to attention weights that sum to one.</p>
+      <pre id="shared-kv-results" tabindex="0" aria-label="Shared KV calculation"><code>query 1 attention scores
+    ≈ [0.707107, 0]
+query 2 attention scores
+    ≈ [0, 0.707107]
+
+query 1 attention weights
+    ≈ [0.669762, 0.330238]
+query 2 attention weights
+    ≈ [0.330238, 0.669762]
+
+weighted-value results
+    ≈ [13.302, 16.698]</code></pre>
+      <p>Multiply each value by its attention weight. Add the products. The queries favor different positions, so they produce different weighted-value results.</p>
+      <p>These results precede the attention output projection. The attention output is the result after that projection. The output hidden state also includes the surrounding residual update.</p>
+      <p class="caption">The example keeps full precision during arithmetic and rounds only these displayed results.</p>
+    </details>
     <p class="sources"><a href="https://arxiv.org/html/2305.13245v3#S2.SS2">GQA paper</a> · <a href="https://github.com/vllm-project/speculators/blob/b9c51bcfc134923eae2b6a6f8246ae3500d5c42f/src/speculators/models/dflash/model_definitions.py#L56-L154">Projections and head reshaping</a></p>
   </section>
 
   <section id="rope">
     <h2>RoPE theta 10,000</h2>
-    <p>RoPE rotates pairs of query/key coordinates as token position advances. Think of several clock hands moving at different speeds. Relative position changes how the rotated queries and keys match.</p>
-    <p><strong>Theta sets the spread of those rotation speeds.</strong> For default RoPE, frequency for pair <code>i</code> is <code>theta ** (-2*i/d)</code>, where <code>d</code> is the number of rotating dimensions.</p>
-    <p>For an eight-dimensional toy with theta 10,000, the four speeds are:</p>
-    <pre><code>1, 0.1, 0.01, 0.001 radians per token position
+    <p>RoPE supplies position information through rotations of query and key element pairs. Relative position changes how the rotated queries and keys match. RoPE theta controls the spread of rotation rates.</p>
+    <p>For default RoPE, pair <code>i</code> has frequency <code>theta ** (-2*i/d)</code>. Here, <code>d</code> counts rotating dimensions and <code>i</code> starts at zero. Each pair uses two elements.</p>
+    <p>Use eight rotating dimensions, theta 10,000, and position 10 for this illustration. The four pairs have indices 0 through 3. Multiplying each frequency by position gives its rotation angle. A radian is a unit of angle.</p>
+    <pre id="rope-results" tabindex="0" aria-label="RoPE frequencies and angles"><code>Radians per token position:
+1, 0.1, 0.01, 0.001
 
 At position 10, their angles are:
 10, 1, 0.1, 0.01 radians</code></pre>
-    <p>Our selected 64-dimensional heads have 32 rotating coordinate pairs. Theta is not a maximum context length or a numerical precision setting. Increasing it changes different frequencies by different factors; it does not guarantee better long-context behavior.</p>
+    <p>Our selected 64-dimensional heads have 32 rotating element pairs. The eight-dimensional example shows the frequency calculation at a smaller size.</p>
+    <p>Theta does not specify maximum context length or numerical precision. Increasing it changes different frequencies by different factors. Better behavior on long contexts requires model evidence.</p>
     <p class="sources"><a href="https://arxiv.org/html/2104.09864v5#S3.SS2.SSS2">RoFormer equations</a></p>
   </section>
 
   <section id="stops">
     <h2>Stop IDs</h2>
-    <p>A model produces vocabulary IDs. Some IDs represent protocol markers rather than ordinary words. The generation configuration says which markers end the current generation.</p>
-    <table>
+    <p>Stop IDs tell generation when to end the current response. Each is a vocabulary identifier configured to stop generation. Their token strings can mark different conversation boundaries.</p>
+    <div class="scroll" role="region" aria-label="Pinned stop IDs" tabindex="0"><table id="stop-id-table">
       <caption>Exact pinned GLM-5.3-Flash stopping IDs</caption>
       <thead><tr><th scope="col">ID</th><th scope="col">Token</th><th scope="col">Meaning</th></tr></thead>
       <tbody>
-        <tr><td>154820</td><td><code>&lt;|endoftext|&gt;</code></td><td>End-of-text marker; also configured as padding.</td></tr>
+        <tr><td>154820</td><td><code>&lt;|endoftext|&gt;</code></td><td>End-of-text marker. Also configured as padding.</td></tr>
         <tr><td>154827</td><td><code>&lt;|user|&gt;</code></td><td>Boundary for the next user turn.</td></tr>
         <tr><td>154829</td><td><code>&lt;|observation|&gt;</code></td><td>Observation/tool-result boundary, relevant to tool handoff.</td></tr>
       </tbody>
-    </table>
+    </table></div>
     <p>All are stopping IDs, but they have different protocol meanings. The internal draft-mask row 154856 is separate. The tokenizer's actual <code>[MASK]</code> string has ID 154821.</p>
     <p class="sources"><a href="https://huggingface.co/zai-org/GLM-5.3-Flash/blob/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/tokenizer.json#L5-L94">Token strings</a> · <a href="https://huggingface.co/zai-org/GLM-5.3-Flash/blob/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/generation_config.json">Generation configuration</a></p>
   </section>
 
   <section id="loss">
     <h2>Loss: the score training tries to reduce</h2>
-    <p>A loss is a numerical objective. Training changes the drafter's parameters to reduce it. Our selected baseline combines three signals:</p>
+    <p>A loss is the numerical objective that training reduces. Our baseline teaches both token prediction and a confidence estimate. It combines three signals:</p>
     <ul>
-      <li><strong>Cross-entropy:</strong> reward probability assigned to the teacher's most likely next token.</li>
-      <li><strong>Total variation:</strong> make the draft's whole token-probability distribution closer to the teacher's.</li>
-      <li><strong>Confidence loss:</strong> train the extra head to estimate acceptance probability.</li>
+      <li>Teacher-argmax cross-entropy penalizes low probability for the teacher's most likely token.</li>
+      <li>Total variation measures the difference between the teacher and draft distributions.</li>
+      <li>Confidence loss trains the confidence estimate toward distribution overlap.</li>
     </ul>
-    <pre><code>teacher probabilities: [0.8, 0.2]
+    <p>For possible next tokens A and B, use teacher probabilities <code>[0.8, 0.2]</code> and draft probabilities <code>[0.6, 0.4]</code>. Assume predicted confidence <code>0.7</code>. All three inputs are teaching values for one prediction position.</p>
+    <p>The teacher prefers A, so teacher-argmax cross-entropy uses the draft probability <code>0.6</code>. Distribution overlap is the probability shared by both distributions. It equals one minus total variation.</p>
+    <p>Binary cross-entropy (BCE) compares a predicted probability with its target. Here, predicted confidence is <code>c = 0.7</code> and its target is overlap <code>y = 0.8</code>. Use natural logarithms for <code>log</code>.</p>
+    <p>Use the approved loss weights: <code>0.1 × teacher-argmax cross-entropy + 0.9 × TV + 1.0 × confidence BCE</code>.</p>
+    <pre id="loss-results" tabindex="0" aria-label="One-position training loss"><code>teacher probabilities: [0.8, 0.2]
 draft probabilities:   [0.6, 0.4]
+predicted confidence:   0.7
 
-TV = 0.5 * (abs(0.8 - 0.6) + abs(0.2 - 0.4)) = 0.2
-distribution overlap = 0.8</code></pre>
-    <p>That overlap is the one-step stochastic acceptance probability at the same prefix, under standard rejection sampling. It is not greedy-match accuracy or whole-block acceptance.</p>
-    <p>Our selected coefficients are <code>0.1 × cross-entropy + 0.9 × TV + 1.0 × confidence BCE</code>. They define the initial recipe, not a universal default. Lower training loss alone does not establish faster generation.</p>
+TV = 0.5 * (
+    abs(0.8 - 0.6)
+    + abs(0.2 - 0.4)
+) = 0.2
+distribution overlap = 1 - TV = 0.8
+
+teacher-argmax cross-entropy
+    = -log(0.6)
+    ≈ 0.510826
+
+confidence loss
+    = -(0.8 * log(0.7)
+        + 0.2 * log(0.3))
+    ≈ 0.526135
+
+combined loss
+(before position weighting)
+    ≈ 0.757217</code></pre>
+    <p>The calculation uses unrounded terms. Displayed loss values are rounded to six decimal places.</p>
+    <p>At one prefix, overlap equals expected stochastic acceptance when verification uses those same distributions. It does not measure greedy-match accuracy or whole-block acceptance.</p>
+    <p>Confidence training treats the overlap target as fixed when computing loss gradients. Lower training loss alone does not establish faster generation.</p>
     <p class="sources"><a href="https://github.com/vllm-project/speculators/blob/b9c51bcfc134923eae2b6a6f8246ae3500d5c42f/src/speculators/losses/eager.py#L92-L142">CE and TV definitions</a> · <a href="https://github.com/vllm-project/speculators/blob/b9c51bcfc134923eae2b6a6f8246ae3500d5c42f/src/speculators/models/dspark/metrics.py#L85-L105">Confidence training</a></p>
   </section>
 
   <section id="position">
     <h2>Position weighting, not precision weighting</h2>
-    <p>These weights make an error near the start of a proposed block contribute more to training than an error near its end:</p>
-    <pre><code>proposal:   1     2     3     4     5     6     7     8
+    <p>An early rejection ends the accepted prefix, so later proposals cannot be retained in that round. Position weighting gives earlier prediction errors more influence. The approved exponential schedule is a heuristic.</p>
+    <p>Use eight proposal positions and offsets <code>j = 0...7</code>. The decay constant is four. Each weight is <code>exp(-j / 4)</code>, shown here to two decimal places:</p>
+    <pre id="position-results" tabindex="0" aria-label="Position weights"><code>proposal:   1     2     3     4     5     6     7     8
 weight:   1.00  0.78  0.61  0.47  0.37  0.29  0.22  0.17
 
 weight[j] = exp(-j / 4), with j starting at zero</code></pre>
-    <p>An early rejection ends the accepted prefix, so later proposals cannot be retained in that round. That motivates giving early correctness extra weight. This particular exponential schedule is a heuristic.</p>
-    <p>The weight uses the offset inside the draft block, not the absolute conversation position. Our selected reduction divides the weighted sum by the number of valid prediction positions, not by the sum of weights.</p>
-    <div class="note"><strong>Numerical precision is another topic.</strong> BF16 and FP32 are floating-point number formats. They affect representation and computation; they are not position weights.</div>
+    <p>The offset is inside the proposed block, not the absolute conversation position. Multiply each position's loss by its unrounded weight. Divide the sum by the number of valid prediction positions, not the sum of weights.</p>
+    <div class="note">Numerical precision describes how numbers are represented and computed. BF16 and FP32 are floating-point number formats. They do not set these position weights.</div>
     <p class="sources"><a href="https://github.com/vllm-project/speculators/blob/b9c51bcfc134923eae2b6a6f8246ae3500d5c42f/src/speculators/losses/utils.py#L17-L48">Position decay</a> · <a href="https://github.com/vllm-project/speculators/blob/b9c51bcfc134923eae2b6a6f8246ae3500d5c42f/src/speculators/losses/utils.py#L269-L304">Loss reduction</a></p>
   </section>
 
+  <section id="run">
+    <h2>Run the numerical examples</h2>
+    <p>The <a href="drafter-config/configuration_examples.py">example file</a> computes the shared-KV results, RoPE frequencies, loss, and position weights. It retains full precision until formatting the displayed values. Its assertions test probability sums, distribution overlap, and decreasing position weights.</p>
+    <p>From the repository root, run:</p>
+    <pre tabindex="0" aria-label="Run the configuration examples"><code>python docs/learning/guides/drafter-config/configuration_examples.py</code></pre>
+    <p>The MLP formula describes shapes, while stop IDs come from the pinned model files. Neither section supplies learned model parameters for an inference run.</p>
+  </section>
+
   <footer>
-    <p>Ask follow-up questions one concept at a time. The user approved this initial baseline on 2026-10-24; its model behavior still needs testing.</p>
-    <p>Scalar examples were checked on 2026-10-24; no trained model was run. <a href="../lessons/0001-follow-one-token-through-mhc.html">Return to the mHC example</a>.</p>
+    <p>Ask follow-up questions one concept at a time. The user approved this initial baseline on 2026-10-24. Its combined model behavior still needs testing.</p>
+    <p>The numerical checks ran on 2026-10-24 without model execution. <a href="../lessons/0001-follow-one-token-through-mhc.html">Return to the mHC example</a>.</p>
   </footer>
 </main>
 </body>

@@ -22,6 +22,9 @@ whether custom training is justified.
   HTML learning material to open locally.
 - [Lesson authoring rules](docs/learning/AUTHORING.md): reusable guidance for
   examples, terminology, explanations, animations, and file layout.
+- [Target replay walkthrough](docs/learning/lessons/0002-score-a-saved-response.html)
+  and [pilot controls and measurements](docs/learning/guides/pilot-controls-and-metrics.html):
+  what the model receives, top-p sampling, and how to read acceptance and timing results.
 - [Source manifest](UPSTREAMS.toml): exact upstream revisions and reading paths.
 - [Setup research](docs/research/repository-setup.md): rationale and source links.
 - [Prior-work salvage assessment](docs/research/glm5-salvage-assessment.md):
