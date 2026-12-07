@@ -219,6 +219,21 @@ _Avoid_: Feature cache.
 **Verification**:
 The target-model step that determines which proposed tokens can be accepted.
 
+**Supervised exposure**:
+One use of a reply-token position in a training update. Reusing a position
+adds an exposure but does not add a new training position.
+[Counting example](docs/learning/guides/arm-a-10m/README.md#what-counted-toward-10-million)
+
+**Draft acceptance rate**:
+The number of proposed tokens the target model accepts divided by the number
+the drafter proposes. Tokens that the target supplies itself are not proposals.
+[Measured counters](docs/learning/guides/arm-a-10m/evidence/README.md)
+
+**Native multi-token prediction (native MTP)**:
+The target model's own mechanism for proposing future tokens. It provides a
+serving baseline for a separately trained drafter.
+[Serving comparison](docs/learning/guides/arm-a-10m/README.md#what-happened-in-serving)
+
 **Training checkpoint**:
 Saved drafter parameters and configuration from a training run.
 An exact-resume checkpoint also includes the state needed to continue that run.

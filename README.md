@@ -8,6 +8,9 @@ whether custom training is justified.
 
 ## Start here
 
+- [I trained a GLM drafter. Was it faster?](docs/learning/guides/arm-a-10m/README.md):
+  the completed 10M-exposure experiment, with [presentation slides](docs/learning/guides/arm-a-10m/slides.pdf)
+  and a benchmark calculation you can run offline.
 - [Plan our first custom GLM-5.3-Flash drafter experiment](https://github.com/PhillipChaffee/glm-5.3-flash-drafter/issues/2):
   the active Wayfinder map and its decision tickets.
 - [Domain glossary](CONTEXT.md): shared terms for the experiment.
@@ -81,12 +84,8 @@ for results and baseline adaptations.
 
 ## Current milestone
 
-The model, feature-control, and loss baseline is approved. Next define the first
-dataset and per-turn training contract, then choose the software stack and compute
-setup. Specify the broad-capture and six/seven-feature comparison protocol before
-implementation. The experiment will build a small cache, train a drafter, and
-save and reload its checkpoint, with correctness checks for interpretable results.
-
-Compare against public drafters as useful reference points. Run controlled
-experiments to understand acceptance, speed, and design choices. See the
-[target contract](docs/target-contract.md) for the required technical checks.
+Arm A trained to exactly 10,000,000 supervised exposures. Its saved checkpoint
+reloaded and ran against target-only decoding and native multi-token prediction.
+Native multi-token prediction was fastest on both measured workloads.
+The [case study](docs/learning/guides/arm-a-10m/README.md) explains the result
+and the limits of the comparison.

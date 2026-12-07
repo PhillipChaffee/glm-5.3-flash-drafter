@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="author" content="Phillip Chaffee">
+  <title>I trained a GLM drafter. Was it faster?</title>
+  <style>
+    :root { color-scheme: light; --ink: #152c36; --muted: #4b626c; --teal: #006a61; --paper: #faf8f0; --line: #c4d1cb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #233640; color: var(--ink); font: 21px/1.4 system-ui, sans-serif; }
+    nav { max-width: 1152px; margin: 0 auto; padding: 12px 20px; color: white; font-size: 16px; }
+    nav a { color: white; margin-right: 1em; }
+    a:focus-visible { outline: 3px solid #f7bc43; outline-offset: 3px; }
+    .slide { width: min(100%, 1152px); min-height: 648px; margin: 0 auto 20px; padding: 40px 60px 30px;
+      display: flex; flex-direction: column; background: var(--paper); }
+    header, footer { display: flex; justify-content: space-between; gap: 1em; align-items: baseline; font-size: 16px; color: var(--muted); }
+    header { border-bottom: 2px solid var(--ink); padding-bottom: 10px; }
+    header strong { color: var(--teal); letter-spacing: .06em; }
+    footer { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--line); }
+    article { padding: 22px 0; }
+    h1, h2, p { margin: 0; }
+    h1, h2 { line-height: 1.08; letter-spacing: -.045em; max-width: 19em; }
+    h1 { font-size: 62px; } h2 { font-size: 48px; } p { margin-top: 14px; max-width: 45em; }
+    .big { font-size: 79px; font-weight: 740; line-height: 1.12; color: var(--teal); font-variant-numeric: tabular-nums; }
+    .callout { border-left: 5px solid var(--teal); padding-left: 18px; margin-top: 22px; }
+    .label { font-size: 15px; color: var(--muted); letter-spacing: .04em; text-transform: uppercase; }
+    .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 26px; margin: 22px 0 12px; }
+    .card { padding: 16px 20px; background: #e4eeea; border-top: 4px solid var(--teal); }
+    .history { background: #f6ecd6; border-top-color: #976410; }
+    .card b { display: block; font-size: 47px; line-height: 1.2; }
+    .card span { display: block; margin-top: 5px; }
+    .ledger { display: grid; grid-template-columns: 11em 1fr; margin: 18px 0; }
+    .ledger dt, .ledger dd { margin: 0; padding: 6px 0; border-bottom: 1px solid var(--line); }
+    .ledger dt { font-size: 26px; font-weight: 700; color: var(--teal); }
+    .ledger dd { align-self: stretch; display: flex; align-items: center; }
+    table { width: 100%; margin-top: 22px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    td, th { text-align: right; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    td:first-child, th:first-child { text-align: left; padding-left: 0; }
+    thead th { color: var(--muted); font-size: 17px; }
+    tbody td { font-size: 26px; } .best { background: #e1eee9; color: #00584d; font-weight: 720; }
+    .note { font-size: 17px; color: var(--muted); }
+    .lead { max-width: 40em; font-size: 25px; }
+    @media screen and (max-width: 760px) {
+      body { font-size: 17px; } .slide { min-height: auto; padding: 22px 17px; }
+      h1 { font-size: 39px; } h2 { font-size: 32px; } .big { font-size: 51px; } .lead { font-size: 20px; }
+      .pair { grid-template-columns: 1fr; gap: 10px; } .card b { font-size: 31px; } .ledger { grid-template-columns: 8em 1fr; }
+      .ledger dt { font-size: 19px; } header, footer, .note, thead th { font-size: 13px; }
+      td, th { padding: 8px 4px; } tbody td { font-size: 18px; }
+    }
+    @page { size: 12in 6.75in; margin: 0; }
+    @media print {
+      * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+      body { background: white; } nav { display: none; }
+      .slide { width: 12in; height: 6.75in; min-height: 0; margin: 0; break-after: page; }
+      .slide:last-child { break-after: auto; }
+    }
+  </style>
+</head>
+<body>
+  <nav aria-label="Presentation pages"><a href="#question">1. Question</a><a href="#labels">2. Labels</a>
+    <a href="#count">3. Capture</a><a href="#serving">4. Serving</a><a href="#next">5. Next check</a></nav>
+  <main>
+    <section class="slide" id="question" aria-labelledby="title">
+      <header><strong>GLM-5.3-Flash</strong><span>Personal research · December 2026</span></header>
+      <article>
+        <h1 id="title">I trained a GLM drafter.<br>Was it faster?</h1>
+        <p class="lead">A drafter guesses the next tokens. The target model decides how many of those guesses to keep.</p>
+        <div class="callout"><div class="big">504 / 125,040</div>
+          <div>Arm A proposals accepted on 32 held-out prompts.</div></div>
+      </article>
+      <footer><span>Phillip Chaffee</span><span>01 / 05</span></footer>
+    </section>
+    <section class="slide" id="labels" aria-labelledby="label-title">
+      <header><strong>Training data</strong><span>One diagnostic reply · position 34, counting from zero</span></header>
+      <article>
+        <h2 id="label-title">One position, two different tokens</h2>
+        <p>GLM sampled a reply. At this position its most probable token was different from the one it emitted.</p>
+        <div class="pair">
+          <div class="card history"><div class="label">Token that GLM emitted</div><b>10997</b><span>The next turn sees this token in its history.</span></div>
+          <div class="card"><div class="label">Token that GLM ranked first</div><b>279</b><span>The trainer uses this token as the cross-entropy label.</span></div>
+        </div>
+        <p>The saved features recovered token 279. The teacher's top choice matched GLM on all nine probes in this diagnostic.</p>
+      </article>
+      <footer><span>Diagnostic only. This reply earned no production training credit.</span><span>02 / 05</span></footer>
+    </section>
+    <section class="slide" id="count" aria-labelledby="count-title">
+      <header><strong>Capture and training</strong><span>OpenPerfectBlend · train split</span></header>
+      <article>
+        <h2 id="count-title">Count the new reply, once</h2>
+        <dl class="ledger">
+          <dt>3,806</dt><dd>distinct source rows attempted</dd>
+          <dt>3,379</dt><dd>complete replies, including six follow-ups</dd>
+          <dt>10,004,436</dt><dd>unique reply positions captured, including stop tokens</dd>
+          <dt>10,000,000</dt><dd>supervised exposures in the saved checkpoint</dd>
+        </dl>
+        <p>Prompts and previous turns supplied context. Only the current reply contributed to the loss. The trainer left 4,436 positions unused.</p>
+        <p class="note">One H200 trained the five-layer drafter. The checkpoint reloaded at update 78,216.</p>
+      </article>
+      <footer><span>Arm A used raw means after target decoders 42, 43, and 44 (zero-based).</span><span>03 / 05</span></footer>
+    </section>
+    <section class="slide" id="serving" aria-labelledby="serving-title">
+      <header><strong>Matched serving benchmark</strong><span>Two rounds · four H200s · output tokens per second</span></header>
+      <article>
+        <h2 id="serving-title">The built-in predictor was fastest</h2>
+        <table aria-label="Pooled output tokens per second">
+          <thead><tr><th scope="col">Workload</th><th scope="col">Target-only</th><th scope="col">Native MTP</th><th scope="col">Arm A</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">32 validation prompts</th><td>204.1</td><td class="best">373.6</td><td>183.8</td></tr>
+            <tr><th scope="row">96 historical slots</th><td>203.1</td><td class="best">293.0</td><td>159.6</td></tr>
+          </tbody>
+        </table>
+        <p class="callout">On validation, GLM kept 0.032 Arm A tokens per verification cycle. Native multi-token prediction (MTP) supplied 0.913.</p>
+        <p class="note">Target-only varied from 170.9 to 253.4 on validation. Arm A beat it in the first round and lost in the second. Native MTP beat both each time.</p>
+      </article>
+      <footer><span>Same prompt IDs and generation settings; engine startup excluded.</span><span>04 / 05</span></footer>
+    </section>
+    <section class="slide" id="next" aria-labelledby="next-title">
+      <header><strong>What I would test next</strong><span>Before another training run</span></header>
+      <article>
+        <h2 id="next-title">Do training and serving predict the same first token?</h2>
+        <p class="lead">Give both implementations the same saved features and token history. Compare their predictions before asking for more data.</p>
+        <p>All 25 checks of output behavior passed, but only two cases reached the requested rollback depth. A passing output check does not explain low acceptance.</p>
+        <p class="callout">Red Hat reported 1,723,733 valid examples with a different recipe. This experiment measured one training scale. It did not establish a row threshold.</p>
+      </article>
+      <footer><span>The evidence tables and SQLite replay work offline.</span><span>05 / 05</span></footer>
+    </section>
+  </main>
+</body>
+</html>

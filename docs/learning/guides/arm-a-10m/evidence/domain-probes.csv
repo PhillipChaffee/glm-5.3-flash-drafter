@@ -1,0 +1,9 @@
+engine,domain,requests,proposed,accepted,cycles
+A,chat,3,1456,7,182
+A,code,13,6552,0,819
+A,math,10,5024,2,628
+A,stem,6,2808,27,351
+native_mtp,chat,3,101,89,101
+native_mtp,code,13,430,394,430
+native_mtp,math,10,330,303,330
+native_mtp,stem,6,202,179,202
