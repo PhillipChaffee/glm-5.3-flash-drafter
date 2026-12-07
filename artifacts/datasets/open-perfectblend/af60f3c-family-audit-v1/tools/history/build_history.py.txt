@@ -1,0 +1,160 @@
+"""Rebuild the CPU-only serving, exclusion, and split tables from verified local artifacts."""
+
+import argparse
+from collections import Counter
+from importlib.metadata import version
+import json
+from pathlib import Path
+import sys
+
+import duckdb
+
+from history_claims import claims_for_pilots
+from history_inputs import (CATALOG, HERE, RECEIPT_SHA, REPO, REPO_FILES, REV, check_evidence,
+                            json_lines, pin, sha, write_json)
+from history_serving import check_pilot_exclusions, match_exact_user_turns, serving_registry
+
+
+TABLES = {
+    "history_rows": ("source_row BIGINT, reason VARCHAR", "source_row, reason"),
+    "history_splits": (
+        "source_row BIGINT, historical_split VARCHAR, authority VARCHAR, priority INTEGER, "
+        "declaration_source VARCHAR, evidence_detail VARCHAR", "source_row, priority, historical_split"),
+    "serving_prompt_registry": (
+        "benchmark_id VARCHAR, prompt_text VARCHAR, serving_id VARCHAR, source_row BIGINT, "
+        "user_ordinal INTEGER, source_message_index INTEGER, is_current_user BOOLEAN, "
+        "text_provenance VARCHAR, visible_user_text VARCHAR, source_text_sha256 VARCHAR", "benchmark_id"),
+    "serving_requests": (
+        "serving_id VARCHAR, source_row BIGINT, historical_turn_id VARCHAR, bucket VARCHAR, "
+        "file_row_index INTEGER, token_transform VARCHAR, actual_token_count INTEGER, "
+        "pool_token_count INTEGER, actual_ids_sha256 VARCHAR, pool_ids_sha256 VARCHAR, "
+        "source_user_turns INTEGER, rendered_input_text VARCHAR", "bucket, file_row_index"),
+    "serving_exact_turn_matches": (
+        "source_row BIGINT, source_message_index INTEGER, user_ordinal INTEGER, benchmark_id VARCHAR, "
+        "match_provenance VARCHAR, matched_text_sha256 VARCHAR",
+        "source_row, user_ordinal, benchmark_id, match_provenance"),
+    "combined_candidate_context": (
+        "source_row BIGINT, driver_candidate_split VARCHAR, materialized_in_plan BOOLEAN, "
+        "scope VARCHAR", "source_row"),
+    "pilot_split_disagreements": (
+        "source_row BIGINT, historical_scope VARCHAR, historical_scope_split VARCHAR, "
+        "comparison_scope VARCHAR, comparison_split VARCHAR, disposition VARCHAR",
+        "source_row, historical_scope, comparison_scope"),
+}
+
+
+def export_rows(db, out, name, records):
+    columns, order = TABLES[name]
+    db.execute(f"CREATE TEMP TABLE {name} ({columns})")
+    ncols = len(columns.split(","))
+    if records:
+        db.executemany(f"INSERT INTO {name} VALUES ({','.join('?' for _ in range(ncols))})", records)
+    dest = out / f"{name}.parquet"
+    db.execute(f"COPY (SELECT * FROM {name} ORDER BY {order}) TO ? (FORMAT parquet, COMPRESSION zstd)",
+               [str(dest)])
+    schema = [list(r[:2]) for r in db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(dest)]).fetchall()]
+    count = db.execute("SELECT count(*) FROM read_parquet(?)", [str(dest)]).fetchone()[0]
+    assert count == len(records)
+    return {"records": count, "schema": schema, "bytes": dest.stat().st_size, "sha256": sha(dest)}
+
+
+def make_history(repo, out):
+    if not __debug__:
+        raise RuntimeError("Run without -O; invariants are part of the build.")
+    assert duckdb.__version__ == "2.0.1"
+    check_evidence()
+    for name, expected in REPO_FILES.items():
+        pin(repo / name, expected)
+    # Only import the project's pinned pure CPU splitter. Never import historical Modal drivers.
+    sys.path.insert(0, str(repo))
+    from glm_flash_drafter.regeneration import assign_prompt_family_splits
+
+    catalog = repo / CATALOG
+    pin(catalog / "receipt.json", RECEIPT_SHA)
+    receipt = json.loads((catalog / "receipt.json").read_bytes())
+    assert receipt["source_revision"] == REV and receipt["schema"] == "structural-v1"
+    for name, item in receipt["files"].items():
+        assert pin(catalog / name, item["sha256"]) == item, name
+    db = duckdb.connect(config={"threads": 1, "memory_limit": "1GB", "temp_directory": str(out)})
+    data = json_lines(HERE / "evidence/prompt_pool.jsonl")
+    pool = {r["family_id"]: r for r in data}
+    assert len(pool) == len(data) == len({tuple(r["prompt_token_ids"]) for r in data}) == 576
+    old, conversations = check_pilot_exclusions(db, catalog, pool)
+    rows = set()
+    requests, registry, served, bucket_counts = serving_registry(repo, pool, conversations, rows)
+    claims, candidates, disagreements, summaries = claims_for_pilots(
+        pool, served, rows, assign_prompt_family_splits)
+    exact, hits = match_exact_user_turns(db, catalog, registry, rows)
+    data_by_name = {
+        "history_rows": sorted(rows), "history_splits": claims, "serving_prompt_registry": registry,
+        "serving_requests": requests, "serving_exact_turn_matches": sorted(exact),
+        "combined_candidate_context": candidates, "pilot_split_disagreements": disagreements,
+    }
+    tables = {f"{name}.parquet": export_rows(db, out, name, records) for name, records in data_by_name.items()}
+    assert db.execute("SELECT count(DISTINCT benchmark_id) FROM serving_prompt_registry").fetchone()[0] == len(registry)
+    assert db.execute("SELECT count(*) FROM serving_prompt_registry WHERE is_current_user").fetchone() == (96,)
+    assert db.execute("SELECT count(*) FROM history_splits WHERE historical_split NOT IN ('val','train','test')").fetchone() == (0,)
+    assert {r[0] for r in claims} <= {r[0] for r in rows}
+    all_exclusions = {n for n,_ in rows}
+    coverage = {
+        "schema_version": "opb-history-v1",
+        "catalog_sha256": RECEIPT_SHA, "source_revision": REV,
+        "repository_revision": "e352afe2f172c058b6acbe33062b578a09ecc814",
+        "dependencies": {x: version(x) for x in ("duckdb", "tokenizers", "Jinja2", "MarkupSafe")},
+        "catalog_payloads_hash_verified": len(receipt["files"]),
+        "historical_sources": "input_sources.json",
+        "repository_sources_sha256": REPO_FILES,
+        "pool": {"rows": len(pool), "unique_pool_token_arrays": len(pool),
+            "source_render_and_tokenizer_matches": len(pool),
+            "immutable_exact_opening_exclusions": len(old),
+            "exact_opening_aliases_beyond_pool": len(old)-len(pool),
+            "matched_source_strings_for_old_openings": len(old)},
+        "serving": {"bucket_receipts_and_exact_arrays_verified": bucket_counts,
+            "measured_slots": len(requests), "unique_source_rows": len(served),
+            "unique_actual_token_arrays": len({r[8] for r in requests}),
+            "repeated_source_rows_to_serving_ids": {
+                str(n): [r[0] for r in requests if r[1] == n]
+                for n, count in Counter(r[1] for r in requests).items() if count > 1},
+            "pool_id_array_transforms": dict(Counter(r[5] for r in requests)),
+            "lossless_actual_rendered_texts_including_long_variants": len(requests),
+            "stale_legacy_length_fields": sum(r[6] != r[7] for r in requests),
+            "multiple_user_source_families": len({r[1] for r in requests if r[10] > 1}),
+            "multiple_user_request_slots": sum(r[10] > 1 for r in requests),
+            "source_user_message_occurrences": len(registry),
+            "unique_source_user_addresses": len({(r[3],r[4]) for r in registry}),
+            "distinct_original_user_strings": len({r[1] for r in registry}),
+            "source_text_provenance_counts": dict(Counter(r[7] for r in registry)),
+            "source_rows_mapped_by_reference_without_token_equality_proof": 0,
+            "exact_catalog_turn_addresses": len({(r[0],r[1]) for r in exact}),
+            "exact_catalog_source_rows": len(hits), "exact_source_rows_outside_old_2276": len(hits - old.keys()),
+            "direct_serving_rows_outside_old_576": len(served-pool.keys())},
+        "exclusions": {"row_reason_pairs": len(rows), "distinct_source_rows": len(all_exclusions),
+            "reason_distinct_rows": dict(Counter(reason for _, reason in rows)),
+            "outside_old_2276": len(all_exclusions - old.keys())},
+        **summaries, "tables": tables,
+        "notes": [
+            "prompt_text is one public source user message, unchanged. The other source users in a measured conversation are separate registry entries. visible_user_text is the actually visible first-copy segment. It can differ for exact outer whitespace or a truncated segment.",
+            "serving_requests.rendered_input_text decodes the complete measured token array with special tokens. It re-encodes exactly for all 96 slots. Original JSONL files retain the literal token arrays. Token hashes use unsigned little-endian 32-bit IDs.",
+            "The historical ':t0' label identifies one generation request. In multi-turn cases it ends at the last user message and contains previous source replies. Source user_ordinal and source_message_index are zero-based.",
+            "Exact catalog turn matches use raw original source text and the literal first-copy visible user fragment when it differs. All hash hits were checked by string equality at the pinned source address.",
+            "The 576-row pool has no split field. Only explicit combined plan rows were imported. Candidate-only values from the 464-row ranking and the full-pool counterfactual cannot assign a split.",
+            "Serving exposure is an exclusion reason, not a new test declaration. Do not treat throughput prompts as an untouched final test set.",
+            "This evidence covers the recorded OpenPerfectBlend workload and exact string matches. It does not identify paraphrases, prove broader lineage, or screen external benchmark suites.",
+        ],
+    }
+    write_json(out / "coverage.json", coverage)
+    db.close()
+    return coverage
+
+
+if __name__ == "__main__":
+    params = argparse.ArgumentParser(description=__doc__)
+    params.add_argument("--repo", type=Path, default=REPO)
+    params.add_argument("--output", type=Path, default=HERE)
+    args = params.parse_args()
+    out = args.output.resolve()
+    if not out.is_relative_to(HERE):
+        raise ValueError("Keep generated files within the assigned history directory.")
+    out.mkdir(parents=True, exist_ok=True)
+    summary = make_history(args.repo.resolve(), out)
+    print(json.dumps({k: v["records"] for k,v in summary["tables"].items()}, sort_keys=True))

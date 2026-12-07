@@ -1,0 +1,150 @@
+"""Reattach only to the two existing call IDs. An observer disconnect cannot stop or resubmit them."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor,as_completed
+from datetime import UTC,datetime
+import json
+import subprocess
+import time
+
+import tail_host as h
+from tail_limits import RUN,SLOTS,TAIL_SECONDS
+
+def named_inputs():
+    app=h.read(h.CTL/"app.json")
+    vol=h.read(h.CTL/"volume.json");intent=h.read(h.CTL/"submit.intent.json")
+    h.check(app["run_id"]==intent["run_id"]==RUN and app["detach"] and intent["detach"] and
+            app["capture_id"]==vol["capture_id"] and intent["new_call_limit"]==2,"misbound detached submission")
+    out={}
+    for slot in SLOTS:
+        ack=h.CTL/slot/(slot+".call.json")
+        if not ack.is_file():continue
+        ticket=h.read(ack)
+        h.check(ticket["slot"]==slot and ticket["app_id"]==app["app_id"] and ticket["output_volume_id"]==vol["id"] and ticket["capture_id"]==vol["capture_id"] and
+                all(ticket[k]==v for k,v in h.read(h.CTL/slot/"intent.json").items()),"call differs from original claim")
+        out[slot]=ticket
+    h.check(len({t["call_id"] for t in out.values()})==len(out),"same call returned for two shards")
+    if (h.CTL/"submitted.json").exists():
+        s=h.read(h.CTL/"submitted.json")
+        h.check(s["run_id"]==RUN and s["app_id"]==app["app_id"] and s["capture_id"]==vol["capture_id"] and set(s["slots"])==set(SLOTS),
+                "wrong detached submission summary")
+    return app,out
+
+async def lifecycle(id):
+    from modal.client import _Client
+    from modal_proto import api_pb2 as pb
+    c=await _Client.from_env()
+    a,t=await asyncio.gather(c.stub.AppGetLifecycle(pb.AppGetLifecycleRequest(app_id=id)),c.stub.TaskList(pb.TaskListRequest(environment_name="main",app_id=id)))
+    return {"app_id":id,"provider_state":pb.AppState.Name(a.lifecycle.app_state),"running_tasks":len(t.tasks),
+            "created_unix":a.lifecycle.created_at,"stopped_unix":a.lifecycle.stopped_at}
+
+def status_of(ticket,modal,*,stopped=False):
+    slot=ticket["slot"];folder=h.CTL/slot;record=folder/"outcome.json"
+    if record.exists():
+        r=h.read(record);h.check(r["call_id"]==ticket["call_id"],"foreign saved call result");return r
+    call=modal.FunctionCall.from_id(ticket["call_id"])
+    limit=time.time() if stopped else ticket["expires"]+TAIL_SECONDS+20;last_error=None
+    while True:
+        remaining=limit-time.time()
+        try:
+            actual=call.get(timeout=min(20,max(0,remaining)))
+            h.check(isinstance(actual,dict) and all(actual.get(k)==ticket[k] for k in ("slot","run_id","source_volume_id",
+                    "output_volume_id","capture_id","queue_sha256","plan_sha256","authority_sha256","code_sha256","lease_id","app_id","call_id")) and
+                    isinstance(actual.get("input_id"),str) and actual["input_id"],"foreign or malformed returned result")
+            h.put(folder/(slot+".result.json"),actual)
+            out={"slot":slot,"app_id":ticket["app_id"],"call_id":ticket["call_id"],"disposition":"returned","successful": "result" in actual,
+                 "receipt_sha256":h.digest(folder/(slot+".result.json")),"utc_unix":time.time()}
+            h.put(record,out);return out
+        except TimeoutError:
+            if remaining<=0:break
+            continue
+        except (ValueError,KeyError):
+            raise
+        except Exception as e:
+            last_error=type(e).__name__
+            # Transport errors can only trigger existing-handle reads, never another Function.spawn.
+            try:
+                graph=[x for x in call.get_call_graph() if x.function_call_id==ticket["call_id"]]
+            except Exception:
+                graph=[]
+            if len(graph)==1 and graph[0].status.name in ("FAILURE","INIT_FAILURE","TERMINATED","TIMEOUT"):
+                x=graph[0];out={"slot":slot,"app_id":ticket["app_id"],"call_id":ticket["call_id"],"input_id":x.input_id,
+                              "disposition":"provider_ended_without_result","provider_graph_status":x.status.name,"get_error_type":last_error,"utc_unix":time.time()}
+                h.put(record,out);return out
+            if remaining<=0:break
+            time.sleep(min(5,remaining))
+    out={"slot":slot,"app_id":ticket["app_id"],"call_id":ticket["call_id"],"disposition":"hard_timeout_and_tail_elapsed",
+         "last_transport_error":last_error,"utc_unix":time.time()}
+    return out
+
+def observe():
+    import modal
+    with h.exclusive():
+        app,calls=named_inputs()
+        stop_path=h.CTL/"provider-stop.json"
+        if stop_path.exists():
+            closed=h.read(stop_path)
+            h.check(closed["app_id"]==app["app_id"] and not closed["running_tasks"],"stored end not for this app")
+            return closed
+        with ThreadPoolExecutor(max_workers=2) as tasks:
+            futures={tasks.submit(status_of,t,modal):slot for slot,t in calls.items()}
+            results={futures[f]:f.result() for f in as_completed(futures)}
+        missing={}
+        for slot in SLOTS.keys()-results.keys():
+            path=h.CTL/slot/"intent.json"
+            if path.is_file():
+                intent=h.read(path)
+                h.check(intent["app_id"]==app["app_id"] and intent["slot"]==slot,"foreign unacknowledged input")
+                missing[slot]=intent["expires"]+TAIL_SECONDS+20
+            results[slot]={"slot":slot,"app_id":app["app_id"],"disposition":"unconfirmed_submission" if path.is_file() else "no_submission_intent"}
+        state=asyncio.run(lifecycle(app["app_id"]))
+        while missing and state["provider_state"]!="APP_STATE_STOPPED" and time.time()<max(missing.values()):
+            time.sleep(min(20,max(0,max(missing.values())-time.time())));state=asyncio.run(lifecycle(app["app_id"]))
+        if state["provider_state"]!="APP_STATE_STOPPED":
+            # Stop the one detached App only after every call returned/terminated or exceeded its fixed deadline.
+            subprocess.run([h.CLI,"app","stop",app["app_id"],"--yes","--env","main"],timeout=25,check=True)
+        until=time.monotonic()+150
+        while state["provider_state"]!="APP_STATE_STOPPED" or state["running_tasks"]:
+            if time.monotonic()>until:raise RuntimeError("provider teardown not confirmed; rerun watch, not submit")
+            time.sleep(5);state=asyncio.run(lifecycle(app["app_id"]))
+        state.update(run_id=RUN,capture_id=app["capture_id"],outcomes=results,rechecked_at=datetime.now(UTC).isoformat(),ten_worker_calls=0)
+        h.put(stop_path,state)
+        print(json.dumps(state,sort_keys=True),flush=True)
+        return state
+
+def close_downloaded_inputs(readback):
+    """Recover an unacknowledged RPC only from its downloaded lease and matching provider call."""
+    import modal
+    if (h.CTL/"stopped.json").exists():return True
+    app,known=named_inputs();stopped=h.read(h.CTL/"provider-stop.json")
+    h.check(stopped["running_tasks"]==0 and stopped["provider_state"]=="APP_STATE_STOPPED" and
+            stopped["app_id"]==app["app_id"] and stopped["capture_id"]==readback["capture_id"],"missing exact provider stop")
+    outcomes=dict(stopped["outcomes"]);awaiting_graph=set()
+    for slot in SLOTS:
+        key=f"leases/{slot}/started.json"
+        if key not in readback["objects"]:continue
+        raw=h.OUTPUT/"download"/key
+        h.check(h.digest(raw)==readback["objects"][key]["sha256"],"unverified downloaded lease")
+        start=h.read(raw);intent=h.read(h.CTL/slot/"intent.json")
+        h.check(start["slot"]==slot and start["app_id"]==app["app_id"] and start["output_volume_id"]==readback["volume_id"] and
+                all(start[k]==intent[k] for k in ("capture_id","source_volume_id","output_volume_id","slot","app_id","run_id",
+                    "queue_sha256","plan_sha256","authority_sha256","code_sha256","lease_id")),"downloaded lease differs from the one-shot input")
+        if slot not in known:
+            call_id=start["call_id"];input_id=start["input_id"].split(":")[0]
+            h.check(call_id.startswith("fc-") and input_id.startswith("in-"),"invalid recovered provider identities")
+            graph=modal.FunctionCall.from_id(call_id).get_call_graph()
+            matches=[x for x in graph if x.function_call_id==call_id and x.input_id==input_id]
+            if len(matches)!=1 or matches[0].status.name not in ("SUCCESS","FAILURE","TERMINATED","TIMEOUT","INIT_FAILURE"):
+                awaiting_graph.add(slot);continue
+            ticket={**intent,"call_id":call_id}
+            h.put(h.CTL/slot/(slot+".call.json"),ticket)
+            h.put(h.CTL/slot/"ack-recovery.json",{"call_id":call_id,"input_id":input_id,"provider_status":matches[0].status.name,
+                  "source_sha256":h.digest(raw),"source":"stopped volume lease and provider call graph"})
+            known[slot]=ticket
+        h.check(known[slot]["call_id"]==start["call_id"],"local and downloaded call identities differ")
+        if outcomes[slot].get("disposition") not in ("returned","provider_ended_without_result"):
+            outcomes[slot]=status_of(known[slot],modal,stopped=True)
+    h.check(len({t["call_id"] for t in known.values()})==len(known),"repeated provider call across shards")
+    if awaiting_graph:return False
+    h.put(h.CTL/"stopped.json",{**stopped,"outcomes":outcomes,"provider_stop_sha256":h.digest(h.CTL/"provider-stop.json")})
+    return True
+if __name__=="__main__":observe()

@@ -1,0 +1,69 @@
+"""Stage and price verified train queues on local disk, then stop. No remote client is imported."""
+from pathlib import Path
+import json
+import os
+import subprocess
+import sys
+
+import tail_host as h
+from tail_limits import RUN,PLAN_SHA
+from decision_brief import report
+
+ADAPTER="fe94962f9d3a7048f2bca3651cf2d48101f7a63c"
+CPU=h.HERE.parent/"cpu-env/bin/python"
+DEPS="/tmp/opencode-scratch/combined-regen-capture/collector-69640/deps"
+
+
+def cli(operation,*args):
+    env={**os.environ,"PYTHONSAFEPATH":"1","PYTHONDONTWRITEBYTECODE":"1","PYTHONPATH":str(h.REPO)+os.pathsep+DEPS,
+         "CUDA_VISIBLE_DEVICES":"","TRANSFORMERS_OFFLINE":"1","HF_HUB_OFFLINE":"1","TOKENIZERS_PARALLELISM":"false","OMP_NUM_THREADS":"2"}
+    command=[str(CPU),"-B","-m","gpu.modal_workers.native_wave_union",operation,*map(str,args)]
+    return json.loads(subprocess.check_output(command,cwd=h.REPO,env=env,text=True))
+
+
+def prepare(post):
+    post=post.resolve(strict=True)
+    h.check(post.parent==h.OUTPUT.resolve() and post.name.startswith("postflight-"),"expected the real postflight directory")
+    c=h.read(post/"completion.json");m=post/"measurements.json";audit=post/"readback";n=h.read(audit/"report.json")
+    h.check(h.digest(audit/"report.json")==c["native_sha256"] and h.digest(m)==c["metrics_sha256"],"measured evidence changed")
+    h.check(c["run_id"]==RUN and c["forecast_present"] and c["native_qualification"]==n["qualification"]=="qualified" and
+            c["attempted_by_shard"]=={"shard-00":100,"shard-01":100} and not c["billing_pending"] and not c["ten_worker_authorized"],
+            "partial calibration cannot stage or price the ten queues")
+    subprocess.run(["git","diff","--quiet",ADAPTER,"--","gpu","glm_flash_drafter","reference"],cwd=h.REPO,check=True)
+    finance=h.OUTPUT/"combined-finance.json";close=post/"closeout.json"
+    prices=h.read(m);scope=prices["evidence"]["authority_sha256"]
+    h.check(h.digest(finance)==n["financial"]["receipt_sha256"]==prices["evidence"]["settlement_sha256"] and n["financial"]["settled"] and
+            scope==h.digest(h.INPUTS/"authority.json") and h.digest(h.INPUTS/"wave-inputs.json")==PLAN_SHA,"wrong paid evidence")
+    for slot in h.SLOTS:
+        a=h.read(h.CTL/slot/(slot+".call.json"))
+        h.check(a["authority_sha256"]==scope and a["plan_sha256"]==PLAN_SHA and a["capture_id"]==c["capture_id"],"wrong authority in paid input")
+    folder=h.RECORDS/"glm53-batch001-ten-shard-proposal"/c["native_sha256"]
+    folder.mkdir(parents=True,exist_ok=True);inputs=folder/"inputs"
+    basis={"commit":ADAPTER,"completion_sha256":h.digest(post/"completion.json"),"postflight":post.name,"audit":c["native_sha256"],
+           "authority":scope,"finance":h.digest(finance),"closeout":h.digest(close),"metrics":c["metrics_sha256"],"ten_worker_authorized":False}
+    h.put(folder/"price-basis.json",basis)
+    if not inputs.exists():
+        outcome=cli("stage",h.REPO/"artifacts/datasets/open-perfectblend/batch-001",inputs,"--v2-run",h.PREVIOUS,"--pilot-queues",h.RAW_QUEUES,
+                    "--tail-plan",h.INPUTS/"wave-inputs.json","--authority-sha256",scope,"--tail-download",h.OUTPUT/"download",
+                    "--audit",audit,"--audit-sha256",c["native_sha256"],"--closeout",close,"--closeout-sha256",basis["closeout"],
+                    "--finance",finance,"--finance-sha256",basis["finance"])
+        h.check(not outcome["dispatch_authorized"] and outcome["receipt_sha256"]==h.digest(inputs/"wave-inputs.json"),"staged queue digest differs")
+    digest=h.digest(inputs/"wave-inputs.json")
+    checked=cli("verify",inputs,digest,h.RAW_QUEUES,h.PREVIOUS/"download/capture",h.OUTPUT/"download/capture")
+    priced=cli("check-price",inputs,digest,m,c["metrics_sha256"])
+    h.check(not checked["dispatch_authorized"] and not priced["dispatch_authorized"] and priced["recommended_additional_hard_cap_usd_now"]==0 and
+            len(checked["shards"])==10 and all(x["families"]==480 for x in checked["shards"].values()) and
+            checked["pilot_attempted_families"]==200 and checked["credited_positions"]==c["fresh_positions"],"staged work or quote differs from real credit")
+    h.put(folder/"verified-queues.json",checked);h.put(folder/"verified-price.json",priced)
+    brief=post/"approval-brief.md";doc=report(post)+"\n"
+    if brief.exists():h.check(brief.read_text()==doc,"different existing approval brief")
+    else:
+        with brief.open("x") as out:out.write(doc)
+    final={**basis,"inputs":inputs.relative_to(h.REPO).as_posix(),"receipt_sha256":digest,"credited_positions":checked["credited_positions"],
+           "remaining_positions":checked["remaining_position_target"],"verified_price_sha256":h.digest(folder/"verified-price.json"),
+           "brief":brief.relative_to(h.REPO).as_posix(),"brief_sha256":h.digest(brief),"step_5":"stop_for_operator_approval"}
+    h.put(folder/"decision.json",final)
+    print(json.dumps(final,sort_keys=True))
+
+
+if __name__=="__main__":prepare(Path(sys.argv[1]))

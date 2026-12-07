@@ -1,0 +1,138 @@
+"""Fund one launch from fresh, experiment-scoped liabilities; reservations are not expenditures."""
+import argparse
+import copy
+import hashlib
+from datetime import datetime,UTC
+from decimal import Decimal as D
+import json
+from pathlib import Path
+import sys
+from datetime import timedelta
+import subprocess
+import wave_paths as w
+sys.path.append(str(w.HERE.parent/"tail"))
+import tail_finance
+from pilot_settlement import publish as publish_ledger
+
+KEY="fixed_clock_first10m_wave"
+def projected(ledger,statement):
+    w.check(statement["approval_sha256"]==w.APPROVAL and not statement["wave_apps"] and statement["capacity"]["fits_at_check"] and
+            statement["capacity"]["unoccupied_slots_at_check"]>=40,"GPU capacity or matching unused run is unavailable")
+    prior,decision=tail_finance.compute(ledger,w.RUNS,statement,"settle")
+    w.check(not decision["pending"] and decision["within_caps"] and decision["mode"]=="settle","precursor not reconciled")
+    cumulative=D(decision["cumulative_liabilities_usd"])
+    w.check(cumulative+D(2522)<=2658,"latest liabilities plus authorized wave exceed the cumulative limit")
+    return prior,decision,cumulative
+
+def price_check(statement):
+    w.evidence()
+    w.check(D(str(w.read(w.LEDGER)["cap_usd"]))==D("148.59"),"parent budget is not in the before-wave state")
+    _,actual,cum=projected(w.read(w.LEDGER),w.read(statement))
+    return {"as_of_utc":actual["source_as_of_utc"],"paid_pilot_usd":actual["combined_published_pilot_usd"],"prior_liabilities_usd":str(cum),
+            "wave_additional_limit_usd":2522,"proposed_aggregate_liabilities_usd":str(cum+2522),"available_after_usd":str(D(2658)-cum-2522),
+            "remaining_gpu_slots":w.read(statement)["capacity"]["unoccupied_slots_at_check"],"reservation_applied":False}
+
+def apply(statement):
+    from wave_package import verified_stage
+    w.evidence();review=w.read(w.WAVE/"prelaunch-review.json")
+    with w.locked(w.LEDGER.parent/".qualification-budget.lock"):
+        stage=verified_stage()
+        w.check(review["passed"] is True and review["code_sha256"]==stage["code_sha256"] and review["staging_sha256"]==w.digest(w.WAVE/"staging.json") and
+                review["approval_sha256"]==w.APPROVAL and not w.CONTROL.exists(),"different review or existing submit claim")
+        original=w.read(w.LEDGER)
+        if KEY in original:
+            f=original[KEY]["funding"]
+            w.check(f["staging_sha256"]==review["staging_sha256"] and D(str(original["reservations"][w.RUN]["estimated_usd"]))==2522 and
+                    D(str(original["cap_usd"]))==2658,"different existing allocation")
+            w.publish(w.WAVE/"funding.json",f);return f
+        w.check(w.RUN not in original["reservations"] and not (w.WAVE/"funding.json").exists(),"foreign previous allocation")
+        w.check(D(str(original["cap_usd"]))==D("148.59"),"unexpected parent budget")
+        w.check(all(int(x["timeout_seconds"])==0 for x in original["reservations"].values()),"unreconciled executable experiment reservation")
+        prior,decision,cum=projected(original,w.read(statement))
+        data=copy.deepcopy(prior);now=datetime.now(UTC).isoformat()
+        data["reservations"][w.RUN]={"stage":"fixed_clock_native_wave","estimated_usd":2522,"reserved_at":now,
+                    "timeout_seconds":max(v["maximum_function_seconds"] for v in w.read(w.PRICE/"estimate.json")["shards"].values()),
+                    "purpose":"ten bounded capture workers incl storage and transfer, not training"}
+        f={"run_id":w.RUN,"approval_sha256":w.APPROVAL,"code_sha256":stage["code_sha256"],"source_manifest_sha256":stage["source_manifest_sha256"],
+           "staging_sha256":review["staging_sha256"],"review_sha256":w.digest(w.WAVE/"prelaunch-review.json"),"prior_ledger_sha256":w.digest(w.LEDGER),
+           "statement_sha256":w.digest(statement),"statement_filename":Path(statement).name,"as_of_utc":decision["source_as_of_utc"],
+           "previous_liabilities_usd":str(cum),"reserved_usd":2522,"cumulative_cap_usd":2658,"combined_upper_usd":str(cum+2522),
+           "predecessor_price_audit_sha256":w.digest(w.TAIL/"combined-finance.json"),"previous_charge_snapshot":decision,
+           "funded_reservations_sha256":hashlib.sha256(w.canonical(data["reservations"])).hexdigest(),
+           "security_of_claim":"ten one-shot capture inputs, fixed receipt, one parent reservation","training_authorized":False}
+        w.publish(w.WAVE/"pre-wave-ledger-snapshot.json",original)
+        data["cap_usd"]=2658;data["cap_approvals"].append({"approved_at":w.read(w.WAVE/"operator-approval.json")["recorded_at_utc"],"previous_cap_usd":148.59,
+                  "new_cap_usd":2658,"reason":"Step 5 operator approval "+w.APPROVAL+": capture only; $2522 incremental limit"})
+        data[KEY]={"funding":f,"status":"reserved","reviewed_sha256":f["review_sha256"]}
+        publish_ledger(w.LEDGER,data);w.publish(w.WAVE/"funding.json",f);return f
+
+def recheck(stage):
+    f=w.read(w.WAVE/"funding.json");l=w.read(w.LEDGER)
+    age=datetime.now(UTC).timestamp()-datetime.fromisoformat(f["as_of_utc"]).timestamp()
+    w.check(0<=age<900 and D(str(l["cap_usd"]))==2658 and l[KEY]["funding"]==f and D(str(l["reservations"][w.RUN]["estimated_usd"]))==2522 and
+            hashlib.sha256(w.canonical(l["reservations"])).hexdigest()==f["funded_reservations_sha256"] and
+            all(k==w.RUN or int(row["timeout_seconds"])==0 for k,row in l["reservations"].items()) and
+            f["staging_sha256"]==w.digest(w.WAVE/"staging.json") and f["source_manifest_sha256"]==stage["source_manifest_sha256"] and
+            f["review_sha256"]==w.digest(w.WAVE/"prelaunch-review.json") and f["approval_sha256"]==w.APPROVAL and
+            not f["training_authorized"],"funding missing, changed or expired")
+    upper=D(str(l["spent_usd"]))+D(str(l["storage_gib"]))*D(".09")+D(f["previous_charge_snapshot"]["prior_history_provision_usd"])+sum(D(str(v["estimated_usd"])) for v in l["reservations"].values())
+    w.check(upper==D(f["combined_upper_usd"])<=2658,"reservation drift or unauthorized new experiment liabilities")
+    return f
+
+def settle():
+    """Replace the one wave reservation with posted costs and conservative remaining liabilities."""
+    from pilot_settlement import charge_category
+    graph=w.read(w.CONTROL/"provider-stop.json");app=w.read(w.CONTROL/"app.json");volume=w.read(w.CONTROL/"volume.json")
+    w.check(graph["app_id"]==app["app_id"] and graph["volume_id"]==volume["id"] and graph["provider_state"]=="APP_STATE_STOPPED" and
+            graph["running_tasks"]==0 and not graph["training_submitted"],"actual provider stop is required")
+    end=(datetime.now(UTC)+timedelta(days=1)).date()
+    rows=json.loads(subprocess.check_output([w.CLI,"billing","report","--start","2026-12-02","--end",str(end),"-r","h","--show-resources","--json"],timeout=45))
+    ids={app["app_id"],volume["id"]}
+    w.check(all(x["object_id"] in ids for x in rows if x["description"] in (w.RUN,w.NAME)),"unowned charge in wave namespace")
+    use=[x for x in rows if x["object_id"] in ids]
+    for row in use:w.check(row.get("environment",row.get("environment_name"))=="main" and D(str(row["cost"]))>=0,"foreign provider charge")
+    stamp=datetime.now(UTC);provider=w.WAVE/"provider-exports"/(stamp.strftime("%Y%m%dT%H%M%S%fZ")+"-wave-settlement.json")
+    w.publish(provider,{"source":"modal-billing-report","period_start_utc":"2026-12-02T00:00:00+00:00","period_end_date_exclusive":str(end),
+             "as_of_utc":stamp.isoformat(),"object_ids":sorted(ids),"rows":use,"provider_stop_sha256":w.digest(w.CONTROL/"provider-stop.json")})
+    buckets=lambda seq:{(x["object_id"],x["interval_start"],x["resource"]):D(str(x["cost"])) for x in seq}
+    curr=buckets(use);w.check(len(curr)==len(use),"duplicated cost bucket")
+    with w.locked(w.LEDGER.parent/".qualification-budget.lock"):
+        data=w.read(w.LEDGER);st=data[KEY];f=st["funding"]
+        w.check(f==w.read(w.WAVE/"funding.json") and f["approval_sha256"]==w.APPROVAL and D(str(data["cap_usd"]))==2658,"changed wave ownership")
+        prior=buckets(st.get("rows",[]))
+        w.check(all(k in curr and curr[k]>=v for k,v in prior.items()),"billing buckets changed retroactively")
+        totals={k:D(0) for k in ("gpu","cpu_ram","storage","egress","unclassified")};diff=totals.copy()
+        for k,paid in curr.items():
+            category=charge_category(k[2],k[0]==volume["id"]);totals[category]+=paid;diff[category]+=paid-prior.get(k,0)
+        w.check(not totals["unclassified"],"unclassified wave charge")
+        delta=sum(diff.values());paid=sum(totals.values())
+        if delta:
+            rid=w.RUN+"-booked-"+w.digest(provider);w.check(not any(x["run_id"]==rid for x in data["completed_runs"]),"duplicate wave booking")
+            data["completed_runs"].append({"run_id":rid,"elapsed_seconds":float(diff["gpu"]/(4*D(".001386"))),"storage_gib":0,
+                "recorded_at":stamp.isoformat(),**{k+"_usd":str(n) for k,n in diff.items()}})
+            data["spent_usd"]=float(D(str(data["spent_usd"]))+delta)
+        _,est=w.evidence();limits=est["shards"];nbytes=sum(x["budgeted_volume_bytes_including_in_progress_writes"] for x in limits.values())
+        inv=w.WAVE/"readback/inventory.json"
+        if inv.is_file():
+            listing=w.read(inv);w.check(listing["volume_id"]==volume["id"] and listing["provider_stop_sha256"]==w.digest(w.CONTROL/"provider-stop.json"),"foreign readback inventory")
+            nbytes=sum(ent["bytes"] for ent in listing["entries"] if ent["kind"]=="FILE");w.check(nbytes<=sum(x["budgeted_volume_bytes_including_in_progress_writes"] for x in limits.values()),"storage limit exceeded")
+        compute_cap=sum(D(x["budgeted_worker_seconds_including_startup_and_teardown"])*w.RATE for x in limits.values())
+        raw_cap=compute_cap+D(nbytes)/2**30*D(".29")
+        remaining=max(D(0),compute_cap-totals["gpu"]-totals["cpu_ram"])+max(D(0),D(nbytes)/2**30*D(".09")-totals["storage"])+max(D(0),D(nbytes)/2**30*D(".20")-totals["egress"])
+        data["reservations"].pop(w.RUN,None);hold=w.RUN+"-unposted"
+        data["reservations"][hold]={"purpose":"closed wave; remaining compute, storage and transfer liabilities","timeout_seconds":0,"estimated_usd":str(remaining),
+                                    "reserved_at":data["reservations"].get(hold,{}).get("reserved_at",stamp.isoformat())}
+        exposure=D(str(data["spent_usd"]))+D(str(data["storage_gib"]))*D(".09")+D(f["previous_charge_snapshot"]["prior_history_provision_usd"])+sum(D(str(x["estimated_usd"])) for x in data["reservations"].values())
+        result={"run_id":w.RUN,"as_of_utc":stamp.isoformat(),"provider_export_sha256":w.digest(provider),"app_id":app["app_id"],"volume_id":volume["id"],
+            "wave_posted_usd":str(paid),"wave_remaining_provision_usd":str(remaining),"cumulative_liabilities_usd":str(exposure),"within_limits":paid+remaining<=2522 and exposure<=2658,
+            "provider_compute_posted":bool(totals["gpu"] and totals["cpu_ram"]),"storage_basis":"verified_inventory" if inv.is_file() else "reserved upper limit",
+            "paid_by_category":{k:str(v) for k,v in totals.items()},"training_authorized":False}
+        st.update(status="closed_no_executable_reservation",rows=use,settlement=result)
+        publish_ledger(w.LEDGER,data);w.publish(w.WAVE/"settlement.json",result,replace=True)
+        print(json.dumps(result,sort_keys=True),flush=True);return result
+
+if __name__=="__main__":
+    ap=argparse.ArgumentParser();ap.add_argument("action",choices=("plan","reserve","settle"));ap.add_argument("statement",type=Path,nargs="?")
+    args=ap.parse_args()
+    if args.action=="settle":settle()
+    else:print(json.dumps(price_check(args.statement) if args.action=="plan" else apply(args.statement),sort_keys=True))

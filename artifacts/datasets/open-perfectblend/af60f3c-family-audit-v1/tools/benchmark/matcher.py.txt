@@ -1,0 +1,387 @@
+"""Indexed, evidence-producing comparisons; no score creates a family link."""
+
+import gzip
+import json
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+from index_prompts import benchmark_df, informative, load_prompts, make_views, tokens, trigrams
+from io_util import HERE, require, sha_file
+
+MAX_BENCH_DF, MAX_CORPUS_DF = 3, 256
+ARITHMETIC = frozenset("= + - / * ^ < > <= >= != == | %".split())
+PRIORITY = [
+    "confirmed_exact_whole", "confirmed_verbatim_embedded", "confirmed_layout_whole", "confirmed_layout_embedded",
+    "quarantine_normalized_whole", "quarantine_normalized_embedded", "quarantine_short_embedded",
+    "quarantine_component_whole", "quarantine_near_full", "quarantine_near_component",
+    "quarantine_specific_span", "quarantine_shingle_containment", "quarantine_tool_schema_context",
+]
+EVIDENCE = [
+    ("reason", "VARCHAR"), ("benchmark_id", "VARCHAR"), ("disposition", "VARCHAR"),
+    ("match_view", "VARCHAR"), ("text_start_token", "INTEGER"), ("text_end_token", "INTEGER"),
+    ("view_start_token", "INTEGER"), ("view_end_token", "INTEGER"), ("view_tokens", "INTEGER"),
+    ("text_tokens", "INTEGER"), ("exact_span_tokens", "INTEGER"), ("token_edit_distance", "INTEGER"),
+    ("rare_anchors", "INTEGER"), ("shared_content_terms", "INTEGER"),
+    ("shared_trigram_count", "INTEGER"), ("short_side_distinct_trigrams", "INTEGER"),
+]
+
+
+def symbol_gram(g):
+    return any(x in ARITHMETIC for x in g) and any(any(c.isdigit() for c in x) or (len(x) == 1 and x.isalpha()) for x in g)
+
+
+def index_positions(seq, allowed):
+    groups = defaultdict(list)
+    for i, g in enumerate(seq):
+        if g in allowed:
+            groups[g].append(i)
+    return groups
+
+
+def match_quality(t, selected, terms):
+    """Number of non-overlapping distinct selective triples and distinct content words."""
+    count = 0
+    after = 0
+    seen = set()
+    for i, g in enumerate(trigrams(t)):
+        if i >= after and g in selected and g not in seen:
+            count += 1
+            after = i + 3
+            seen.add(g)
+    return count, len(terms.intersection(t))
+
+
+def bit_masks(pattern):
+    masks = {}
+    for i, tok in enumerate(pattern):
+        masks[tok] = masks.get(tok, 0) | 1 << i
+    return masks, len(pattern)
+
+
+def edit_scores(pattern, text, free_prefix):
+    """Levenshtein distance to each prefix end, optionally allowing a free text prefix."""
+    masks, n = pattern
+    p, m, score, top = ~0, 0, n, 1 << (n - 1)
+    for x in text:
+        eq = masks.get(x, 0)
+        v = eq | m
+        h = (((eq & p) + p) ^ p) | eq
+        ph, mh = m | ~(h | p), p & h
+        score += bool(ph & top) - bool(mh & top)
+        ph, mh = (ph << 1) | (not free_prefix), mh << 1
+        p, m = mh | ~(v | ph), ph & v
+        yield score
+
+
+def approximate_windows(pattern, reverse, t, edits):
+    """Verify complete benchmark view against a contiguous text window with bounded edits."""
+    ends = {}
+    for end, d in enumerate(edit_scores(pattern, t, True), 1):
+        if d <= edits:
+            ends.setdefault(d, []).append(end)
+    m = pattern[1]
+    for d in sorted(ends):
+        for end in ends[d]:
+            # A window at distance d consumes at most m+d tokens. The reverse
+            # global DP recovers a real starting offset instead of a padded guess.
+            limit = max(0, end - m - d)
+            for size, revd in enumerate(edit_scores(reverse, reversed(t[limit:end]), False), 1):
+                if revd == d:
+                    yield end - size, end, d
+                    break
+
+
+def bounded_raw_window(needle, text, t, view_tokens):
+    start = 0
+    while (i := text.find(needle, start)) != -1:
+        e = i + len(needle)
+        left = not i or not (needle[0].isalnum() or needle[0] == "_") or not (text[i-1].isalnum() or text[i-1] == "_")
+        right = e == len(text) or not (needle[-1].isalnum() or needle[-1] == "_") or not (text[e].isalnum() or text[e] == "_")
+        if left and right:
+            a = len(tokens(text[:i]))
+            b = a + len(view_tokens)
+            if t[a:b] == view_tokens:
+                return a, b
+        start = i + 1
+    return None
+
+
+def near_threshold(n):
+    return max(1, n * 18 // 100)
+
+
+def layout_text(text, prompt):
+    # Prose may be rewrapped. Preserve case, every literal non-whitespace
+    # character and the existence of each internal separator. For code/tool
+    # inputs preserve all indentation, interior newlines, and internal spaces.
+    if (prompt.files & {"HumanEval", "tool_call"} or prompt.categories & {"coding", "extraction"}
+            or any(mark in prompt.text for mark in ("```", "\t", "\n    "))):
+        return text.replace("\r\n", "\n").strip("\n")
+    return " ".join(text.split())
+
+
+def distinctive_component(v, rare, terms):
+    # A short, generic code docstring ("add two numbers", "return sorted unique
+    # elements in a list") is not independent evidence of benchmark reuse.
+    return v.kind != "code_description" or len(v.t) > 16 or (len(v.t) >= 10 and rare >= 2 and terms >= 4)
+
+
+def ordered_anchor_count(short, long, selected):
+    # Earliest compatible nonoverlapping pairs, in order in both windows.
+    where = index_positions(trigrams(long), selected)
+    after_s = after_l = count = 0
+    used = set()
+    first = last = None
+    for i, g in enumerate(trigrams(short)):
+        if i < after_s or g in used or g not in where:
+            continue
+        pos = where[g]
+        j = bisect_left(pos, after_l)
+        if j < len(pos):
+            after_s, after_l = i+3, pos[j]+3
+            used.add(g)
+            count += 1
+            first, last = i if first is None else first, i+3
+    return count, 0 if first is None else last-first
+
+
+@dataclass
+class Indexed:
+    v: object
+    selected: frozenset
+    seed: tuple
+    seed_pos: int
+    pos: dict
+    pattern: tuple
+    reverse: tuple
+    formula: bool
+
+
+def prefer(old, new):
+    def key(e):
+        return (PRIORITY.index(e[0]), -(e[10] or 0), e[11] or 0, -e[12], -e[13], e[3], e[4], e[6])
+    return old if old is not None and key(old) <= key(new) else new
+
+
+class Matcher:
+    def __init__(self):
+        self.prompts = load_prompts()
+        self.layouts = [layout_text(p.text, p) for p in self.prompts]
+        base_views = make_views(self.prompts)
+        meta = json.loads((HERE / "shingle_coverage.json").read_text())
+        file = HERE / "shingle_frequencies.json.gz"
+        require(sha_file(file) == meta["sha256"], "catalog shingle calibration changed")
+        with gzip.open(file, "rt") as f:
+            data = json.load(f)
+        require(data["registry_sha256"] == sha_file(HERE / "benchmark_registry.parquet"), "registry/calibration mismatch")
+        fqs = {tuple(r[:3]): (r[3], r[4]) for r in data["trigrams"]}
+        bf = benchmark_df(base_views)
+        require(len(fqs) == len(bf) and all(fqs[g][0] == n for g, n in bf.items()), "benchmark view/calibration mismatch")
+        self.by_raw = {p.text: i for i, p in enumerate(self.prompts)}
+        self.full = {}
+        seeds, near = defaultdict(list), defaultdict(list)
+        self.views = []
+        for vi, v in enumerate(base_views):
+            p = self.prompts[v.prompt]
+            if v.kind == "full":
+                self.full[v.prompt] = vi
+            formula = bool(p.categories & {"math", "math_reasoning", "reasoning"}) and len(v.t) <= 40 and any(x in ARITHMETIC for x in v.t)
+            seed = min(v.grams, key=lambda g: (fqs[g][1], fqs[g][0], g))
+            selected = frozenset(g for g in v.grams if fqs[g][0] <= MAX_BENCH_DF and fqs[g][1] <= MAX_CORPUS_DF
+                                and (any(informative(x) for x in g) or (formula and symbol_gram(g))))
+            pos = index_positions(trigrams(v.t), selected | {seed})
+            self.views.append(Indexed(v, selected, seed, pos[seed][0], pos, bit_masks(v.t), bit_masks(v.t[::-1]), formula))
+            seeds[seed].append(vi)
+            if v.near_enabled:
+                for g in selected:
+                    near[g].append(vi)
+        self.lookup = {g: (tuple(seeds.get(g, ())), tuple(near.get(g, ()))) for g in seeds.keys() | near.keys()}
+        self.stats = Counter()
+
+    def evidence(self, idx, reason, start, end, vs, ve, n, exact, dist, rare, terms, shared=None, smaller=None):
+        v = idx.v
+        return (reason, self.prompts[v.prompt].bid, "exclude" if reason.startswith("confirmed_") else "quarantine",
+                v.kind, start, end, vs, ve, len(v.t), n, exact, dist, rare, terms, shared, smaller)
+
+    def whole(self, idx, text, t, locations, raw_exact):
+        v, n = idx.v, len(idx.v.t)
+        if n > len(t):
+            return None
+        for pos in locations.get(idx.seed, ()):
+            start, end = pos - idx.seed_pos, pos - idx.seed_pos + n
+            if start < 0 or end > len(t) or t[start:end] != v.t:
+                continue
+            full = v.kind == "full"
+            ra, ct = match_quality(v.t, idx.selected, v.terms)
+            if full:
+                if raw_exact:
+                    reason = "confirmed_exact_whole"
+                elif (raw_window := bounded_raw_window(self.prompts[v.prompt].text, text, t, v.t)) is not None:
+                    start, end = raw_window
+                    reason = "confirmed_verbatim_embedded" if n >= 9 and (ct >= 3 or idx.formula) else "quarantine_short_embedded"
+                elif n >= 12 and (ct >= 4 or idx.formula) and (layout := bounded_raw_window(
+                    self.layouts[v.prompt], layout_text(text, self.prompts[v.prompt]), t, v.t)) is not None:
+                    start, end = layout
+                    reason = "confirmed_layout_whole" if len(t) == n else "confirmed_layout_embedded"
+                elif len(t) == n:
+                    # This includes case or whitespace changes, which can affect code.
+                    reason = "quarantine_normalized_whole"
+                else:
+                    reason = "quarantine_normalized_embedded"
+            elif v.kind == "tool_schema_context":
+                if n < 44 or ra < 3 or ct < 9:
+                    return None
+                reason = "quarantine_tool_schema_context"
+            elif ra >= 1 and (ct >= 3 or (len(t) == n and ct >= 2)) and distinctive_component(v, ra, ct):
+                reason = "quarantine_component_whole"
+            else:
+                return None
+            return self.evidence(idx, reason, start, end, 0, n, len(t), n, 0, ra, ct)
+        return None
+
+    def near(self, idx, t, shared):
+        v, n = idx.v, len(idx.v.t)
+        k = near_threshold(n)
+        if len(t) < n-k or len(shared) < max(1 if n <= 24 else 2, len(idx.selected)-3*k):
+            return None
+        if v.kind == "tool_schema_context":
+            if len(shared) < 3 or len(v.terms) < 9 or n < 44:
+                return None
+        self.stats["bounded_edit_comparisons"] += 1
+        for a, b, d in approximate_windows(idx.pattern, idx.reverse, t, k):
+            ra, ct = match_quality(t[a:b], idx.selected, v.terms)
+            if v.kind == "tool_schema_context":
+                if ra < 3 or ct < 9:
+                    continue
+                reason = "quarantine_tool_schema_context"
+            else:
+                if (ra < (1 if n <= 24 else 2) or (ct < (2 if n <= 24 else 3) and not idx.formula)
+                        or not distinctive_component(v, ra, ct)):
+                    continue
+                reason = "quarantine_near_full" if v.kind == "full" else "quarantine_near_component"
+            return self.evidence(idx, reason, a, b, 0, n, len(t), None, d, ra, ct)
+        return None
+
+    def spans(self, idx, t, shared, locations):
+        """Extend each eligible matching anchor along its actual aligned token diagonal."""
+        v = idx.v
+        m = len(v.t)
+        if len(shared) < 2 or min(m, len(t)) < 10:
+            return None
+        if v.kind == "tool_schema_context" and (len(shared) < 3 or min(m, len(t)) < 44):
+            return None
+        self.stats["anchored_span_comparisons"] += 1
+        best, checked = None, {}
+        for a, b in sorted((a, b) for g in shared for a in locations[g] for b in idx.pos[g]):
+            diag = a-b
+            if a < checked.get(diag, 0):
+                continue
+            left, right = a, a+3
+            while left > max(0, diag) and t[left-1] == v.t[left-diag-1]:
+                left -= 1
+            limit = min(len(t), m + diag)
+            while right < limit and t[right] == v.t[right-diag]:
+                right += 1
+            checked[diag] = right
+            length = right-left
+            relative = 10*length >= 8*min(len(t), m)
+            if length < 16 and not (length >= 10 and relative):
+                continue
+            ra, ct = match_quality(t[left:right], idx.selected, v.terms)
+            if v.kind == "tool_schema_context":
+                if length < 44 or ra < 3 or ct < 9:
+                    continue
+                reason = "quarantine_tool_schema_context"
+            else:
+                if ra < 2 or (ct < (3 if relative else 4) and not idx.formula) or not distinctive_component(v, ra, ct):
+                    continue
+                reason = "quarantine_specific_span"
+            best = prefer(best, self.evidence(idx, reason, left, right, left-diag, right-diag, len(t), length, None, ra, ct))
+        return best
+
+    def containment(self, idx, t, shared, locations):
+        """Detect patchy lexical copies in a bounded alignment window, never source-wide word bags."""
+        v, nt = idx.v, len(t)
+        m = len(v.t)
+        n = min(m, nt)
+        if n < 18 or len(shared) < max(4, (n+9)//10) or v.kind == "tool_schema_context":
+            return None
+        # A recovered benchmark may sit anywhere in a larger turn, or a short
+        # turn anywhere in a longer benchmark. Use all anchor-derived diagonals.
+        pad = max(3, (n+5)//6)
+        small = v.t if m <= nt else t
+        small_grams = set(trigrams(small))
+        if len(small_grams) < 12:
+            return None
+        self.stats["localized_shingle_comparisons"] += 1
+        diagonals = {a-b for g in shared for a in locations[g] for b in idx.pos[g]}
+        windows = set()
+        for d in diagonals:
+            if m <= nt:
+                windows.add((max(0, d-pad), min(nt, d+m+pad), 0, m))
+            else:
+                windows.add((0, nt, max(0, -d-pad), min(m, nt-d+pad)))
+        best = None
+        for a, b, x, y in sorted(windows):
+            large = t[a:b] if m <= nt else v.t[x:y]
+            common = small_grams.intersection(trigrams(large))
+            if len(common) < 9 or 2*len(common) < len(small_grams):
+                continue
+            selected = idx.selected.intersection(common)
+            if len(selected) < 4:
+                continue
+            # Count words only from verified shared triples, not unrelated
+            # words elsewhere in a window or a generic tool/function template.
+            ct = len({word for g in common for word in g if word in v.terms})
+            if ct < 5:
+                continue
+            ra, width = ordered_anchor_count(small, large, selected)
+            if ra < 4 or width*2 < n:
+                continue
+            e = self.evidence(idx, "quarantine_shingle_containment", a,b,x,y,nt,None,None,ra,ct,len(common),len(small_grams))
+            key = (-len(common),-ra,-ct,b-a+y-x,a,x)
+            if best is None or key < best[0]:
+                best = key, e
+        return None if best is None else best[1]
+
+    def scan(self, text):
+        t = tokens(text)
+        self.stats["texts"] += 1
+        self.stats["tokens"] += len(t)
+        positions = defaultdict(list)
+        for i, g in enumerate(trigrams(t)):
+            if g in self.lookup:
+                positions[g].append(i)
+        seeds, shared = set(), {}
+        for g in positions:
+            wholes, cands = self.lookup[g]
+            seeds.update(wholes)
+            for vi in cands:
+                shared.setdefault(vi, []).append(g)
+        self.stats["whole_seed_pairs"] += len(seeds)
+        self.stats["near_seed_pairs"] += len(shared)
+        raw = self.by_raw.get(text)
+        if raw is not None:
+            require(self.full[raw] in seeds, "exact raw match missing the compulsory complete-view seed")
+        hits = {}
+        for vi in seeds:
+            idx = self.views[vi]
+            pi = idx.v.prompt
+            e = self.whole(idx, text, t, positions, raw == pi)
+            if e:
+                hits[pi] = prefer(hits.get(pi), e)
+        for vi, grams in shared.items():
+            idx = self.views[vi]
+            pi = idx.v.prompt
+            prior = hits.get(pi)
+            if prior and PRIORITY.index(prior[0]) <= PRIORITY.index("quarantine_component_whole"):
+                continue
+            e = self.near(idx, t, grams)
+            if e is None:
+                e = self.spans(idx, t, grams, positions)
+            if e is None:
+                e = self.containment(idx, t, grams, positions)
+            if e:
+                hits[pi] = prefer(prior, e)
+        return sorted(hits.values(), key=lambda e: e[1])

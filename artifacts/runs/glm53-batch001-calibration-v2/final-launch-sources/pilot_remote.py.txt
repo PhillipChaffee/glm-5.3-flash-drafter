@@ -1,0 +1,65 @@
+"""Run one of the three whitelisted leases inside an already-budgeted Modal container."""
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from pilot_limits import SHARD_VOLUME_GIB, STAGES, STARTUP_SECONDS
+
+ASSETS=Path("/root/target-assets")
+QUEUES=Path("/root/pilot-queues")
+WEIGHTS=Path("/weights/weights/target")
+ROOT=Path("/calibration")
+CAPTURE=ROOT/"capture"
+
+def digest(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+def atomic_json(path,payload):
+    temporary=path.with_suffix(".partial")
+    with temporary.open("x") as f:
+        json.dump(payload,f,sort_keys=True,allow_nan=False);f.flush();os.fsync(f.fileno())
+    os.replace(temporary,path)
+
+def allocation(ticket):
+    from gpu.modal_workers.calibration_capture import run_calibration_shard
+    import modal
+    now=time.time()
+    slot=ticket["slot"]
+    shard, seconds, interrupt = STAGES[slot]
+    if not (0<=now-ticket["created"]<=STARTUP_SECONDS and ticket["expires"]==ticket["created"]+STARTUP_SECONDS+seconds):
+        raise ValueError("stale allocation; no model or request started")
+    queue=QUEUES/f"shard-{shard:02d}.json"
+    if digest(queue)!=ticket["queue_sha256"]:raise ValueError("frozen queue identity changed")
+    for name,wanted in ticket["assets"].items():
+        if digest(ASSETS/name)!=wanted:raise ValueError("pinned tokenizer/template/config changed: "+name)
+    evidence=ASSETS/"target-weight-metadata.json"
+    manifest=json.loads(evidence.read_bytes())
+    if digest(evidence)!=ticket["weights_evidence_sha256"] or manifest["volume_id"]!=ticket["weights_id"] or manifest["model_pin"]!=ticket["target_revision"] or manifest["matches"]!=62:
+        raise ValueError("weight provenance changed")
+    volume=modal.Volume.from_name(ticket["volume_name"],environment_name="main",version=2,create_if_missing=False)
+    volume.hydrate()
+    if volume.object_id!=ticket["volume_id"]:raise ValueError("wrong calibration volume")
+    volume.reload()
+    if json.loads((CAPTURE/"calibration-run.json").read_bytes())!={"capture_id":ticket["capture_id"]}:
+        raise ValueError("foreign capture directory")
+    deadline=min(time.monotonic()+seconds, time.monotonic()+ticket["expires"]-time.time())
+    receipts=ROOT/"leases";receipts.mkdir(exist_ok=True)
+    own=receipts/slot;own.mkdir(exist_ok=False)
+    started=time.time()
+    binding={key:ticket[key] for key in ("slot","run_id","volume_id","capture_id","queue_sha256","code_sha256","lease_id","app_id")}
+    binding.update(call_id=modal.current_function_call_id(),input_id=modal.current_input_id())
+    atomic_json(own/"started.json",{**binding,"utc_unix":started,"requested_gpus":4})
+    volume.commit()
+    try:
+        out=run_calibration_shard(queue_path=str(queue),output_root=str(CAPTURE),weights_path=str(WEIGHTS),
+                assets_path=str(ASSETS),commit=volume.commit,deadline=deadline-90,interrupt_after=interrupt)
+        result={**binding,"started":started,"finished":time.time(),"result":out}
+    except Exception as err:
+        result={**binding,"started":started,"finished":time.time(),"error_type":type(err).__name__,"error":str(err)[:1500]}
+    shard_root=CAPTURE/f"shard-{shard:02d}"
+    final_size=sum(p.stat().st_size for p in shard_root.rglob("*") if p.is_file())
+    if final_size>SHARD_VOLUME_GIB*2**30-2**20:raise ValueError("collector exceeded its enforced shard write limit")
+    result["peak_committed_shard_bytes"]=max(final_size,result.get("result",{}).get("observed_peak_shard_bytes",0))
+    atomic_json(own/"returned.json",result);volume.commit()
+    return result

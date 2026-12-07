@@ -1,0 +1,82 @@
+"""Bind the operator's single $20 retry to the current provider rates and the existing ledger."""
+import datetime as dt
+import fcntl
+import html
+import json
+import re
+import shutil
+import subprocess
+import sys
+from decimal import Decimal as D
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+root = Path(__file__).resolve().parent
+driver = root / "live-driver"
+sys.path.insert(0, str(driver))
+import cap_contract as c
+import cap_launch as launch
+sys.path.insert(0, str(c.REPO))
+from glm_flash_drafter.budget import BudgetLedger
+
+archive = c.REPO / "artifacts/runs/glm53-arm-a-native-trainer-qualification"
+out = archive / "successor-01"
+lock = (c.HIST / ".qualification-budget.lock").open("a")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+assert not out.exists() and not (driver / "control").exists() and not (driver / "approval.json").exists()
+cli = "/Users/phillipchaffee/.local/bin/modal"
+def modal(*args):
+    return json.loads(subprocess.check_output([cli, *args, "--json"], timeout=25))
+
+prior_apps = {c.json_file(c.HIST / f"raw-a-v{i}-call.json")["app"] for i in (1, 2, 3)}
+prior_apps.add(c.json_file(archive / "live-control/app.json")["app"])
+prior_apps.add(c.json_file(archive / "retry-02/live-control/app.json")["app"])
+until = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).date().isoformat()
+rows = [r for r in modal("billing", "report", "--start", "2026-12-02", "--end", until, "-r", "h", "--show-resources") if r["object_id"] in prior_apps]
+assert {r["object_id"] for r in rows} == prior_apps and sum(D(r["cost"]) for r in rows) == c.EXPECTED_SPENT
+apps = modal("app", "list")
+assert not any(a["description"] == c.RUN or int(a.get("tasks") or 0) > 0 for a in apps)
+previous = c.json_file(archive / "evidence/stopped-app.json")
+assert previous["state"] == "stopped" and int(previous["tasks"]) == 0
+req = Request("https://modal.com/pricing", headers={"User-Agent": "GLM-capture-retry-preflight"})
+page = html.unescape(urlopen(req, timeout=10).read().decode())
+text = " ".join(re.sub(r"<[^>]+>", " ", re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", page)).split())
+rate_fragments = ["H200 SXM $ 0.001386", "CPU $ 0.0000131", "Memory $ 0.00000222", "Volumes $ 0.09", "Network Egress $ 0.04"]
+assert all(s in text for s in rate_fragments)
+old = c.json_file(launch.LEDGER)
+assert c.digest(launch.LEDGER) == "4fea08769d3ddd82753b26f155348ba90dc050a615f1891cee6be4f393a3577c"
+assert not old["reservations"] and abs(D(str(old["spent_usd"])) - c.EXPECTED_SPENT) < D(".00000001")
+plan = launch.plan()
+saved_plan = c.json_file(root / "plan.json")
+assert saved_plan.pop("plan_sha256") == c.sha(c.canonical(plan)) and saved_plan == plan
+assert c.json_file(root / "successor-dry.json")["synthetic_native_reader_ok"]
+assert c.json_file(root / "successor-dry.json")["full_prompt_ids_sha256"] == c.SUCCESSOR_IDS
+assert c.LIMIT == 3000 and plan["max_gpu_functions"] == 1 and c.COMPUTE_BOUND + D("1.43") <= c.HARD_CAP <= 20
+out.mkdir()
+preflight = out / "preflight.json"
+now = dt.datetime.now(dt.UTC)
+c.put_json(preflight, {"captured_utc": now.isoformat(), "provider_rows_before_run": rows, "previous_actual_usd": str(c.EXPECTED_SPENT),
+                       "active_tasks": 0, "published_prices": rate_fragments, "pricing_url": req.full_url})
+for name in ("plan.json","successor-dry.json"):
+    shutil.copyfile(root/name, out/name)
+sources = out / "driver-sources"
+sources.mkdir()
+for path in (*sorted(driver.glob("*.py")), driver/"qualification", root/"check_successor.py", Path(__file__)):
+    shutil.copyfile(path, sources / (path.name + ".txt"))
+ledger = BudgetLedger(launch.LEDGER, experiment_id=c.EXPERIMENT)
+reason = 'After the explicitly quoted $20/50-minute successor proposal, the operator instructed "get all the way to the approve step of 5 then stop for my approval". This reservation covers ONE successor only. No calibration or wave reservation is taken here.'
+ledger.approve_cap_increase(float(c.CUMULATIVE_CAP), reason=reason)
+ledger.reserve_run(c.RUN, "stage_4", float(c.HARD_CAP), experiment_id=c.EXPERIMENT)
+approval = {"decision": "authorize-one-native-qualification", "run_id": c.RUN, "experiment_id": c.EXPERIMENT,
+            "plan_sha256": c.sha(c.canonical(plan)), "ledger_sha256": c.digest(launch.LEDGER), "volume": c.VOLUME,
+            "incremental_hard_cap_usd": str(c.HARD_CAP), "cumulative_cap_usd": str(c.CUMULATIVE_CAP),
+            "retention_max_days": 30, "provider_billing_and_idle_capacity_checked": True,
+            "authoritative_reservation_exclusive": True, "one_readback_only": True, "training_authorized": False,
+            "authorized_by": "project operator", "authorization_ref": reason, "billing_evidence_ref": str(preflight),
+            "retention_owner": "project experiment owner; account for this dedicated Volume within 30 days",
+            "turn_limit": 1, "issued_utc": now.isoformat(), "expires_utc": (now + dt.timedelta(seconds=3740)).isoformat(),
+            "rates_checked_utc": now.isoformat(), "rate_usd": {**launch.RATES, "egress_gib": ".04"}}
+c.put_json(driver / "approval.json", approval)
+shutil.copyfile(driver/"approval.json", out/"approval.json")
+launch.authorized(driver/"approval.json", starting=True)
+print("Reserved $19.95 (under $20) for one successor-only request. No opening or wave will be submitted.", flush=True)

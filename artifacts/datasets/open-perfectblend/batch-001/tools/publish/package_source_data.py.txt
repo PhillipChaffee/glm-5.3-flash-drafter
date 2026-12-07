@@ -1,0 +1,68 @@
+"""Release user-only source instructions with deferred follow-ups, physically separated by split."""
+import argparse,json
+from pathlib import Path
+from hashlib import file_digest
+import duckdb
+
+def sha(p):
+    with p.open('rb') as f:return file_digest(f,'sha256').hexdigest()
+
+def main():
+    p=argparse.ArgumentParser()
+    for name in ('version','batch','assignments','out'):p.add_argument(name,type=Path)
+    a=p.parse_args();v,b,m,o=[z.resolve() for z in (a.version,a.batch,a.assignments,a.out)]
+    o.mkdir(parents=True,exist_ok=True);d=duckdb.connect(config={'threads':3,'memory_limit':'3GB'})
+    manifest=json.loads((v/'source_manifest.json').read_text());d.execute('CREATE TEMP TABLE bases(filename VARCHAR,base BIGINT)')
+    d.executemany('INSERT INTO bases VALUES (?,?)',[(str(v/'source'/Path(s['path']).name),s['first_source_row']) for s in manifest['shards']])
+    d.execute('CREATE TEMP TABLE assignment AS SELECT family_id,source_row,split,logical_shard,queue_order FROM read_parquet(?)',[str(m)])
+    assert d.execute('SELECT count(*),count(DISTINCT family_id) FROM assignment').fetchone()==(6000,6000)
+    d.execute("""CREATE TEMP TABLE data AS SELECT t.family_id,t.source_row,t.user_ordinal,u.source_message_index,t.domain,e.split,
+        q.logical_shard,q.queue_order,r.conversations[u.source_message_index+1]."from" AS original_role,
+        r.conversations[u.source_message_index+1].value AS user_content,t.user_text_sha256,
+        CASE WHEN t.user_ordinal=0 THEN NULL ELSE t.user_ordinal-1 END AS parent_user_ordinal,
+        t.user_ordinal>0 AS recheck_after_regeneration,
+        CASE WHEN t.user_ordinal=0 THEN tok.opening_ids ELSE NULL END AS offline_opening_ids,
+        CASE WHEN t.user_ordinal=0 THEN tok.prompt_len ELSE NULL END AS offline_opening_length
+        FROM read_parquet(?) t JOIN read_parquet(?) e USING(family_id,source_row,split)
+        JOIN assignment q USING(family_id,source_row,split) JOIN read_parquet(?) tok USING(source_row)
+        JOIN read_parquet(?) u USING(source_row,user_ordinal) JOIN
+        (SELECT base+file_row_number AS source_row,conversations FROM read_parquet(?,filename=true,file_row_number=true) JOIN bases USING(filename)) r USING(source_row)""",
+        [str(b/'turns.parquet'),str(b/'selection.parquet'),str(b/'opening_tokens.parquet'),str(v/'user_turns.parquet'),str(v/'source/*.parquet')])
+    assert d.execute("""SELECT count(*) FROM data WHERE original_role!='human' OR user_content IS NULL OR user_text_sha256!=unhex(sha256(user_content)) OR
+       (user_ordinal=0)!=(offline_opening_ids IS NOT NULL) OR (user_ordinal=0)!=(parent_user_ordinal IS NULL)""").fetchone()[0]==0
+    assert d.execute('SELECT count(*) FROM (SELECT family_id FROM data GROUP BY family_id HAVING min(user_ordinal)!=0 OR max(user_ordinal)+1!=count(*) OR count(DISTINCT split)!=1 OR count(DISTINCT logical_shard)!=1)').fetchone()[0]==0
+    assert d.execute('SELECT count(*) FROM data').fetchone()==d.execute('SELECT count(*) FROM read_parquet(?)',[str(b/'turns.parquet')]).fetchone()
+    qcols=d.execute("SELECT count(*) FROM read_parquet(?)",[[str(m.parent/'train/shard-??/turns.parquet'),str(m.parent/'heldout/validation/validation-turns.parquet'),str(m.parent/'heldout/sealed-final-test/final-test-turns.parquet')]]).fetchone()[0]
+    d.execute("""CREATE TEMP TABLE payload AS SELECT d.* EXCLUDE(original_role),t.turn_id AS logical_turn_id,t.generation_seed,
+        t.dispatch_authorized,t.requires_accepted_predecessor,t.requires_long_context_qualification,t.train_order,
+        a.admission_order,a.shard_admission_order
+        FROM data d JOIN read_parquet(?) t USING(family_id,source_row,split,user_ordinal)
+        LEFT JOIN read_parquet(?) a ON a.family_id=d.family_id AND a.source_row=d.source_row AND a.logical_shard=d.logical_shard
+        WHERE t.turn_id=d.family_id||':t'||d.user_ordinal AND t.generation_seed IS NOT NULL AND t.dispatch_authorized=false""",
+        [[str(m.parent/'train/shard-??/turns.parquet'),str(m.parent/'heldout/validation/validation-turns.parquet'),str(m.parent/'heldout/sealed-final-test/final-test-turns.parquet')],str(m.parent/'admission/training_order.parquet')])
+    assert d.execute('SELECT count(*),count(DISTINCT logical_turn_id),count(DISTINCT generation_seed) FROM payload').fetchone()==(qcols,)*3
+    assert not d.execute("SELECT count(*) FROM payload WHERE (split='train')!=(admission_order IS NOT NULL)").fetchone()[0]
+    stats={};hashes={}
+    for split,folder,by_shard in [('train','train',True),('val','validation',False),('test','sealed-test',False)]:
+        dest=o/folder;dest.mkdir(exist_ok=True);shards=[i[0] for i in d.execute("SELECT DISTINCT logical_shard FROM payload WHERE split=? ORDER BY 1",[split]).fetchall()] if by_shard else [None]
+        if by_shard:assert len(shards)==10
+        stats[split]=dict(zip(('families','source_turns','deferred_followups'),d.execute('SELECT count(DISTINCT family_id), count(*),countif(user_ordinal>0) FROM payload WHERE split=?',[split]).fetchone()))
+        for sh in shards:
+            file=dest/(f'shard-{sh:02d}.parquet' if by_shard else 'heldout.parquet');param=[split]+([sh] if by_shard else [])
+            where='split=?'+(' AND logical_shard=?' if by_shard else '')
+            d.execute(f"""COPY (SELECT * FROM payload WHERE {where} ORDER BY coalesce(shard_admission_order,queue_order),family_id,user_ordinal) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[*param,str(file)])
+            assert d.execute("SELECT countif(split!=? OR sha256(user_content)!=lower(hex(user_text_sha256)) OR (user_ordinal>0 AND offline_opening_ids IS NOT NULL)) FROM read_parquet(?)",[split,str(file)]).fetchone()[0]==0
+            hashes[str(file.relative_to(o))]=sha(file)
+    cal=o/'calibration/first-200.parquet';cal.parent.mkdir(exist_ok=True)
+    d.execute("""COPY (SELECT p.* FROM payload p JOIN read_parquet(?) c USING(family_id,source_row,split)
+        WHERE p.split='train' AND p.logical_shard IN (0,1) ORDER BY c.train_order,p.user_ordinal)
+        TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[str(m.parent/'calibration/first-200.parquet'),str(cal)])
+    ncal=d.execute('SELECT count(DISTINCT family_id),count(*),countif(dispatch_authorized) FROM read_parquet(?)',[str(cal)]).fetchone()
+    assert ncal[0]==200 and ncal[2]==0
+    hashes[str(cal.relative_to(o))]=sha(cal)
+    rec={'parts':hashes,'counts':stats,'calibration_subset':{'families':ncal[0],'source_turns':ncal[1],'additional_families':0},
+         'inputs':{x.name:sha(x) for x in (m,b/'turns.parquet',b/'selection.parquet',b/'opening_tokens.parquet',v/'receipt.json')},
+         'contract':'Only original source user text is included. No historical assistant output. Keep labels and scheduling metadata out of target messages. Only openers have offline IDs; runtime must confirm exact input IDs and journal its own. Use the generation seeds recorded by the queue assembler. Each follow-up requires a committed predecessor, matching freshly regenerated history, and a new context-length check.'}
+    (o/'handoff_readback.json').write_text(json.dumps(rec,sort_keys=True,indent=2)+'\n');print(json.dumps(stats,sort_keys=True))
+
+if __name__=='__main__':main()

@@ -1,0 +1,25 @@
+"""Fetch a cumulative hourly provider statement for this pilot after its last function has returned."""
+from datetime import UTC,datetime,timedelta
+import json
+import subprocess
+from pilot_controller import CLI,CTL,RECORD,RUN,check,read,write_once
+
+def fetch(*args):
+    return json.loads(subprocess.check_output([CLI,*args,"--json"],timeout=25))
+
+if __name__=="__main__":
+    terminal=read(CTL/"terminal-decision.json");check(terminal["ten_worker_calls"]==0,"not the fixed pilot")
+    ids={read(path)["app"] for path in CTL.glob("*/app.json")};volume=read(CTL/"volume.json")
+    start=datetime.fromtimestamp(read(CTL/"submit.intent.json")["utc_unix"],UTC).replace(hour=0,minute=0,second=0,microsecond=0)
+    end=(datetime.now(UTC)+timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
+    pilot_names={RUN+"-interrupt",RUN+"-collect"}
+    states=[v for v in fetch("app","list") if v["app_id"] in ids or v["description"] in pilot_names]
+    rows=[v for v in fetch("billing","report","--start",start.date().isoformat(),"--end",end.date().isoformat(),"-r","h","--show-resources")
+          if v.get("object_id") in ids|{volume["id"]} or v.get("description") in pilot_names]
+    now=datetime.now(UTC)
+    statement={"source":"modal-billing-report","run_id":RUN,"capture_id":volume["capture_id"],"volume_id":volume["id"],
+               "period_start_utc":start.isoformat(),"period_end_utc":end.isoformat(),"as_of_utc":now.isoformat(),"apps":states,"billing_rows":rows}
+    directory=RECORD/"provider-exports";directory.mkdir(exist_ok=True)
+    path=directory/(now.strftime("%Y%m%dT%H%M%S%fZ")+".json")
+    write_once(path,statement)
+    print(path,flush=True)

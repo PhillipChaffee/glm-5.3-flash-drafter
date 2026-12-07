@@ -1,0 +1,135 @@
+"""Select 6,000 families from directly reviewed candidates, balancing opener and source-reviewable turn mixes."""
+import argparse
+from collections import Counter,defaultdict
+from hashlib import sha256,file_digest
+import json,math
+from pathlib import Path
+import duckdb
+
+DOM=('code','math','stem','chat')
+RATIO=(.4,.3,.2,.1)
+NEED={'train':(1920,1440,960,480),'val':(240,180,120,60),'test':(240,180,120,60)}
+
+def hashed(p):
+    with p.open('rb') as fp:return file_digest(fp,'sha256').hexdigest()
+
+def select_split(rows,quotas):
+    groups=defaultdict(list);counts=Counter()
+    for r in rows:
+        k=r['domain'],r['source'],r['band'],r['multiturn']
+        groups[k].append(r);counts[r['domain']]+=1
+    shortages={dom:n-counts[dom] for dom,n in zip(DOM,quotas) if counts[dom]<n}
+    if shortages:return None,{'shortages':shortages,'available_eligible_openers':dict(counts)}
+    strata=defaultdict(list)
+    for k,cell in groups.items():
+        for j,r in enumerate(sorted(cell,key=lambda r:r['priority']),1):
+            r['rank_score']=j/len(cell)**.66
+            strata[r['domain']].append(r)
+    selected=set()
+    for dom,n in zip(DOM,quotas):
+        selected.update(r['fam'] for r in sorted(strata[dom],key=lambda r:(r['rank_score'],r['priority']))[:n])
+    vec=[sum(r['vec'][j] for r in rows if r['fam'] in selected) for j in range(4)]
+    initial=vec.copy();baseline=sum(vec);nswap=0
+    def loss(v):
+        total=sum(v)
+        return sum((x/total-t)**2 for x,t in zip(v,RATIO))
+    while nswap<500 and max(abs(x/sum(vec)-y) for x,y in zip(vec,RATIO))>.0025:
+        best=None
+        for cell,records in groups.items():
+            inside={};outside={}
+            for r in records:
+                dest=inside if r['fam'] in selected else outside
+                old=dest.get(r['vec'])
+                if old is None or (r['rank_score']>old['rank_score'] if dest is inside else r['rank_score']<old['rank_score']):
+                    dest[r['vec']]=r
+            if not inside or not outside:continue
+            for a,rm in inside.items():
+                for b,add in outside.items():
+                    if a==b:continue
+                    nv=tuple(x+y-z for x,y,z in zip(vec,b,a))
+                    if sum(nv)<.90*baseline or sum(nv)>1.10*baseline:continue
+                    metric=loss(nv)
+                    if metric>=loss(vec)-1e-14:continue
+                    key=(metric,add['rank_score']-rm['rank_score'],add['priority'],rm['priority'])
+                    if best is None or key<best[0]:best=(key,rm,add,nv)
+        if not best:break
+        _,rm,add,nv=best;selected.remove(rm['fam']);selected.add(add['fam']);vec=list(nv);nswap+=1
+    assert sum(quotas)==len(selected)
+    return selected,{'available_eligible_openers':dict(counts),'initial_source_reviewed_turns':dict(zip(DOM,initial)),
+        'final_source_reviewed_turns':dict(zip(DOM,vec)),'rank_exchanges':nswap,'original_turn_total':baseline,
+        'scope':'Deterministic swaps of paths within the same opener domain, source, measured length band and single/multiple-source-turn class. Fixed opener quotas, no generated answers, and 90–110% of initial eligible turn count.'}
+
+def main():
+    p=argparse.ArgumentParser()
+    for arg in ('root','work','reviews','tokens','out'):p.add_argument(arg,type=Path)
+    args=p.parse_args();root,w,rr,token,out=[x.resolve() for x in (args.root,args.work,args.reviews,args.tokens,args.out)]
+    structural=root/'af60f3c18201652a83a93f46fcfee1b646ba3df7-structural-v1';family=root/'af60f3c-family-audit-v1';out.mkdir(parents=True,exist_ok=True)
+    d=duckdb.connect(config={'threads':3,'memory_limit':'3GB'})
+    banks=[w/'selector/candidates.parquet',*sorted((w/'selector').glob('supplement-*/candidates.parquet'))]
+    d.execute('CREATE TEMP TABLE intake AS SELECT * FROM read_parquet(?,union_by_name=true)',[[str(b) for b in banks]])
+    d.execute('CREATE TEMP TABLE reviewed AS SELECT * FROM read_parquet(?)',[str(rr)])
+    d.execute('CREATE TEMP TABLE opening AS SELECT * FROM read_parquet(?)',[str(token)])
+    assert d.execute('SELECT count(*),count(DISTINCT family_id),count(DISTINCT review_id) FROM intake').fetchone()==(sum(d.execute('SELECT count(*) FROM read_parquet(?)',[str(b)]).fetchone()[0] for b in banks),)*3
+    assert not d.execute('SELECT count(*) FROM intake ANTI JOIN opening USING(source_row)').fetchone()[0]
+    assert not d.execute('SELECT count(*) FROM (SELECT source_row FROM opening GROUP BY 1 HAVING count(*)!=1)').fetchone()[0]
+    assert not d.execute("""SELECT count(*) FROM intake JOIN opening USING(source_row) WHERE intake.opening_sha256!=opening.opening_sha256
+        OR opening.prompt_len != len(opening.opening_ids) OR opening.opening_ids IS NULL""").fetchone()[0]
+    d.execute("""CREATE TEMP TABLE path AS SELECT i.*,o.domain,o.topic,b.prompt_len,CASE WHEN b.prompt_len<=2048 THEN 'short'
+        WHEN b.prompt_len<=8192 THEN 'medium' ELSE 'long' END AS band,
+        (SELECT min(user_ordinal) FROM reviewed h WHERE h.family_id=i.family_id AND h.domain IS NULL) AS first_hold
+        FROM intake i JOIN reviewed o ON i.family_id=o.family_id AND o.user_ordinal=0 JOIN opening b ON b.source_row=i.source_row""")
+    assert d.execute('SELECT count(*) FROM path').fetchone()==d.execute('SELECT count(*) FROM intake').fetchone()
+    d.execute("""CREATE TEMP TABLE eligible_turns AS SELECT r.*,p.split FROM reviewed r JOIN path p USING(family_id,source_row) WHERE r.domain IS NOT NULL
+       AND r.user_ordinal<COALESCE(p.first_hold,p.user_turns) AND p.prompt_len<=8192""")
+    records=d.execute("""SELECT p.split,p.family_id,p.source_row,p.source,p.domain,p.band,p.user_turns,p.prompt_len,p.digest,
+        countif(t.domain='code'),countif(t.domain='math'),countif(t.domain='stem'),countif(t.domain='chat')
+        FROM path p JOIN eligible_turns t USING(family_id,source_row)
+        WHERE p.domain IS NOT NULL AND p.prompt_len<=8192 GROUP BY ALL ORDER BY p.family_id""").fetchall()
+    by_split=defaultdict(list)
+    for split,fam,row,src,dom,band,nt,plen,score,*vec in records:
+        by_split[split].append({'fam':fam,'source_row':row,'source':src,'domain':dom,'band':band,'multiturn':nt>1,'prompt_len':plen,
+            'priority':sha256(('batch-001-selection:42:'+fam).encode()).hexdigest(),'vec':tuple(vec)})
+    selected=[];diagnostics={}
+    for split,quotas in NEED.items():
+        take,why=select_split(by_split[split],quotas);diagnostics[split]=why
+        if take:selected.extend((split,fam) for fam in take)
+    (out/'selection_diagnostics.json').write_text(json.dumps(diagnostics,sort_keys=True,indent=2)+'\n')
+    if len(selected)!=6000:print(json.dumps(diagnostics,indent=2));raise SystemExit(3)
+    d.execute('CREATE TEMP TABLE picked(split VARCHAR,family_id VARCHAR)');d.execute('INSERT INTO picked SELECT unnest(?::VARCHAR[]),unnest(?::VARCHAR[])',[list(x) for x in zip(*selected)])
+    d.execute("""CREATE TEMP TABLE selection AS SELECT p.family_id,p.source_row,p.source,p.split,p.domain AS opener_domain,
+        row_number() OVER(ORDER BY sha256('batch-001-admit:42:'||p.family_id),p.family_id)::BIGINT AS selection_rank,
+        p.review_id,p.route AS retrieval_route,p.prompt_len,p.band AS opening_length_band,p.opening_sha256,p.source_request_path_sha256,
+        p.user_turns AS original_user_turns,coalesce(p.first_hold,p.user_turns)::INTEGER AS selected_prefix_turns,p.first_hold AS first_held_ordinal,
+        p.source_shard,p.row_in_shard FROM path p JOIN picked USING(family_id,split)""")
+    d.execute("""CREATE TEMP TABLE turns AS SELECT e.family_id,e.source_row,e.user_ordinal,u.source_message_index,e.domain,e.split,e.kind,e.review_id,
+        unhex(e.user_text_sha256) AS user_text_sha256,e.review_resolution,e.case_sha256,
+        e.user_ordinal>0 AS recheck_after_regeneration FROM eligible_turns e JOIN picked USING(family_id,split)
+        JOIN read_parquet(?) u ON u.source_row=e.source_row AND u.user_ordinal=e.user_ordinal AND u.user_text_sha256=unhex(e.user_text_sha256)""",[str(structural/'user_turns.parquet')])
+    for table,order in [('selection','selection_rank'),('turns','family_id,user_ordinal')]:
+        d.execute(f'COPY (SELECT * FROM {table} ORDER BY {order}) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)',[str(out/(table+'.parquet'))])
+    d.execute("""COPY (SELECT b.* FROM opening b JOIN selection USING(source_row) ORDER BY selection_rank)
+        TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[str(out/'opening_tokens.parquet')])
+    d.execute("""COPY (SELECT p.family_id,p.source_row,p.split,p.review_id,p.route,p.domain,p.prompt_len,p.first_hold,
+         CASE WHEN s.family_id IS NOT NULL THEN 'reserved' WHEN p.first_hold=0 THEN 'opener_held'
+           WHEN p.prompt_len>8192 THEN 'outside_qualified_opening_context' ELSE 'reviewed_alternate' END AS disposition
+         FROM path p LEFT JOIN selection s USING(family_id) ORDER BY p.review_id)
+         TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[str(out/'candidate_dispositions.parquet')])
+    rec={'batch':'batch-001','fresh_target':10000000,'fresh_tokens_delivered':0,'generated_responses':0,'jobs_submitted':0,'training_ceiling':10000000,
+        'source':hashed(structural/'receipt.json'),'frozen_family_release':hashed(family/'release.json'),'review_digest':hashed(rr),'opener_render_digest':hashed(token),
+        'selected_families':d.execute('SELECT count(*) FROM selection').fetchone()[0],'selected_source_turns':d.execute('SELECT count(*) FROM turns').fetchone()[0],
+        'families_by_split':dict(d.execute('SELECT split,count(*) FROM selection GROUP BY 1 ORDER BY 1').fetchall()),
+        'selected_turns_by_split':dict(d.execute('SELECT split,count(*) FROM turns GROUP BY 1 ORDER BY 1').fetchall()),
+        'training_openers':dict(d.execute("SELECT opener_domain,count(*) FROM selection WHERE split='train' GROUP BY 1 ORDER BY 1").fetchall()),
+        'training_source_reviewed_turns':dict(d.execute("SELECT domain,count(*) FROM turns WHERE split='train' GROUP BY 1 ORDER BY 1").fetchall()),
+        'outcomes':dict(d.execute('SELECT disposition,count(*) FROM read_parquet(?) GROUP BY 1 ORDER BY 1',[str(out/'candidate_dispositions.parquet')]).fetchall()),
+        'opening_length_bands':dict(d.execute('SELECT opening_length_band,count(*) FROM selection GROUP BY 1 ORDER BY 1').fetchall()),
+        'selected_max_opening_length':d.execute('SELECT max(prompt_len) FROM selection').fetchone()[0],
+        'selected_multiturn_families':d.execute('SELECT countif(selected_prefix_turns>1) FROM selection').fetchone()[0],
+        'selected_truncated_at_source_hold':d.execute('SELECT countif(first_held_ordinal IS NOT NULL) FROM selection').fetchone()[0],
+        'rule':'Review before selective intake. One canonical source path per family. An ineligible/ambiguous turn stops its branch. Keep prior valid prefix. Potential future turns require a compatible regenerated prefix.',
+        'expected_not_measured':'Target 40/30/20/10 by naturally stopped retained train replies, not token shares. Offline source-reviewed turns are upper limits. All newly earned training positions accrue during future generation only.',
+        'runtime_limits':{'max_qualified_engine_context':40960,'reserved_max_output':32768,'max_offline_opener':8192}}
+    assert rec['families_by_split']=={'train':4800,'val':600,'test':600} and rec['training_openers']==dict(zip(DOM,NEED['train']))
+    (out/'selection_receipt.json').write_text(json.dumps(rec,sort_keys=True,indent=2)+'\n');print(json.dumps(rec,indent=2))
+
+if __name__=='__main__':main()

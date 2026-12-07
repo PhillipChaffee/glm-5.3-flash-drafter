@@ -1,0 +1,61 @@
+"""Use only the already-downloaded retry data. No cloud compute or downloads."""
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+repo = Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+prior = Path("/tmp/opencode-scratch/combined-regen-capture/selection-research-16278/native-trainer-qualification")
+frozen = prior / "trainer-ed2b95e"
+archive = repo / "artifacts/runs/glm53-arm-a-native-trainer-qualification"
+out = archive / "retry-02"
+driver = root / "live-driver"
+readback = driver / "control/readback"
+py = root / "cpu-env/bin/python"
+env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE":"1", "PYTHONPATH":str(frozen),
+       "PYTHONSAFEPATH":"1", "HF_HUB_OFFLINE":"1", "TRANSFORMERS_OFFLINE":"1", "TOKENIZERS_PARALLELISM":"false"}
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+def run(name, args):
+    with (root/(name+".log")).open("ab") as log:
+        subprocess.run(args, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+
+get = read(readback/"volume-get.json")
+assert get["schema"] == "independent-volume-get-v1" and get["run_id"] == "batch001-row1067826-qualification-v2"
+assert get["call"] == read(driver/"control/call.json")["call"]
+try:
+    if get["committed_markers"]:
+        if not (readback/"seal-readback.json").exists():
+            run("seal", [driver/"qualification","seal"])
+        if not (readback/"teacher-cpu.json").exists():
+            run("teacher", [driver/"qualification","teacher","--device","cpu","--resources-idle"])
+finally:
+    if not (out/"live-readback").exists():
+        run("publish", [py,archive/"tools/live-publish_live_capture.py.txt",driver,out])
+if get["committed_markers"]:
+    records = out/"live-readback"
+    assert read(records/"teacher-cpu.json")["passed"] and read(records/"seal-readback.json")["scope"] == "real-volume-get"
+    assert len(read(records/"native-capture.json")["records"]) == len(get["committed_markers"])
+    if not (out/"production-teacher.json").exists():
+        run("production-teacher", [py,archive/"tools/live-verify_model_teacher.py.txt",records,root/"frozen-weights",driver,out/"production-teacher.json"])
+    assert read(out/"production-teacher.json")["passed"]
+    if not (out/"position-readback.json").exists():
+        run("positions", [py,archive/"tools/live-verify_live_positions.py.txt",records,out/"position-readback.json"])
+    assert read(out/"position-readback.json")["complete_native_positions"] >= 11
+    model = root/"optimizer"
+    if not (model/"all.json").exists():
+        assert not model.exists(), "Partial CPU optimizer run needs inspection"
+        assert shutil.disk_usage(root).free > 48 * 2**30
+        run("optimizer", [py,"-u",archive/"tools/live-qualify_optimizer.py.txt",records,root/"frozen-weights",model,"--source","live-native-vllm","--threads","6"])
+    for name in ("all","initial","restart","fingerprint","control"):
+        src = model/(name+".json")
+        dst = out/("optimizer-"+name+".json")
+        if not dst.exists(): shutil.copyfile(src,dst)
+        assert dst.read_bytes() == src.read_bytes()
+    if not (out/"optimizer-immutable.json").exists():
+        run("immutable", [py,archive/"tools/live-read_milestones.py.txt",root,records,model,out/"optimizer-immutable.json"])
+print("Local independent postflight finished for",len(get["committed_markers"]),"complete turns.")

@@ -1,0 +1,51 @@
+"""Rebuild the source-backed CPU screen and verify its outputs. No network by default."""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from io_util import HERE, require, sha_file
+
+
+def run(args):
+    outputs = [HERE / s for s in ("benchmark_registry.parquet","benchmark_hits.parquet","shingle_frequencies.json.gz","control_parent_hits.parquet")]
+    parents = HERE / "lineage_parent_texts.parquet"
+    if args.parent_input is not None and args.parent_input.resolve() != parents:
+        before_copy = sha_file(args.parent_input)
+        with tempfile.TemporaryDirectory(dir=HERE, prefix=".parent-snapshot-") as tmp:
+            dst = Path(tmp) / "parents.parquet"
+            shutil.copyfile(args.parent_input, dst)
+            require(sha_file(dst) == sha_file(args.parent_input) == before_copy, "parent input changed during snapshot")
+            os.replace(dst, parents)
+    parent_out = HERE / "parent_benchmark_hits.parquet"
+    if parents.exists() and parent_out.exists():
+        outputs.append(parent_out)
+    before = {p: sha_file(p) for p in outputs} if args.prove_repeat else {}
+    commands = [
+        ["stage_catalog_inputs.py"],
+        ["build_registry.py"] + (["--download"] if args.download else []),
+        ["prepare_catalog.py"], ["index_prompts.py"], ["test_controls.py"], ["scan_catalog.py"],
+        ["scan_parents.py", str(HERE / "control_parents.parquet"), str(HERE / "control_parent_hits.parquet")],
+    ]
+    if parents.exists():
+        commands.append(["scan_parents.py", str(parents), str(parent_out)])
+    commands.append(["verify_artifacts.py"])
+    for command in commands:
+        subprocess.run([sys.executable, str(HERE / command[0]), *command[1:]], check=True, cwd=HERE,
+                       env={**os.environ, "PYTHONDONTWRITEBYTECODE":"1"})
+    for path, digest in before.items():
+        require(sha_file(path) == digest, f"repeat changed primary output: {path}")
+    if before:
+        print("Byte-identical repeat:", ", ".join(p.name for p in before), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--download", action="store_true", help="re-fetch the pinned public benchmark files")
+    parser.add_argument("--parent-input", type=Path, help="retain this parent input under scratch and screen it on each rebuild")
+    parser.add_argument("--prove-repeat", action="store_true", help="compare the core artifacts against an existing run")
+    run(parser.parse_args())

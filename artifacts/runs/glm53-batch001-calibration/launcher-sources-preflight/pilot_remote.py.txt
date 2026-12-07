@@ -1,0 +1,63 @@
+"""Run one of the three whitelisted leases inside an already-budgeted Modal container."""
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from pilot_limits import SHARD_VOLUME_GIB, STAGES, STARTUP_SECONDS
+
+ASSETS=Path("/root/target-assets")
+WEIGHTS=Path("/weights/weights/target")
+ROOT=Path("/calibration")
+
+def digest(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+def atomic_json(path,payload):
+    temporary=path.with_suffix(".partial")
+    with temporary.open("x") as f:
+        json.dump(payload,f,sort_keys=True,allow_nan=False);f.flush();os.fsync(f.fileno())
+    os.replace(temporary,path)
+
+def allocation(ticket):
+    from gpu.modal_workers.calibration_capture import run_calibration_shard
+    import modal
+    now=time.time()
+    slot=ticket["slot"]
+    shard, seconds, interrupt = STAGES[slot]
+    if not (0<=now-ticket["created"]<=STARTUP_SECONDS and ticket["expires"]==ticket["created"]+STARTUP_SECONDS+seconds):
+        raise ValueError("stale allocation; no model or request started")
+    queue=Path("/root/pilot-queues")/f"shard-{shard:02d}.json"
+    if digest(queue)!=ticket["queue_sha256"]:raise ValueError("frozen queue identity changed")
+    for name,wanted in ticket["assets"].items():
+        if digest(ASSETS/name)!=wanted:raise ValueError("pinned tokenizer/template/config changed: "+name)
+    manifest=json.loads(Path("/root/weight-evidence.json").read_bytes())
+    if manifest["volume_id"]!=ticket["weights_id"] or manifest["model_pin"]!=ticket["target_revision"] or manifest["matches"]!=62:
+        raise ValueError("weight provenance changed")
+    for row in manifest["shards"]:
+        name=Path(row["weight_key"]).name
+        if (WEIGHTS/name).stat().st_size!=row["declared_weight_bytes"] or digest(WEIGHTS/".cache/huggingface/download"/(name+".metadata"))!=row["download_sidecar_sha256"]:
+            raise ValueError("mounted weight shard metadata changed: "+name)
+    volume=modal.Volume.from_name(ticket["volume_name"],environment_name="main",version=2,create_if_missing=False)
+    volume.hydrate()
+    if volume.object_id!=ticket["volume_id"]:raise ValueError("wrong calibration volume")
+    volume.reload()
+    deadline=min(time.monotonic()+seconds, time.monotonic()+ticket["expires"]-time.time())
+    receipts=ROOT/"leases";receipts.mkdir(exist_ok=True)
+    own=receipts/slot;own.mkdir(exist_ok=False)
+    started=time.time()
+    atomic_json(own/"started.json",{"slot":slot,"run_id":ticket["run_id"],"utc_unix":started,"queue_sha256":ticket["queue_sha256"],"code_sha256":ticket["code_sha256"],"requested_gpus":4})
+    volume.commit()
+    shard_root=ROOT/f"shard-{shard:02d}"
+    def commit():
+        size=sum(p.stat().st_size for p in shard_root.rglob("*") if p.is_file())
+        if size>(SHARD_VOLUME_GIB-2)*2**30:raise ValueError("shard storage limit reached")
+        volume.commit()
+    try:
+        out=run_calibration_shard(queue_path=str(queue),output_root=str(ROOT),weights_path=str(WEIGHTS),
+                assets_path=str(ASSETS),commit=commit,deadline=deadline-90,interrupt_after=interrupt)
+        result={"slot":slot,"started":started,"finished":time.time(),"result":out}
+    except Exception as err:
+        result={"slot":slot,"started":started,"finished":time.time(),"error_type":type(err).__name__,"error":str(err)[:1500]}
+    atomic_json(own/"returned.json",result);volume.commit()
+    return result

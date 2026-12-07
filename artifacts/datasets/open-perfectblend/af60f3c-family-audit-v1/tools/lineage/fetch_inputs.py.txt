@@ -1,0 +1,75 @@
+"""Fetch the two published upstream payloads and cards; verify their pinned Git/LFS identities."""
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import file_digest, sha1
+import json
+from pathlib import Path
+import shutil
+from urllib.request import Request, urlopen
+
+
+ROOT = Path(__file__).resolve().parent
+PINS = {
+    "metamath": (
+        "meta-math/MetaMathQA", "aa4f34d3d2d3231299b5b03d9b3e5a20da45aa18",
+        "MetaMathQA-395K.json", "fb39a5d8c05c042ece92eae37dfd5ea414a5979df2bf3ad3b86411bef8205725",
+    ),
+    "ultrainteract": (
+        "openbmb/UltraInteract_sft", "2b102e45f52d1f28b69db810e0d2f48db456272e",
+        "0000_sft.parquet", "b7496fbd08ad26af0ebe06346d0fc5b59b5fd0182058f64e3329d5786afe87bc",
+    ),
+}
+
+
+def sha256(path):
+    with path.open("rb") as f:
+        return file_digest(f, "sha256").hexdigest()
+
+
+def get(url):
+    return urlopen(Request(url, headers={"User-Agent": "public-dataset-lineage-audit/1"}), timeout=120)
+
+
+def check(path, entry):
+    assert path.stat().st_size == entry["size"], path
+    digest = sha256(path)
+    if "lfs" in entry:
+        assert digest == entry["lfs"]["oid"], path
+    else:
+        blob = b"blob " + str(entry["size"]).encode() + b"\0" + path.read_bytes()
+        assert sha1(blob).hexdigest() == entry["oid"], path
+    return digest
+
+
+def fetch(source):
+    repo, rev, payload, lfs_sha = PINS[source]
+    directory = ROOT / "inputs" / source
+    directory.mkdir(parents=True, exist_ok=True)
+    tree_url = f"https://huggingface.co/api/datasets/{repo}/tree/{rev}?recursive=true&limit=100"
+    with get(tree_url) as resp:
+        entries = json.load(resp)
+    by_name = {e["path"]: e for e in entries}
+    assert by_name[payload]["lfs"]["oid"] == lfs_sha
+    (directory / "tree.json").write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
+    files = {}
+    for name in ("README.md", payload):
+        entry = by_name[name]
+        path = directory / name
+        url = f"https://huggingface.co/datasets/{repo}/resolve/{rev}/{name}?download=true"
+        if not path.exists():
+            part = path.with_suffix(path.suffix + ".part")
+            with get(url) as resp, part.open("wb") as out:
+                shutil.copyfileobj(resp, out, length=2**20)
+            check(part, entry)
+            part.replace(path)
+        files[name] = {"sha256": check(path, entry), "git_blob": entry["oid"], "bytes": entry["size"],
+                       "lfs_oid": entry.get("lfs", {}).get("oid"), "url": url}
+    return source, {"repository": repo, "revision": rev, "tree_url": tree_url,
+                    "tree_sha256": sha256(directory / "tree.json"), "payload": payload, "files": files}
+
+
+if __name__ == "__main__":
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        inputs = dict(pool.map(fetch, PINS))
+    (ROOT / "inputs" / "pinned_inputs.json").write_text(json.dumps(inputs, sort_keys=True, indent=2) + "\n")
+    print("Verified both pinned LFS payloads and Git README blobs.")

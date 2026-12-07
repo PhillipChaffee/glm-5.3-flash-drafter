@@ -1,0 +1,317 @@
+"""Independently count and cross-check the pinned historical and screening inputs on CPU."""
+
+import argparse
+import datetime as dt
+import platform
+import re
+import subprocess
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import duckdb
+
+from frozen_inputs import (
+    AUDIT, HERE, HIST, STRUCT, connect, file_sha, message_hash, pinned_inputs,
+    read_json, read_lines, require, same_set, sha, source_records, split_v1, tokens_sha,
+    write_json, zero,
+)
+
+
+def historical_row(value, turn=False):
+    m = re.fullmatch(r"opb_(0|[1-9][0-9]*)" + (":t0" if turn else ""), value)
+    require(m, "unrecognized historical OpenPerfectBlend identifier")
+    return int(m[1])
+
+
+def counted_ids(ids):
+    return {"count": len(ids), "sorted_source_rows_sha256": sha("".join(f"{i}\n" for i in sorted(ids)).encode())}
+
+
+def run_directories(opb):
+    repo = opb.parents[2]
+    return [
+        repo / "artifacts/runs/glm53-arm-a-combined-capture",
+        repo.parent / "layer-stream-selection-research/artifacts/runs/glm53-layer-stream-exp1",
+        repo.parent / "usage-weighted-streams/artifacts/runs/glm53-usage-weighted-exp1",
+    ]
+
+
+def admission_artifacts(opb, current_batch=None):
+    """Detect later published selections/admissions outside the current batch; require reconciliation."""
+    roots = [opb, *(r.parent for r in run_directories(opb))]
+    found = set()
+    pattern = re.compile(r"(?i)(?:^|[-_.])(admissions?|admitted|prior[-_]admissions?|"
+                         r"selection|selected[-_]families|reserve[-_]families|"
+                         r"accepted[-_]families|admission[-_]ledger)(?:[-_.]|$)")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for base, dirs, files in root.walk():
+            dirs[:] = [s for s in dirs if s not in (AUDIT, STRUCT, "tools", "__pycache__", ".git") and
+                       (current_batch is None or (base / s).resolve() != current_batch)]
+            for name in files:
+                if pattern.search(name) and Path(name).suffix.lower() in {".json", ".jsonl", ".parquet", ".tsv", ".csv"}:
+                    found.add(str(base / name))
+    return sorted(found)
+
+
+def original_sources(opb):
+    hist = opb / AUDIT / HIST
+    origins = {}
+    for name, item in read_json(hist / "input_sources.json").items():
+        path = Path(item.get("independent_local_copy", item["source"]))
+        digest = file_sha(path)
+        require(digest == item["sha256"] == file_sha(hist / name), f"original historical source differs: {name}")
+        origins[name] = {"source": str(path), "sha256": digest, "bytes": path.stat().st_size}
+    combined, _, weighted = run_directories(opb)
+    pilot = combined / "10m_pilot_opening_exclusions.jsonl"
+    require(file_sha(pilot) == file_sha(opb / STRUCT / "pilot_opening_exclusions.jsonl"),
+            "combined worktree pilot exclusions differ")
+    origins["combined_pilot_opening_exclusions"] = {"source": str(pilot), "sha256": file_sha(pilot)}
+    code = weighted / "provenance/online.py.txt"
+    text = code.read_text()
+    require(all(file_sha(hist / f"{b}.jsonl") in text for b in ("code", "chat", "long_context_4k_48k"))
+            and 'Path("/prior/prompts_balanced")' in text, "weighted serving code did not pin the same workload")
+    origins["weighted_serving_workload_source"] = {
+        "source": str(code), "sha256": file_sha(code), "scope": "source inspection of workload identity",
+    }
+    return origins
+
+
+def historical_membership(opb, d):
+    hist = opb / AUDIT / HIST
+    evidence = hist / "evidence"
+    old = read_lines(evidence / "prompt_pool.jsonl")
+    pool = {historical_row(r["family_id"]): r for r in old}
+    require(len(old) == len(pool) == 576 and all(
+        k == historical_row(v["turn_id"], True) and v["prompt_len"] == len(v["prompt_token_ids"])
+        for k, v in pool.items()), "historical pool IDs, sizes or counts")
+    journal = read_lines(evidence / "journal.jsonl")
+    attempts, retained = set(), set()
+    for r in journal:
+        n = historical_row(r["turn_id"], True)
+        require(n in pool and n not in attempts and r["attempt_index"] == 0 and
+                r["prompt_token_ids"] == pool[n]["prompt_token_ids"], "historical attempt/pool binding")
+        require(r["finish_reason"] in {"length", "stop"}, "unknown historical status")
+        attempts.add(n)
+        if r["finish_reason"] == "stop":
+            retained.add(n)
+    regen = read_json(evidence / "stage1a_regen.json")
+    capture = read_json(evidence / "stage1b_tier_a_500k_v2.json")
+    require((len(attempts), len(retained)) == (regen["committed_attempts"], regen["accepted_turns"]) ==
+            (112, capture["captured_samples"]) == (112, 107), "historical retained counts")
+    order = sorted(retained, key=lambda n: sha(f"42:opb_{n}".encode()))
+    h = round(len(order) * .1)
+    assigned = {n: "test" if i >= len(order) - h else "val" if i >= len(order) - 2*h else "train"
+                for i, n in enumerate(order)}
+    sidecar = read_lines(evidence / "samples_meta.jsonl")
+    direct = {historical_row(r["family"]): r["split"] for r in sidecar}
+    require(len(sidecar) == len(direct) == 105 and
+            all(assigned.get(n) == s for n, s in direct.items()) and
+            retained - set(direct) == {880, 1221}, "cache split declarations vs Stage 1 replay")
+    prepared = read_json(evidence / "prepare_v1.json")
+    require(prepared["ok"] is True and prepared["source_sha"]["samples_meta.jsonl"] ==
+            file_sha(evidence / "samples_meta.jsonl") and
+            {k: v for k, v in prepared["counts"].items() if k != "positions"} == dict(Counter(direct.values())),
+            "weighted cache sidecar membership")
+    raw_runs = [read_json(evidence / f"raw-a-v{i}.json") for i in range(1, 4)]
+    plan = raw_runs[0]["selection"]
+    require(all(r["selection"] == plan and r["status"] == "failed" for r in raw_runs) and
+            [len(r["batches"]) for r in raw_runs] == [0, 0, 1], "combined plan/record mismatch")
+    proposed = {historical_row(row[0], True): row[3] for group in plan for row in group}
+    timed = raw_runs[-1]["batches"][0]
+    cancelled = {historical_row(rec["family_id"]) for rec in timed["cancelled_at_deadline"]}
+    require(len(proposed) == 32 and proposed.keys() <= pool.keys() - attempts and len(cancelled) == 16 and
+            cancelled == {historical_row(row[0], True) for row in plan[0]} and timed["attempts"] == 16 and
+            timed["records"] == [] and timed["responses"] == timed["accepted_all_splits"] ==
+            timed["accepted"] == timed["usable_train_tokens"] == 0, "combined cancellation/retention")
+    require(set(d.execute("SELECT source_row, historical_split FROM hsplits").fetchall()) ==
+            set((assigned | proposed).items()), "frozen history split declarations do not match source evidence")
+    require(set(d.execute("SELECT source_row, materialized_in_plan FROM hcontext").fetchall()) ==
+            {(n, n in proposed) for n in pool.keys() - attempts}, "historical ranked pool vs actual plan")
+    stored = defaultdict(set)
+    for n, reason in d.execute("SELECT source_row,reason FROM hrows").fetchall():
+        stored[reason].add(n)
+    for code, ids in (("pilot_pool_576", set(pool)), ("stage1_stop", retained),
+                      ("stage1_length_cutoff", attempts - retained), ("combined_plan_enqueued_cancelled", cancelled),
+                      ("combined_plan_second_batch_only", proposed.keys() - cancelled)):
+        require(stored[code] == ids, "history row membership differs: " + code)
+    req = {(b, i): (n, actual, plen) for b, i, n, actual, plen in d.execute(
+        "SELECT bucket,file_row_index,source_row,actual_ids_sha256,pool_ids_sha256 FROM hrequests").fetchall()}
+    served = set()
+    result = read_json(evidence / "serving_result.json")
+    for bucket, summary in result["inputs"].items():
+        path = hist / (bucket + ".jsonl")
+        records = read_lines(path)
+        require(file_sha(path) == summary["sha256"] and len(records) == summary["count"] == 32, "serving workload")
+        for i, record in enumerate(records):
+            n = historical_row(record["family_id"])
+            require(n in pool and req.get((bucket, i)) ==
+                    (n, tokens_sha(record["prompt_token_ids"]), tokens_sha(pool[n]["prompt_token_ids"])),
+                    "serving request token array differs")
+            served.add(n)
+    require(len(req) == 96 and len(served) == 89, "historical serving membership")
+    return pool, {
+        "pool_only_scope": "Historical pool membership is withheld; it is not an admission or a split.",
+        "pilot_pool": counted_ids(pool), "attempted_stage1": counted_ids(attempts),
+        "retained_stage1": counted_ids(retained), "stage1_cutoffs": counted_ids(attempts-retained),
+        "stage1_frozen_by_split": dict(Counter(assigned.values())), "weighted_sidecar_rows": len(sidecar),
+        "sidecar_absent_replayed_train_ids": sorted(retained-set(direct)), "weighted_by_split": dict(Counter(direct.values())),
+        "combined_ranked_candidates": len(pool)-len(attempts), "combined_explicit_plan": counted_ids(proposed),
+        "combined_planned_by_split": dict(Counter(proposed.values())), "combined_cancelled": counted_ids(cancelled),
+        "combined_plan_only": counted_ids(proposed.keys()-cancelled), "combined_retained": timed["accepted"],
+        "serving_slots": len(req), "serving_rows": counted_ids(served),
+        "serving_with_frozen_stage1_split": dict(Counter(assigned[n] for n in served & retained)),
+    }
+
+
+def blocked_views(d):
+    d.execute("""CREATE OR REPLACE TEMP VIEW direct_blocked AS
+        SELECT family_id FROM holds UNION SELECT family_id FROM crosses UNION SELECT family_id FROM claims
+        UNION SELECT family_id FROM rowidx JOIN members USING(source_row) WHERE pilot_opening_match
+        UNION SELECT m.family_id FROM members m JOIN (
+            SELECT source_row FROM hsplits UNION SELECT source_row FROM hrows UNION SELECT source_row FROM hcontext
+            UNION SELECT source_row FROM hrequests UNION SELECT source_row FROM hexact
+            UNION SELECT source_row FROM shits UNION SELECT source_row FROM bhits
+        ) h USING(source_row)
+        UNION SELECT m.family_id FROM members m JOIN edges e USING(opening_sha256) JOIN phits p USING(parent_key)
+    """)
+
+
+def validate_population(opb, d, pool):
+    expected = {"train": 560071, "val": 69773, "test": 69909}
+    clean = dict(d.execute("SELECT split,count(*) FROM splits WHERE passes_recorded_screens GROUP BY split").fetchall())
+    require(clean == expected, "screened family counts")
+    same_set(d, "member to structural index",
+             "SELECT source_row,source,opening_sha256,source_request_path_sha256 FROM members",
+             "SELECT source_row,source,opening_sha256,source_request_path_sha256 FROM rowidx")
+    zero(d, "canonical path representatives", """SELECT 1 FROM members
+        GROUP BY source_request_path_sha256 HAVING min(source_row) != min(path_representative)
+        OR min(path_representative) != max(path_representative) OR count(DISTINCT family_id) != 1""")
+    zero(d, "canonical family identifiers", """SELECT 1 FROM members GROUP BY family_id
+        HAVING lower(hex(min(opening_sha256))) != family_id""")
+    zero(d, "unique frozen family", "SELECT 1 FROM splits GROUP BY family_id HAVING count(*) != 1")
+    same_set(d, "historical family claim import", "SELECT family_id,source_row,historical_split FROM claims",
+             "SELECT family_id,source_row,historical_split FROM hsplits JOIN members USING(source_row)")
+    zero(d, "frozen prior split", """SELECT 1 FROM claims c LEFT JOIN splits s USING(family_id)
+        WHERE s.split IS DISTINCT FROM c.historical_split OR s.passes_recorded_screens IS DISTINCT FROM FALSE
+        OR s.split_origin IS DISTINCT FROM 'historical'""")
+    n_hash = 0
+    cur = d.execute("SELECT family_id, slot, split FROM splits WHERE split_origin='hash-v1'")
+    while rows := cur.fetchmany(16384):
+        for fid, slot, split in rows:
+            require(split_v1(fid) == (slot, split), "frozen family split recipe mismatch")
+        n_hash += len(rows)
+    require(n_hash == 715334, "unexpected hash-assigned family count")
+    pilot = read_lines(opb / STRUCT / "pilot_opening_exclusions.jsonl")
+    old = {r["source_row"]: r for r in pilot}
+    require(len(pilot) == len(old) == 2276 and {historical_row(r["pilot_id"]) for r in pilot} == set(pool),
+            "pilot source IDs")
+    d.execute("CREATE TEMP TABLE pilot_digest(digest BLOB)")
+    digests = {bytes.fromhex(old[n]["opening_sha256"]) for n in pool}
+    require(len(digests) == 576, "duplicated historical pilot opening")
+    d.executemany("INSERT INTO pilot_digest VALUES (?)", [(h,) for h in digests])
+    expected_pilot = set((n, r["source"], r["opening_sha256"]) for n, r in old.items())
+    for where in ("pilot_opening_match", "opening_sha256 IN (SELECT digest FROM pilot_digest)"):
+        require(set(d.execute("SELECT source_row,source,lower(hex(opening_sha256)) FROM rowidx WHERE " + where).fetchall())
+                == expected_pilot, "pilot match against full catalog")
+    d.execute("""CREATE TEMP TABLE repeats AS SELECT user_text_sha256 FROM uidx u JOIN members m USING(source_row)
+        WHERE u.user_chars>=40 GROUP BY user_text_sha256 HAVING min(family_id)<>max(family_id)""")
+    same_set(d, "independent cross-family repeats",
+             "SELECT source_row,source_message_index,user_ordinal,user_text_sha256,family_id FROM crosses",
+             """SELECT source_row,source_message_index,user_ordinal,user_text_sha256,family_id
+                FROM uidx JOIN members USING(source_row) JOIN repeats USING(user_text_sha256)""")
+    same_set(d, "repeat reason is recorded on every affected family",
+             """SELECT DISTINCT family_id,source_row,lower(hex(user_text_sha256)) FROM crosses""",
+             """SELECT family_id,source_row,external_id FROM holds WHERE reason='repeated_user_turn_across_families'""")
+    same_set(d, "pilot exclusion reason on each raw matching address",
+             """SELECT family_id,source_row FROM members JOIN rowidx USING(source_row) WHERE pilot_opening_match""",
+             """SELECT family_id,source_row FROM holds WHERE reason='historical_pilot'""")
+    d.execute("""CREATE TEMP TABLE serving_terms AS SELECT benchmark_id,prompt_text AS body FROM hregistry
+        UNION SELECT benchmark_id,visible_user_text FROM hregistry WHERE visible_user_text IS NOT NULL AND visible_user_text<>''""")
+    same_set(d, "independent serving text match",
+             "SELECT source_row,source_message_index,user_ordinal,benchmark_id,matched_text_sha256 FROM hexact",
+             """SELECT source_row,source_message_index,user_ordinal,benchmark_id,sha256(body)
+                FROM serving_terms JOIN uidx ON user_text_sha256=unhex(sha256(body))""")
+    blockers = defaultdict(dict)
+    for n, idx, h in d.execute("""SELECT source_row,source_message_index,user_text_sha256 FROM crosses
+                                   UNION SELECT source_row,source_message_index,unhex(matched_text_sha256) FROM hexact""").fetchall():
+        blockers[n][idx] = h
+    terms = {h: raw for h, raw in d.execute("SELECT sha256(body),body FROM serving_terms").fetchall()}
+    repeated_hashes = {bytes(h[0]).hex() for h in d.execute("SELECT user_text_sha256 FROM repeats").fetchall()}
+    reps, repeat_text = {}, {}
+    for n, _, _, source, messages in source_records(opb, d, set(old) | set(blockers)):
+        if n in old:
+            require(source == old[n]["source"] and messages[0]["from"] == "human" and
+                    message_hash(messages[:1]) == old[n]["opening_sha256"], "pilot raw opening mismatch")
+            representative = historical_row(old[n]["pilot_id"])
+            require(reps.setdefault(representative, messages[0]["value"]) == messages[0]["value"],
+                    "pilot raw opening equality failed")
+        for idx, h in blockers.get(n, {}).items():
+            m = messages[idx]
+            require(m["from"] == "human" and sha(m["value"].encode()) == h.hex(), "raw held user message mismatch")
+            if h.hex() in terms:
+                require(m["value"] == terms[h.hex()], "serving equality on original raw source failed")
+            if h.hex() in repeated_hashes:
+                require(repeat_text.setdefault(h.hex(), m["value"]) == m["value"], "cross-family match not equal in raw source")
+    require(repeat_text.keys() == repeated_hashes, "missing original raw cross-family text")
+    blocked_views(d)
+    zero(d, "known excluded or historical family passed", """SELECT family_id FROM direct_blocked
+        LEFT JOIN splits USING(family_id) WHERE passes_recorded_screens IS DISTINCT FROM FALSE""")
+    same_set(d, "hold disposition", "SELECT DISTINCT family_id FROM holds",
+             "SELECT family_id FROM splits WHERE NOT passes_recorded_screens")
+    counts = d.execute("""
+        SELECT (SELECT count(*) FROM members), (SELECT count(*) FROM uidx), (SELECT count(*) FROM splits),
+        (SELECT count(*) FROM direct_blocked), (SELECT count(*) FROM repeats), (SELECT count(*) FROM crosses),
+        (SELECT count(DISTINCT family_id) FROM crosses), (SELECT count(DISTINCT source_row) FROM hexact),
+        (SELECT count(DISTINCT source_row) FROM hrows), (SELECT count(*) FROM claims)
+    """).fetchone()
+    require(counts == (1420909,1884616,715473,15720,209,514,462,315,802,139), "population/exclusion denominators")
+    return {
+        **dict(zip(("member_rows","catalog_user_turns","frozen_families","withheld_families","cross_family_texts_40plus",
+                    "cross_family_occurrences","cross_family_families","exact_serving_match_source_rows",
+                    "history_union_source_rows","frozen_historical_claims"), counts, strict=True)),
+        "eligible_only_for_review_by_split": clean, "hash_splits_recomputed": n_hash, "actual_pilot_alias_rows": len(old),
+        "actual_pilot_openings": len(digests), "raw_source_rows_for_repeat_pilot_and_serving_readback": len(set(old) | set(blockers)),
+        "recorded_hold_families_in_any_passing_split": 0, "historical_cohorts_in_any_passing_split": 0,
+        "hold_family_counts_non_additive": dict(d.execute(
+            "SELECT reason,count(DISTINCT family_id) FROM holds GROUP BY reason").fetchall()),
+    }
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("opb_root", type=Path)
+    opb = cli.parse_args().opb_root.resolve()
+    hashed = pinned_inputs(opb)
+    origins = original_sources(opb)
+    with connect(opb) as d:
+        pool, historical = historical_membership(opb, d)
+        counts = validate_population(opb, d, pool)
+    additional = admission_artifacts(opb)
+    commit = subprocess.check_output(["git","-C",str(opb.parents[2]),"rev-parse","HEAD"],text=True).strip()
+    require(commit == "e352afe2f172c058b6acbe33062b578a09ecc814", "preflight worktree is not at the requested commit")
+    receipt = {
+        "type": "CPU historical/exclusion preflight; no batch verified", "verified_utc": dt.datetime.now(dt.UTC).isoformat(),
+        "status": "pass" if not additional else "requires_prior_admission_reconciliation",
+        "opb_root": str(opb), "worktree_head":commit, "python": platform.python_version(), "duckdb": duckdb.__version__,
+        "files_rehashed": hashed, "verified_originals": origins, "prior_runs": [str(r) for r in run_directories(opb)],
+        "additional_admission_or_selection_artifacts": additional, "historical": historical, "population": counts,
+        "fresh_families_admitted_by_this_check": 0, "fresh_training_positions": 0, "training_authorized": False,
+        "prior_fresh_tranche_admission_ledger_found_in_named_sources":False if not additional else None,
+        "batch_outcome": "No new selection, paid work, generated replies or coverage claim for unknown admissions.",
+        "executed_preflight_code": {n:file_sha(HERE/n) for n in ("preflight.py","frozen_inputs.py","cpu-python.sh")},
+        "limits": [
+            "History covers the pinned project-local evidence, named sibling runs and matching local records, not unknown external stores.",
+            "A frozen historical split, pool entry, serving exposure, planned row or source audit is not a new admission.",
+            "Screening counts are not semantic eligibility. No individual peer review was consulted. No reserve, retained reply, target output length or GPU behavior is asserted.",
+            "Final-test assignments are held out; training authorization cannot be inferred from selection.",
+        ],
+    }
+    write_json(HERE / "cpu_preflight.json", receipt)
+    print(f"{receipt['status']}: {HERE / 'cpu_preflight.json'}")
+    require(not additional, "unclassified prior admission or selection artifact; see receipt")
+
+
+if __name__ == "__main__":
+    main()

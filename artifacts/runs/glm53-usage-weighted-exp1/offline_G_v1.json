@@ -1,0 +1,57 @@
+{
+  "arm": "G",
+  "bytes_added": 0,
+  "compute_usd": 0.37618504866179714,
+  "control": {
+    "arm_name": "G",
+    "by_domain_s_tau": {
+      "opb": 1.0532256804036118
+    },
+    "by_length_bin_s_tau": {
+      "<=2048": 1.047188269470845,
+      ">2048": 1.0549538928245359
+    },
+    "censored_block_count": 7,
+    "eligible_anchor_count": 5482,
+    "family_s_tau": {
+      "opb_117": 1.0334665753683077,
+      "opb_160": 1.0532743674824923,
+      "opb_19": 1.0358323412880606,
+      "opb_2168": 1.0331485077045859,
+      "opb_267": 1.0527194514194407,
+      "opb_36": 1.0537269279317616,
+      "opb_38": 1.023338487429603,
+      "opb_728": 1.0309134997127067,
+      "opb_7645": 1.044059117899099,
+      "opb_853": 1.0604964708926197,
+      "opb_875": 1.06967031343139
+    },
+    "mean_overlap_by_pos": [
+      0.050299607752796856,
+      0.048822916454313796,
+      0.04885130899148629,
+      0.04737969372925729,
+      0.04891949632727982,
+      0.04787309840185631,
+      0.05138497543580686,
+      0.04669758304817665
+    ],
+    "s_tau": 1.0532256804036118,
+    "survival_by_pos": [
+      0.050299607752796856,
+      0.002757544990052517,
+      0.00016043205453662298,
+      7.5983988911990064e-06,
+      4.671832020273689e-07,
+      2.858776013237446e-08,
+      1.3403383899934864e-09,
+      9.603522791347016e-11
+    ]
+  },
+  "error": "Traceback (most recent call last):\n  File \"/root/offline.py\", line 155, in train_and_compare\n    raise ValueError(f\"Raw control replay differs from prior evaluation: {result['raw_replay_delta']}\")\nValueError: Raw control replay differs from prior evaluation: -1.0575650491562172e-05\n",
+  "ok": false,
+  "raw_replay_delta": -1.0575650491562172e-05,
+  "seconds": 264.926511072,
+  "storage_gib_added": 0.0,
+  "weighted_arm": "G_weighted"
+}

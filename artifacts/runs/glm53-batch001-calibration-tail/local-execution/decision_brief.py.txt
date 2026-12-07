@@ -1,0 +1,56 @@
+"""Print an operator summary from the authenticated final local measurements."""
+from decimal import Decimal
+from pathlib import Path
+import sys
+import tail_host as h
+
+
+def money(value):
+    return f"${Decimal(str(value)):,.2f}"
+
+
+def report(directory):
+    directory=directory.resolve(strict=True)
+    h.check(directory.parent==h.OUTPUT.resolve() and directory.name.startswith("postflight-"),"expected paid postflight directory")
+    receipt=h.read(directory/"completion.json")
+    p=directory/"measurements.json";native=directory/"readback/report.json"
+    h.check(h.digest(p)==receipt["metrics_sha256"] and h.digest(native)==receipt["native_sha256"],"postflight changed")
+    m=h.read(p);n=h.read(native)
+    h.check(receipt["ten_worker_authorized"] is False and m["ten_worker_authorized"] is False and n["ten_worker_dispatch_authorized"] is False,
+            "unexpected launch authority")
+    text=[f"# Fixed-200 calibration", "", f"The reader retained {n['fresh_positions']:,} fresh reply positions from {n['retained_replies']} complete replies. "
+          f"The provider posted {money(receipt['posted_pilot_usd'])} for all pilot attempts.", "",
+          "| Shard | Fixed families attempted |", "| --- | ---: |"]
+    text.extend(f"| {name} | {count} of 100 |" for name,count in receipt["attempted_by_shard"].items())
+    quote=m["step5_quote"]
+    if quote is None:
+        return "\n".join(text+["","The calibration did not qualify for a ten-worker price.",""]+
+                         ["- "+x for x in dict.fromkeys(n["issues"]+m["qualification_failures"]+receipt["billing_pending"])])
+    h.check(n["qualification"]=="qualified" and receipt["forecast_present"] and sum(receipt["attempted_by_shard"].values())==200 and
+            not receipt["billing_pending"] and m["status"]=="qualified_combined_stop_for_separate_approval","incomplete calibration")
+    text.extend(["","## Retained replies","", "| Task | Replies | Actual reply share | Target reply share | Token share |",
+                 "| --- | ---: | ---: | ---: | ---: |"])
+    for k in ("code","math","stem","chat"):
+        x=quote["per_domain"][k]
+        text.append(f"| {k} | {x['retained_replies']} | {x['actual_reply_percent']:.1f}% | {x['target_reply_percent']}% | {x['actual_token_percent']:.1f}% |")
+    text.extend(["","## Remaining capture","",
+                 f"The pilot earned {n['fresh_positions']:,} positions toward 10M. That leaves {quote['global_remaining_training_positions']:,}. "
+                 f"The fixed cohort averaged {quote['mean_positions_per_attempted_family']:,.1f} usable positions per attempted family.",
+                 "",f"At the pooled mean, the 4,800 training families yield about {quote['expected_positions_all_4800_before_stops']:,.0f} positions before shard stops. "
+                 f"The estimated shortfall after individual shard stops is {quote['estimated_unsupplied_families_after_per_shard_ceiling']:,} families.",
+                 "","| Shard | Pilot positions credited | Positions left to 1M | Frozen families left |","| --- | ---: | ---: | ---: |"])
+    text.extend(f"| {k} | {s['pilot_positions_credited']:,} | {s['remaining_to_individual_1m']:,} | {s['remaining_frozen_families']:,} |" for k,s in quote["shards"].items())
+    case=quote["frozen_reserve_only_scenario"]
+    text.extend(["","## Price for the remaining frozen work","",
+                 f"At the measured yield and price, compute costs {money(case['future_compute_at_measured_usd_per_family'])}. "
+                 f"An additional {case['downloadable_volume_gib_increment_including_journal']:,.1f} GiB costs {money(case['future_storage_30d_usd'])} for 30 days. "
+                 f"One download costs {money(case['future_one_pass_egress_usd'])}.",
+                 "",f"The conditional additional ceiling is {money(case['incremental_spend_ceiling_usd_if_separately_approved'])}. "
+                    "It includes a 50% margin and allows up to five transfer attempts.",
+                 "", "The proposed wave uses ten four-H200 workers. Each stops at a whole-family boundary near 1M. "
+                 "Production training has a separate exact stop at 10M supervised exposures.",
+                 "","[Native readback](readback/report.json) · [Measurements and assumptions](measurements.json)"])
+    return "\n".join(text)
+
+
+if __name__=="__main__":print(report(Path(sys.argv[1])))

@@ -1,0 +1,66 @@
+"""Price the pilot from scoped provider rows and independently listed storage after all calls stop."""
+from collections import Counter
+from datetime import datetime,UTC,timedelta
+from decimal import Decimal as D
+import fcntl
+import math
+import sys
+from pathlib import Path
+
+from pilot_controller import CTL, CLI, LEDGER, RECORD, REPO, RUN, VOLUME, check, read, write_once
+from pilot_limits import EGRESS_RATE, VOLUME_RATE, priced_pilot
+import json
+import subprocess
+
+sys.path.insert(0,str(REPO))
+from glm_flash_drafter.budget import BudgetLedger
+
+def provider(*args):
+    return json.loads(subprocess.check_output([CLI,*args,"--json"],timeout=30))
+
+def estimate_cap():
+    return D(priced_pilot()["proposed_hard_cap_usd"])
+
+def settle():
+    apps={read(p)["app"] for p in CTL.glob("*/app.json")}
+    check(bool(apps),"no app to reconcile")
+    allapps=provider("app","list");state={a["app_id"]:a for a in allapps if a["app_id"] in apps}
+    check(set(state)==apps and all(a["state"]=="stopped" and int(a["tasks"])==0 for a in state.values()),"not all pilot workers are confirmed stopped")
+    down=read(RECORD/"volume-readback.json");vid=read(CTL/"volume.json")["id"]
+    check(down["volume_id"]==vid and down["run"]==RUN,"volume/get identity mismatch")
+    now=datetime.now(UTC);began=read(CTL/"submit.intent.json")["utc_unix"];day0=(datetime.fromtimestamp(began,UTC)-timedelta(days=1)).date().isoformat()
+    allrows=provider("billing","report","--start",day0,"--end",(now+timedelta(days=1)).date().isoformat(),"-r","h","--show-resources")
+    rows=[x for x in allrows if x["object_id"] in apps|{vid}]
+    classes=Counter()
+    for x in rows:
+        if x["object_id"] in apps:classes[(x["object_id"],x["resource"])]+=D(x["cost"])
+    entered={};completed={}
+    for p in CTL.glob("*/*.call.json"):
+        t=read(p);slot=t["slot"];status=read(RECORD/"download/leases"/slot/"returned.json");check(status["slot"]==slot and status["finished"]>=status["started"],"worker elapsed clock")
+        difference=status["finished"]-status["started"]
+        entered.setdefault(t["app"],[]).append(difference);completed[slot]=status
+    check(set(entered)==apps,"missing app calls")
+    elapsed=sum(sum(x) for x in entered.values())
+    for app in apps:
+        check(all(classes[app,k]>0 for k in ("CPU","Memory","H200")),"provider charge not posted for "+app)
+        check(classes[app,"H200"]+D(".05")>=D(str(sum(entered[app])))*D("0.001386")*4,"provider GPU billing still partial")
+    compute=sum(classes.values(),D(0));gpu=sum(classes[k,"H200"] for k in apps)
+    volume=D(down["bytes"])/D(2**30);storage=volume*VOLUME_RATE;egress_bound=volume*5*EGRESS_RATE
+    within=compute+storage+egress_bound<=estimate_cap()
+    check(within,"published costs and bounded residuals exceed pilot allowance")
+    lock=(LEDGER.parent/".qualification-budget.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    ledger=BudgetLedger(LEDGER,experiment_id="glm53-arm-a-combined-capture");current=read(LEDGER)
+    if RUN in current["reservations"]:
+        ledger.record_actual(RUN,elapsed,float(gpu),float(compute-gpu),float(volume),experiment_id="glm53-arm-a-combined-capture")
+    current=read(LEDGER);check(RUN not in current["reservations"] and any(x["run_id"]==RUN for x in current["completed_runs"]),"missing settled pilot reservation")
+    proof={"run_id":RUN,"as_of_utc":now.isoformat(),"app_rows":rows,"apps":state,"started_unix":began,
+           "worker_function_seconds":elapsed,"paid_equivalent_worker_seconds":str(gpu/(D(".001386")*4)),"published_app_usd":str(compute),"volume_gib":str(volume),
+           "nominal_month_storage_usd":str(storage),"one_get_egress_ceiling_usd":str(egress_bound),
+           "storage_and_compute_bound_usd":str(compute+storage+egress_bound),"run_cap_usd":str(estimate_cap()),
+           "settled":True,"no_ten_worker_launch":True,"ledger":ledger.summary().to_dict(),"slots":list(completed)}
+    path=RECORD/"pilot-billing-settled.json"
+    if not path.exists():write_once(path,proof)
+    print(json.dumps({k:proof[k] for k in ("paid_equivalent_worker_seconds","published_app_usd","run_cap_usd","settled")}))
+
+if __name__=="__main__":
+    settle()

@@ -1,0 +1,34 @@
+"""Consolidate the bounded A/G suballocation only after B's controller has settled."""
+import json
+import math
+import sys
+from pathlib import Path
+from glm_flash_drafter.budget import BudgetLedger
+from gpu.modal_workers.common import atomic_write_json
+
+EXP="glm53-usage-weighted-exp1"
+def consolidate(root):
+    read=lambda n:json.loads((root/n).read_text())
+    child=read("retry_ag_budget.json");hold=read("retry_ag_allocation.json");master=read("budget.json")
+    assert hold['parent']==child['experiment_id']==master['experiment_id']==EXP
+    assert child['cap_usd']==hold['allocated_usd']==36. and master['cap_usd']==125.
+    assert not master['reservations'] and not child['reservations']
+    manifest={a:f"offline_{a}_v{1 if a=='B' else 2}.json" for a in 'AGB'}
+    receipts={r['run_id']:r for r in child['completed_runs']}
+    assert set(receipts)==set(hold['only_calls'])
+    done={r['run_id']:r for r in master['completed_runs']}
+    ledger=BudgetLedger(root/'budget.json',experiment_id=EXP)
+    for k,r in receipts.items():
+        if k in done:
+            assert all(done[k][f]==r[f] for f in ('elapsed_seconds','gpu_usd','cpu_ram_usd','storage_gib'))
+            continue
+        ledger.reserve_run(k,'stage_3_h200',18.,experiment_id=EXP)
+        ledger.record_actual(k,r['elapsed_seconds'],r['gpu_usd'],r['cpu_ram_usd'],r['storage_gib'],experiment_id=EXP)
+    atomic_write_json(root/"retry_ag_consolidation.json",{"consumed_child_calls":list(receipts),"summary":ledger.summary().to_dict()})
+    for arm,fn in manifest.items():
+        m=read(fn)
+        if not m['ok']:raise RuntimeError((arm,m.get('error')))
+        assert m['initialization_matched'] and m['training']['tokens_seen']==250001 and m['training']['step']==1956
+    atomic_write_json(root/"offline_receipts.json",manifest)
+    print("Settled A/G once in the $125 master ledger; valid comparison receipts:",manifest,flush=True)
+if __name__=="__main__":consolidate(Path(sys.argv[1]))

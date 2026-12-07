@@ -1,0 +1,41 @@
+"""Bind a returned annotation file to the exact prompts, rubric, split-list edition and reviewer."""
+import argparse,json
+from pathlib import Path
+from hashlib import file_digest,sha256
+import csv
+
+RUBRIC="6e310aa55b378b902cef082d38b8a8baf875a8f9fe848f54d4421b535b053dbe"
+
+def sha(p):
+    with Path(p).open('rb') as fp:return file_digest(fp,'sha256').hexdigest()
+def json_hash(x):
+    return sha256(json.dumps(x,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+def details(sample,rubric,tsv):
+    assert sha(rubric)==RUBRIC
+    with tsv.open() as fp:ids=[r['id'] for r in csv.DictReader(fp,delimiter='\t')]
+    assert ids and len(set(ids))==len(ids)
+    r=json.loads((sample/'audit_sample_receipt.json').read_text())
+    assert sha(sample/'audit_sample.parquet')==r['sample_sha256']
+    allfiles=sorted((sample/'blind').glob('*.json'))
+    assert len(allfiles)==400 and sha256(b''.join(f.read_bytes() for f in allfiles)).hexdigest()==r['blind_digest']
+    cases={id:sha(sample/'blind'/(id+'.json')) for id in sorted(ids)}
+    return {'label_sha256':sha(tsv),'rubric_sha256':RUBRIC,'sample_sha256':r['sample_sha256'],'full_blind_sha256':r['blind_digest'],
+            'ordered_case_digests_sha256':json_hash(cases),'ids':sorted(ids),'method':'independent agent review or identity-checked reconciliation; not human validation'}
+def save(path, obj):
+    if path.exists():
+        assert json.loads(path.read_text())==obj,path
+    else:path.write_text(json.dumps(obj,indent=2,sort_keys=True)+'\n')
+def bound(sample,rubric,tsv):
+    saved=json.loads(tsv.with_suffix('.binding.json').read_text())
+    content=details(sample,rubric,tsv)
+    assert all(saved[k]==v for k,v in content.items()),f'annotation bound to another packet or rubric: {tsv}'
+    assert saved['origin'] in ('agent_result','verified_identity_reconciliation','adjudicator_result')
+    return saved
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('sample',type=Path);p.add_argument('rubric',type=Path);p.add_argument('tsv',type=Path)
+    p.add_argument('expected_sha256');p.add_argument('review_session');p.add_argument('--adjudication',type=Path)
+    a=p.parse_args();assert sha(a.tsv)==a.expected_sha256
+    b=details(a.sample,a.rubric,a.tsv);b.update(origin='adjudicator_result' if a.adjudication else 'agent_result',reviewer=a.review_session)
+    if a.adjudication:b['disagreement_sha256']=sha(a.adjudication)
+    save(a.tsv.with_suffix('.binding.json'),b);print(f'Bound {len(b["ids"])} decisions to case bytes, rubric and reviewer: {a.tsv.name}')

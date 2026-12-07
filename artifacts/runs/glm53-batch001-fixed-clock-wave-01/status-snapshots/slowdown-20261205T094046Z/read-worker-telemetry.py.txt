@@ -1,0 +1,50 @@
+"""Fetch the existing app's historical JSON counters, without touching the workers or their volume."""
+from collections import Counter
+from datetime import datetime, UTC, timedelta
+from pathlib import Path
+import asyncio
+import json
+from modal.client import _Client
+from modal._logs import LogsFilters, fetch_logs
+
+root=Path("artifacts/runs/glm53-batch001-fixed-clock-wave-01").resolve()
+dest=Path(__file__).resolve().parent
+def rd(p): return json.loads(p.read_bytes())
+app=rd(root/"control/submitted.json")
+pins={rd(root/"control"/k/"call.json")["function_id"]:k for k in app["slots"]}
+assert app["app_id"]=="ap-ggGpfcQVWdmPTDOdCk1itX" and len(pins)==10
+start=datetime(2026,12,5,4,30,tzinfo=UTC);end=datetime(2026,12,5,9,42,tzinfo=UTC)
+
+async def main():
+    c=await _Client.from_env(); work=asyncio.Semaphore(3)
+    async def collect(lo,hi):
+        async with work:
+            recs={};dropped=0
+            async for batch in fetch_logs(c,app["app_id"],lo,hi,filters=LogsFilters(search_text="accepted_this_invocation")):
+                slot=pins.get(batch.function_id) or pins.get(batch.root_function_id)
+                if not slot:continue
+                for it in batch.items:
+                    for line in it.data.splitlines():
+                        try: event=json.loads(line.strip())
+                        except ValueError:dropped+=1;continue
+                        if not isinstance(event,dict) or "engine" not in event or "outstanding" not in event:continue
+                        data=event["engine"];active=event["outstanding"]
+                        recs[(slot,event["time_ns"])]={"slot":slot,"time_ns":event["time_ns"],"event":event["event"],
+                             "window":event["invocation_id"],"accepted_this_window":event["accepted_this_invocation"],
+                             "outstanding":active,"decoded":data.get("decoded_tokens",{}),"observed_shard_bytes":event["observed_peak_shard_bytes"],
+                             "spool_bytes":data.get("spool_bytes",0)}
+            return recs,dropped
+    spans=[];lo=start
+    while lo<end:
+        hi=min(lo+timedelta(minutes=15),end);spans.append((lo,hi));lo=hi
+    result=await asyncio.gather(*(collect(l,h) for l,h in spans))
+    events={};dropped=0
+    for e,k in result:events.update(e);dropped+=k
+    ordered=[v for _,v in sorted(events.items())]
+    data={"app":app["app_id"],"source":"Modal AppFetchLogs, fixed function IDs, logged engine snapshots",
+          "from_utc":start.isoformat(),"to_utc":end.isoformat(),"non_json_lines_ignored":dropped,"events":ordered}
+    (dest/"telemetry.json").write_text(json.dumps(data,sort_keys=True,separators=(",",":"))+"\n")
+    print("Historical counter rows,",len(ordered),"; distinct slots",len({e["slot"] for e in ordered}),"; malformed/non-JSON filter matches",dropped)
+    print("Events",dict(Counter(e["event"] for e in ordered)))
+    print("Rows by shard",dict(Counter(e["slot"] for e in ordered)))
+asyncio.run(asyncio.wait_for(main(),110))

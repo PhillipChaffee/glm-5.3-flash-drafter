@@ -1,0 +1,239 @@
+import collections
+import hashlib
+import json
+import math
+import os
+import struct
+import subprocess
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+import modal
+from glm_flash_drafter.budget import BudgetLedger, CPU_CORE_HOURLY_RATE_USD, MODAL_TOPOLOGIES, RAM_GIB_HOURLY_RATE_USD
+from glm_flash_drafter.features import CANONICAL_ARMS
+from gpu.modal_workers.common import atomic_write_json
+
+EXP = "glm53-usage-weighted-exp1"
+IMAGE_ID = "im-fCBjQGbNaxANP6uXkwNCfE"
+CPUS, RAM_GIB = 8, 64
+H200_HOURLY = 0.001386*3600  # https://modal.com/pricing, checked 2026-12-02 UTC
+NODE_RATE = 4*H200_HOURLY + CPUS*CPU_CORE_HOURLY_RATE_USD + RAM_GIB*RAM_GIB_HOURLY_RATE_USD
+BUCKETS = ("code","chat","long_context_4k_48k")
+CONCURRENCIES = (1,4,16,32)
+HEX = {"code":"8bfb6e7285d8bb593b6fb11c017d4d01a0329cfdd43ab565e3ca93d2bd5e2333",
+       "chat":"0deecf93e579704cf8f51de5ea455c972124a09eaa946e6c1f547458375cde85",
+       "long_context_4k_48k":"37f7c0fb61d452cb7b8184ee42d4ea20466868d4191d6d824230ba8ad9e818bb"}
+WEIGHTS_PATH = "/weights/weights/target"
+app = modal.App(EXP+"-serving")
+prior = modal.Volume.from_name("glm53-layer-stream-exp1-cache",version=2).read_only()
+weights = modal.Volume.from_name("glm-serve-weights").read_only()
+dest = modal.Volume.from_name(EXP+"-cache",version=2)
+image = modal.Image.from_id(IMAGE_ID).add_local_python_source("gpu","glm_flash_drafter")
+if modal.is_local():
+    image=image.add_local_file(Path.cwd()/"gpu/requirements-gpu.in","/root/gpu/requirements-gpu.in")
+
+
+def checkpoint_path(name):
+    mount = "/experiment" if name.endswith("_weighted") else "/prior"
+    return Path(mount)/"vllm_drafters"/name
+
+
+def spec(name):
+    if name=="target_only": return None
+    if name=="native_mtp": return {"method":"glm5_next_mtp","num_speculative_tokens":1}
+    return {"method":"dspark","model":str(Path(os.environ["GLM53_SERVING_EXPORTS"])/name),"num_speculative_tokens":8}
+
+
+def metrics(engine):
+    out={}
+    for m in engine.get_metrics():
+        if not m.name.startswith("vllm:spec_decode_num_"): continue
+        if hasattr(m,"value"): out[m.name]=out.get(m.name,0)+int(m.value)
+        elif hasattr(m,"values"):
+            pre=out.setdefault(m.name,[0]*len(m.values))
+            out[m.name]=[p+int(q) for p,q in zip(pre,m.values,strict=True)]
+    return out
+
+
+def timed_pass(engine, mod, h, name, prompts, number):
+    warm=engine.generate([{"prompt_token_ids":[501,503,505,507]}],mod.SamplingParams(temperature=0,max_tokens=8),use_tqdm=False)
+    assert warm[0].outputs[0].token_ids
+    params=mod.SamplingParams(temperature=0.,top_p=1.,max_tokens=64)
+    rows=[]
+    for bucket in BUCKETS:
+        ids=prompts[bucket]
+        for c in CONCURRENCIES:
+            outs=[]; before=metrics(engine)
+            start=time.monotonic()
+            for j in range(0,len(ids),c):
+                resp=engine.generate(prompts=[{"prompt_token_ids":p} for p in ids[j:j+c]],sampling_params=params,use_tqdm=False)
+                if len(resp)!=len(ids[j:j+c]): raise RuntimeError("Wrong completion count")
+                outs.extend(resp)
+            elapsed=time.monotonic()-start
+            after=metrics(engine); delta={}
+            for k,v in after.items():
+                if isinstance(v,list): delta[k]=[a-b for a,b in zip(v,before.get(k,[0]*len(v)),strict=True)]
+                else: delta[k]=v-before.get(k,0)
+            lengths=[]; digests=[]; finishes=collections.Counter()
+            for out,prompt in zip(outs,ids,strict=True):
+                toks,finish,_=h._extract_generated_tokens(out)
+                if list(out.prompt_token_ids)!=prompt or not out.finished or finish not in {"length","stop"} or not (0<len(toks)<=64):
+                    raise ValueError(f"Invalid returned request for {name}, round {number}, {bucket}, c={c}")
+                lengths.append(len(toks));finishes[finish]+=1
+                digests.append(hashlib.sha256(struct.pack(f"<{len(toks)}I",*toks)).hexdigest())
+            assert len(lengths)==32
+            rows.append({"round":number,"engine":name,"bucket":bucket,"concurrency":c,"token_counts":lengths,
+                         "output_digests":digests,"finish_reasons":dict(finishes),"generated_tokens":sum(lengths),
+                         "elapsed_seconds":elapsed,"tokens_per_second":sum(lengths)/elapsed,"observed_counters":delta})
+    return rows
+
+
+def with_engine(mod,h,name,fn,*,audit=False):
+    from gpu.modal_workers.weighted_vllm_capture import capture_engine_kwargs, verify_capture_workers
+    kw=dict(model=WEIGHTS_PATH,tensor_parallel_size=4,dtype="auto",max_model_len=40960,disable_log_stats=False)
+    cfg=spec(name)
+    if cfg: kw["speculative_config"]=cfg
+    custom=name not in ("target_only","native_mtp"); arm=name.removesuffix("_weighted"); weighted=name.endswith("_weighted")
+    if custom:kw.update(capture_engine_kwargs(arm,weighted=weighted,audit=audit))
+    engine=mod.LLM(**kw)
+    try:
+        if custom:verify_capture_workers(engine,arm,weighted=weighted)
+        return fn(engine)
+    finally:
+        h._shutdown_vllm_engine(engine)
+        del engine
+        h._release_gpu_memory()
+
+
+def paired_order(n):
+    arms="AGB"; rotation=(n-1)//2%3; arms=arms[rotation:]+arms[:rotation]
+    order=[]
+    for i,arm in enumerate(arms):
+        pair=[arm,arm+"_weighted"]
+        order+=pair if i%2==0 else pair[::-1]
+    if n<=2: order=["target_only","native_mtp",*order]
+    return order if n%2 else order[::-1]
+
+
+def rate(rows):
+    return sum(r["generated_tokens"] for r in rows)/sum(r["elapsed_seconds"] for r in rows)
+
+
+@app.function(image=image,gpu="H200:4",cpu=(CPUS,CPUS),memory=(RAM_GIB*1024,RAM_GIB*1024),timeout=16000,
+              startup_timeout=300,single_use_containers=True,max_containers=1,retries=0,scaledown_window=2,
+              volumes={"/experiment":dest,"/prior":prior,"/weights":weights})
+def measure(run_id,limit_s,export_hashes):
+    start=time.monotonic(); root=Path("/experiment/serving")/run_id
+    root.mkdir(parents=True,exist_ok=False)
+    result={"run_id":run_id,"status":"preflight","image_id":IMAGE_ID,"rows":[],"passes":[],
+            "order_policy":"Two common counterbalanced rounds, then up to three complete paired custom-only rounds.",
+            "prompts":{},"rollback":{},"capture_audit":{}}
+    try:
+        from gpu.modal_workers.weighted_vllm_capture import install_weighted_capture, audit_capture, drafter_capture_fields
+        result["installed_patch"]=install_weighted_capture()
+        import vllm
+        from gpu.modal_workers import stage4_vllm as h
+        from glm_flash_drafter.serving_eval import build_gate4a_qualification_matrix
+        assert vllm.__version__=="0.34.0"
+        result.update(vllm=vllm.__version__,gpus=subprocess.check_output(
+            ["nvidia-smi","--query-gpu=name,uuid,driver_version,memory.total","--format=csv,noheader"],text=True).splitlines(),
+            host_uptime=subprocess.check_output(["uptime"],text=True).strip(),cpu_count=os.cpu_count())
+        assert len(result["gpus"])==4 and all("H200" in g for g in result["gpus"])
+        prompt_root=Path("/prior/prompts_balanced")
+        prompts=h._load_bucket_prompts(prompt_root,BUCKETS,32)
+        for bucket,seqs in prompts.items():
+            sha=hashlib.sha256((prompt_root/(bucket+".jsonl")).read_bytes()).hexdigest()
+            assert sha==HEX[bucket] and len(seqs)==32
+            result["prompts"][bucket]={"sha256":sha,"count":len(seqs),"lengths":[len(s) for s in seqs]}
+        temp_exports=Path(tempfile.mkdtemp(prefix="glm53-usage-matched-"))
+        os.environ["GLM53_SERVING_EXPORTS"]=str(temp_exports)
+        for arm in "AGB":
+            path=checkpoint_path(arm+"_weighted")
+            with (path/"model.safetensors").open("rb") as f: assert hashlib.file_digest(f,"sha256").hexdigest()==export_hashes[arm]
+            ctrl=json.loads((checkpoint_path(arm)/"config.json").read_text()); w=json.loads((path/"config.json").read_text())
+            assert w.pop("glm53_usage_weighted_decoders")==list(CANONICAL_ARMS[arm].decoder_indices)
+            assert w==ctrl, "Expected all other serving configuration to match"
+            for weighted in (False,True):
+                name=arm+"_weighted" if weighted else arm
+                src=checkpoint_path(name); local=temp_exports/name;local.mkdir()
+                cfg=json.loads((src/"config.json").read_text())
+                cfg.update(drafter_capture_fields(arm,weighted=weighted))
+                atomic_write_json(local/"config.json",cfg)
+                for f in src.iterdir():
+                    if f.name!="config.json": (local/f.name).symlink_to(f)
+        cases=build_gate4a_qualification_matrix()
+        def qualify(name):
+            return with_engine(vllm,h,name, lambda e:{c.case_id:h._run_case_on_engine(e,vllm,c,is_speculative=name!="target_only") for c in cases})
+        target=qualify("target_only")
+        repeated=qualify("target_only")
+        unstable=[c.case_id for c in cases if c.temperature==0 and target[c.case_id]!=repeated[c.case_id]]
+        result["target_repeat_unstable_cases"]=unstable
+        if unstable: raise RuntimeError("Target-only qualification repeat unstable: "+str(unstable))
+        for arm in "AGB":
+            name=arm+"_weighted"; captures={}
+            for mode,key in ((False,arm),(True,name)):
+                captures[key]=with_engine(vllm,h,key,lambda eng: audit_capture(eng,arm,prompts['code'][0][:96],weighted=mode),audit=True)
+                atomic_write_json(root/("capture_"+key+".json"),captures[key]); dest.commit()
+            result["capture_audit"][arm]={"passed":True,"raw":captures[arm],"weighted":captures[name]}
+            spec_out=qualify(name)
+            tests=[h._evaluate_rollback_case(c,target[c.case_id],spec_out[c.case_id]) for c in cases]
+            for test,c in zip(tests,cases,strict=True):
+                tok,finish,stop=spec_out[c.case_id]
+                if finish not in ("stop","length") or any(t in {154820,154827,154829} for t in tok[:-1]): test["passed"]=False
+            result["rollback"][name]=tests
+            atomic_write_json(root/(name+"_qualification.json"),{"capture":result["capture_audit"][arm],"cases":tests})
+            dest.commit()
+            if len(tests)!=25 or any(not t["passed"] for t in tests):
+                raise RuntimeError(f"{name} failed rollback: "+str([t["case_id"] for t in tests if not t["passed"]]))
+            print(f"{name} passed capture audit and 25 rollback cases",flush=True)
+        result["status"]="timing"
+        for n in range(1,6):
+            order=paired_order(n)
+            if n>=3:
+                reserve=sum(max(p["service_seconds"] for p in result["passes"] if p["engine"]==a) for a in order)*1.20 + 60
+                if time.monotonic()-start+reserve>limit_s:
+                    result["round_stop_reason"]="Insufficient remaining time for another full paired round"; break
+            for name in order:
+                t0=time.monotonic(); rows=with_engine(vllm,h,name,lambda e:timed_pass(e,vllm,h,name,prompts,n))
+                result["rows"].extend(rows)
+                result["passes"].append({"engine":name,"round":n,"service_seconds":time.monotonic()-t0,"tokens_per_second":rate(rows)})
+                atomic_write_json(root/f"round_{n}_{name}.json",{"rows":rows,"pass":result["passes"][-1]})
+                atomic_write_json(root/"progress.json",{"qualified":list(result["rollback"]),"passes":result["passes"]})
+                dest.commit(); print(f"Round {n} {name} {rate(rows):.3f} tok/s",flush=True)
+        result.update(status="complete")
+    except Exception:
+        result.update(status="failed",error=traceback.format_exc())
+    result["elapsed_seconds"]=time.monotonic()-start
+    atomic_write_json(root/"result.json",result);dest.commit();return result
+
+
+@app.local_entrypoint()
+def main(out_dir: str, run_id: str = "serving_v1"):
+    out=Path(out_dir); assert (out/"budget.json").is_file()
+    ledger=BudgetLedger(out/"budget.json",experiment_id=EXP)
+    s=ledger.summary(); assert s.cap_usd==125 and not s.active_reservations
+    audit=json.loads((out/"evidence_audit_v1.json").read_text())
+    assert audit["ok"] and all(audit["pairs"][k]["validated"] for k in "AGB")
+    hashes={};manifest=json.loads((out/"offline_receipts.json").read_text())
+    for a in "AGB":
+        obj=json.loads((out/manifest[a]).read_text());assert obj["ok"] and obj["initialization_matched"]
+        hashes[a]=obj["export"]["sha256"]
+    # Leave independent headroom for reporting latency and transient container/storage overhead.
+    reserve=min(73.,s.remaining_usd-7.0)
+    if reserve<38.:raise RuntimeError(f"Insufficient funds for complete comparison (${reserve:.2f} available)")
+    limit=int((reserve-2.5)/NODE_RATE*3600)-310
+    assert limit<=16000
+    ledger.reserve_run(run_id,"stage_4",reserve,experiment_id=EXP)
+    call=measure.with_options(timeout=limit).spawn(run_id,limit,hashes)
+    atomic_write_json(out/(run_id+"_call.json"),{"app":app.app_id,"call":call.object_id,"reserved_usd":reserve,"time_limit_s":limit})
+    print("Submitted serving experiment",app.app_id,call.object_id,"time limit",limit,flush=True)
+    result=call.get()
+    atomic_write_json(out/(run_id+".json"),result)
+    hours=result["elapsed_seconds"]/3600; gpu=4*H200_HOURLY*hours
+    cpu=hours*(CPUS*CPU_CORE_HOURLY_RATE_USD+RAM_GIB*RAM_GIB_HOURLY_RATE_USD)
+    du=out.joinpath(run_id+".json").stat().st_size*3/2**30
+    ledger.record_actual(run_id,hours*3600,gpu,cpu,du,experiment_id=EXP)
+    print("Serving status",result["status"],"cost",gpu+cpu,flush=True)
+    if result["status"]!="complete": raise RuntimeError(result.get("error","missing completion"))

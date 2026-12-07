@@ -1,0 +1,108 @@
+"""Population, collision, coverage, and cross-source checks. No user or assistant text in reports."""
+
+from common import META, ULTRA, rows
+
+
+def measure(d, examples):
+    d.execute("""CREATE TEMP TABLE all_openings AS SELECT source_row,source,conversations[1].value q,
+        unhex(sha256(q)) q_sha FROM raw WHERE conversations[1]."from"='human'""")
+    d.execute("""CREATE TEMP TABLE root_openings AS SELECT o.source_row,o.source,e.parent_key
+       FROM all_openings o JOIN text_evidence e ON o.q_sha=unhex(sha256(e.parent_text)) AND o.q=e.parent_text""")
+    result = {
+        "by_source": rows(d, """WITH opb AS (SELECT source,count(*) source_rows FROM opb_index GROUP BY source),
+          upstream AS (SELECT source,count(*) upstream_rows,count(DISTINCT upstream_row) upstream_addresses,
+                  count(DISTINCT (q_sha,answer_sha)) upstream_distinct_pair_hashes,
+                  count(DISTINCT parent_key) upstream_roots FROM parents GROUP BY source),
+          classified AS (SELECT t.source,count(*) topic_rows,count(p.source_row) exact_pair_matched,
+                  countif(p.source_row IS NULL) unmatched,countif(p.n_candidates>1) multiple_observations,
+                  countif(p.n_parents>1) multiple_parents,countif(p.n_parents=1) exactly_one_parent,
+                  sum(p.n_candidates)::BIGINT exact_observations,countif(x.reason IS NULL) linked,
+                  countif(x.reason IS NOT NULL) held,countif(starts_with(x.reason,'unknown:')) unknown_holds,
+                  countif(starts_with(x.reason,'known:')) known_holds,
+                  count(DISTINCT p.parent_key) FILTER(WHERE x.reason IS NULL) linked_distinct_roots
+          FROM topic t LEFT JOIN per_row p USING(source_row) JOIN decision x USING(source_row) GROUP BY t.source)
+          SELECT opb.source,opb.source_rows,c.source IS NOT NULL in_scope,u.* EXCLUDE(source),
+                 c.* EXCLUDE(source),c.unmatched::DOUBLE/c.topic_rows unmatched_rate,
+                 c.held::DOUBLE/c.topic_rows held_rate FROM opb LEFT JOIN upstream u USING(source)
+                 LEFT JOIN classified c USING(source) ORDER BY opb.source"""),
+        "hold_reasons": rows(d, """SELECT source,reason,count(*) n,min(source_row) example_source_row FROM decision
+            WHERE reason IS NOT NULL GROUP BY source,reason ORDER BY source,reason"""),
+        "pair_checks": rows(d, """SELECT (SELECT count(*) FROM pair_probes) hash_candidate_pairs,
+          (SELECT countif(NOT exact_strings) FROM pair_probes) unequal_original_pairs_after_hash,
+          (SELECT count(*) FROM candidates) exact_candidate_pairs,
+          (SELECT count(*) FROM conflicting_openings) identical_openings_with_conflicting_parents,
+          (SELECT count(*) FROM (SELECT DISTINCT a.q FROM parents a JOIN parents b ON a.source<b.source
+              AND a.q_sha=b.q_sha AND a.q=b.q)) cross_provider_identical_upstream_openings,
+          (SELECT count(*) FROM topic t JOIN parents p ON t.source<>p.source AND t.q_sha=p.q_sha
+              AND t.answer_sha=p.answer_sha AND t.q=p.q AND t.answer=p.answer) cross_provider_exact_topic_pairs,
+          (SELECT count(*) FROM (SELECT source,upstream_row FROM parents GROUP BY ALL HAVING count(*)<>1))
+              duplicate_upstream_locators""")[0],
+        "known_cases": [],
+        "direct_parent_text_recovery": rows(d, """SELECT method,count(*) parent_keys
+          FROM text_evidence GROUP BY method ORDER BY method"""),
+        "root_openings_by_source": rows(d, """SELECT split_part(parent_key,':',1) parent_namespace,source,
+          count(*) source_rows,count(DISTINCT parent_key) distinct_roots,min(source_row) example_opening_row
+          FROM root_openings GROUP BY 1,2 ORDER BY 1,2"""),
+        "root_openings_summary": rows(d, """WITH a AS (SELECT parent_key, bool_or(source<>?) seen_outside_metamath,
+             bool_or(source<>?) seen_outside_ultrainteract FROM root_openings GROUP BY parent_key)
+          SELECT split_part(e.parent_key,':',1) parent_namespace,count(*) verified_parent_texts,
+                 count(a.parent_key) with_opb_opening,countif(a.parent_key IS NULL) without_opb_opening,
+                 countif(if(parent_namespace='text',seen_outside_metamath,seen_outside_ultrainteract))
+                     with_other_source_opening
+          FROM text_evidence e LEFT JOIN a USING(parent_key) GROUP BY 1 ORDER BY 1""", [META, ULTRA]),
+        "no_text_conflict_checks": rows(d, """SELECT
+           (SELECT count(*) FROM (SELECT source_row FROM root_openings GROUP BY source_row
+               HAVING count(DISTINCT parent_key)>1)) openings_equal_to_multiple_namespaced_roots,
+           (SELECT count(*) FROM root_openings a JOIN decision x USING(source_row)
+               WHERE x.parent_key<>a.parent_key) declared_parent_differs_from_direct_opening_root,
+           (SELECT count(*) FROM text_evidence WHERE is_placeholder(parent_text) OR has_unsafe_bytes(parent_text))
+               unsafe_or_placeholder_root_texts,
+           (SELECT count(*) FROM text_evidence JOIN decision USING(parent_key) WHERE reason IS NULL AND
+                (is_placeholder(parent_text) OR has_unsafe_bytes(parent_text))) linked_with_unsafe_or_placeholder_root,
+           (SELECT count(*) FROM (SELECT parent_key FROM text_evidence GROUP BY parent_key
+               HAVING count(DISTINCT parent_text)<>1)) multiple_texts_for_one_root""")[0],
+        "largest_linked_roots_by_source": rows(d, """WITH groups AS (
+           SELECT x.source,x.parent_key,count(*) linked_rows,count(DISTINCT t.q_sha) distinct_openings,
+               min(source_row) exemplar_source_row
+           FROM decision x JOIN topic t USING(source_row) WHERE reason IS NULL GROUP BY x.source,x.parent_key),
+           top_groups AS (SELECT * FROM groups QUALIFY
+             row_number() OVER(PARTITION BY source ORDER BY linked_rows DESC,parent_key)<=5)
+           SELECT g.*,min(c.upstream_row) exemplar_upstream_row FROM top_groups g JOIN candidates c
+             ON g.exemplar_source_row=c.source_row AND g.parent_key=c.parent_key
+           GROUP BY ALL ORDER BY source,linked_rows DESC,parent_key"""),
+    }
+    for key, example in examples.items():
+        info = rows(d, """SELECT t.source_row,p.source,p.upstream_row,c.parent_key,
+               c.parent_key=x.parent_key AND x.reason IS NULL linked,t.q=p.q user_strings_equal,
+               t.answer=p.answer historical_answer_strings_equal,sha256(t.q) original_user_sha256,
+               sha256(t.answer) historical_answer_sha256
+            FROM topic t JOIN candidates c USING(source_row) JOIN parents p ON p.source=t.source
+               AND c.upstream_row=p.upstream_row JOIN decision x USING(source_row)
+            WHERE t.source_row=? AND p.upstream_row=?""", [example["blend_source_row"], example["upstream_row"]])
+        assert len(info) == 1 and all(info[0][s] for s in ("linked", "user_strings_equal", "historical_answer_strings_equal"))
+        assert info[0]["source"] == example["provider"]
+        result["known_cases"].append(info[0])
+    result["math_wrapper_candidates"] = {
+        "by_task": rows(d, """SELECT u.task,count(*) observed_parent_keys,count(b.parent_key) with_exact_fixed_header
+           FROM (SELECT DISTINCT task,'ultrainteract:'||parent_id parent_key FROM ui
+                 WHERE task IN ('Math_CoT','Math_PoT')) u LEFT JOIN math_body b USING(parent_key,task)
+           GROUP BY u.task ORDER BY u.task"""),
+        "body_counts": rows(d, """WITH grouped AS (SELECT problem_text_key,count(*) n FROM math_body GROUP BY 1)
+           SELECT (SELECT count(*) FROM math_body) parent_keys,count(*) distinct_problem_bodies,
+                  countif(n>1) bodies_shared_by_multiple_parent_keys, max(n) max_parent_keys_per_body,
+                  (SELECT count(*) FROM math_body m JOIN text_evidence e ON e.parent_key=m.problem_text_key
+                      AND m.problem_text=e.parent_text) parent_keys_with_metamath_original_body,
+                  (SELECT count(DISTINCT m.problem_text_key) FROM math_body m JOIN text_evidence e
+                      ON e.parent_key=m.problem_text_key AND m.problem_text=e.parent_text)
+                      distinct_bodies_equal_to_metamath_original FROM grouped""")[0],
+        "equal_opb_openings_by_source": rows(d, """WITH bodies AS (
+            SELECT DISTINCT problem_text_key,problem_text FROM math_body)
+          SELECT o.source,count(*) source_rows,count(DISTINCT b.problem_text_key) distinct_bodies
+          FROM all_openings o JOIN bodies b ON o.q_sha=unhex(sha256(b.problem_text)) AND o.q=b.problem_text
+          GROUP BY o.source ORDER BY o.source"""),
+    }
+    assert result["pair_checks"]["cross_provider_exact_topic_pairs"] == 0
+    assert all(v == 0 for k, v in result["no_text_conflict_checks"].items()
+               if k != "unsafe_or_placeholder_root_texts"), result["no_text_conflict_checks"]
+    assert result["pair_checks"]["unequal_original_pairs_after_hash"] == 0
+    return result

@@ -1,0 +1,82 @@
+"""Consume the one approved reservation. Each slot can be submitted once, only from this command."""
+from datetime import UTC,datetime
+from importlib.metadata import version
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from uuid import uuid4
+import wave_paths as w
+from wave_funding import recheck
+from wave_package import REMOTE,verified_stage
+
+
+def image_for_all(modal,stage):
+    image=modal.Image.from_id(w.IMAGE)
+    for pkg in ("glm_flash_drafter","gpu"):
+        image=image.add_local_dir(w.CODE/pkg,"/root/"+pkg,copy=False)
+    for n in REMOTE:image=image.add_local_file(w.HERE/n,"/root/"+n,copy=False)
+    for n in w.ASSET_NAMES:
+        image=image.add_local_file(w.ASSETS/n,"/root/target-assets/"+n,copy=False)
+        image=image.add_local_file(w.ASSETS/n,"/root/reference/glm-5.3-flash/"+n,copy=False)
+    image=image.add_local_file(w.METADATA,"/root/target-assets/target-weight-metadata.json",copy=False)
+    for n in stage["inputs"]:
+        w.check(Path(n).name==n and n.endswith(".json"),"unexpected input path")
+        image=image.add_local_file(w.INPUTS/n,"/root/wave-inputs/"+n,copy=False)
+    return image
+
+
+def submit():
+    import modal
+    from wave_provider import cli,measured_capacity,run_rpc
+    from wave_remote import execute_wave
+    with w.locked(w.WAVE/".transition.lock"),w.locked(w.LEDGER.parent/".qualification-budget.lock"):
+        a,e=w.evidence();stage=verified_stage();fund=recheck(stage);slices=e["shards"]
+        w.check(version("modal")=="1.5.3" and not w.CONTROL.exists(),"existing claim or unreviewed SDK")
+        envs=[x["name"] for x in cli("environment","list")];cap=run_rpc(measured_capacity(envs))
+        w.check(cap["fits_at_check"] and not any(x["description"] in (w.RUN,w.NAME) for x in cli("app","list","--env","main")),"new competing wave or inadequate workspace capacity")
+        w.CONTROL.mkdir(exist_ok=False)
+        w.publish(w.CONTROL/"submit.intent.json",{"run_id":w.RUN,"funding_sha256":w.digest(w.WAVE/"funding.json"),"approval_sha256":w.APPROVAL,
+                  "staging_sha256":w.digest(w.WAVE/"staging.json"),"provider_input_limit":10,"capacity":cap,"detach":True,"submitted_after":time.time()})
+        weights=modal.Volume.from_name(w.WEIGHTS_NAME,environment_name="main",create_if_missing=False);weights.hydrate()
+        w.check(weights.object_id==w.WEIGHTS_ID,"wrong target weights")
+        modal.Volume.objects.create(w.NAME,version=2,environment_name="main",allow_existing=False)
+        out=modal.Volume.from_name(w.NAME,version=2,environment_name="main",create_if_missing=False);out.hydrate()
+        w.check(out.object_id not in (w.WEIGHTS_ID,"vo-ep7B5Rdn4tj43MPbqxQan3","vo-SjvlCK2sctxD5aVhfKUOCd") and not out.listdir("/"),
+                "not a new empty and separate output volume")
+        uid=str(uuid4());root=w.canonical({"capture_id":uid})+b"\n"
+        with out.batch_upload(force=False) as batch:batch.put_file(io.BytesIO(root),"capture/calibration-run.json")
+        import hashlib
+        w.publish(w.CONTROL/"volume.json",{"id":out.object_id,"name":w.NAME,"wave_id":uid,"root_sha256":hashlib.sha256(root).hexdigest()})
+        shared=image_for_all(modal,stage);app=modal.App(w.RUN,include_source=False)
+        fns={};fundsha=w.digest(w.WAVE/"funding.json")
+        for slot in w.SLOTS:
+            seconds=slices[slot]["maximum_function_seconds"]
+            fns[slot]=app.function(name="capture_"+slot.replace("-","_"),image=shared,gpu="H200:4",cpu=(8,8),memory=(96*1024,96*1024),
+                startup_timeout=120,timeout=seconds,max_containers=1,min_containers=0,buffer_containers=0,scaledown_window=2,
+                single_use_containers=True,retries=0,serialized=True,include_source=False,volumes={"/weights":weights.read_only(),"/wave":out},
+                env={"PYTHONPATH":"/root","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","HF_HUB_DISABLE_TELEMETRY":"1",
+                     "VLLM_DEEP_GEMM_WARMUP":"skip","TOKENIZERS_PARALLELISM":"false","GLM_WAVE_SHARD":slot,
+                     "GLM_MAX_SECONDS":str(seconds),"GLM_FUNDING_SHA256":fundsha,"GLM_CODE_SHA256":stage["code_sha256"]})(execute_wave)
+        with app.run(environment_name="main",detach=True):
+            w.publish(w.CONTROL/"app.json",{"run_id":w.RUN,"app_id":app.app_id,"wave_id":uid,"detach":True,"utc_unix":time.time()})
+            for slot in w.SLOTS:
+                path=w.CONTROL/slot;path.mkdir(exist_ok=False)
+                issued=time.time();seconds=slices[slot]["maximum_function_seconds"];queue=w.read(w.INPUTS/"source-manifest.json")["shards"][slot]
+                body={"run_id":w.RUN,"slot":slot,"wave_id":uid,"app_id":app.app_id,"function_id":fns[slot].object_id,"lease_id":str(uuid4()),"volume_name":w.NAME,
+                      "volume_id":out.object_id,"weights_id":weights.object_id,"approval_sha256":w.APPROVAL,"code_sha256":stage["code_sha256"],
+                      "source_manifest_sha256":stage["source_manifest_sha256"],"queue_sha256":queue["queue_sha256"],"funding_sha256":fundsha,
+                      "function_seconds":seconds,"issued":issued,"expires":issued+w.STARTUP+seconds,"training_authorized":False}
+                w.publish(path/"intent.json",body)
+                handle=fns[slot].spawn(body)
+                w.publish(path/"call.json",{**body,"call_id":handle.object_id})
+            calls={s:w.read(w.CONTROL/s/"call.json")["call_id"] for s in w.SLOTS}
+            w.check(len(set(calls.values()))==len(w.SLOTS),"duplicate call ID")
+            w.publish(w.CONTROL/"submitted.json",{"app_id":app.app_id,"run_id":w.RUN,"wave_id":uid,"volume_id":out.object_id,
+                "slots":calls,"staging_sha256":w.digest(w.WAVE/"staging.json"),"training_submitted":False})
+        print(json.dumps(w.read(w.CONTROL/"submitted.json"),sort_keys=True),flush=True)
+
+if __name__=="__main__":submit()

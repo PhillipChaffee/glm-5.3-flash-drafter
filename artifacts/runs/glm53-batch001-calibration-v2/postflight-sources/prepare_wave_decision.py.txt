@@ -1,0 +1,66 @@
+"""Stop at the decision. Cross-check the live cost forecast against the ten offline continuation inputs."""
+from decimal import Decimal as D
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+from gpu.modal_workers.calibration_contract import capture_recipe, canonical, sha
+from gpu.modal_workers.native_wave_inputs import stage_wave_inputs,load_wave_shard
+
+def read(path):
+    return json.loads(path.read_bytes())
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+def need(ok,why):
+    if not ok:raise ValueError(why)
+
+def run(base,queues,batch):
+    base=base.resolve(strict=True)
+    combined=read(base/"step-5-combined.json")
+    observation=read(base/"verified-observations.json")
+    quote=combined["v2_forecast"];finances=combined["precursor"]
+    stage=read(base/"staging.json");meta=read(base/"control/volume.json")
+    need(not combined["ten_worker_authorized"] and not quote["production_wave_dispatched"] and not quote["ten_worker_authorized"] and
+         finances["within_caps"] and finances["v1_credit"]==0 and combined["credited_families"]==quote["attempted_families"]==200,
+         "incomplete or foreign step-5 decision")
+    need(observation["status"]=="qualified" and not observation["eligibility_failures"] and
+         digest(base/"verified-observations.json")==quote["verified_observations_sha256"] and
+         meta["capture_id"]==quote["capture_id"]==observation["evidence"]["capture_id"]==finances["v2_capture_id"] and
+         sha(canonical(capture_recipe()))==stage["native_recipe_sha256"],"forecast and reader differ")
+    report=base/"offline-wave-inputs"; receipt=report/"wave-inputs.json"
+    decision=base/"approval-decision.json"
+    if report.exists():
+        need(decision.is_file() and read(decision)["wave_receipt_sha256"]==digest(receipt),"unconfirmed partial handoff directory")
+        key=digest(receipt)
+    else:
+        key=stage_wave_inputs(batch,report,pilot_queues=queues,pilot_downloads=[base/"download/capture"],expected_capture_id=meta["capture_id"])
+    planned=read(receipt)
+    need(not planned["dispatch_authorized"] and planned["pilot_complete"] and planned["pilot_attempted_families"]==200 and
+         planned["credited_positions"]==quote["fresh_positions"]==combined["credited_positions"] and
+         planned["remaining_position_target"]==quote["remaining_physical_positions_to_ten_individual_targets"] and
+         planned["retained_replies"]==quote["retained_replies"],"wave inputs do not match independently measured pilot")
+    for i in range(10):
+        name=f"shard-{i:02d}";actual=load_wave_shard(report,i,receipt_sha256=key).summary();row=quote["shards"][name]
+        need(actual["credited_positions"]==row["pilot_positions_credited"] and
+             actual["remaining_position_target"]==row["remaining_to_individual_1m"] and not actual["dispatch_authorized"],
+             "pilot credit or ownership mismatch on "+name)
+    result={"state":"STOPPED_AWAITING_SEPARATE_OPERATOR_APPROVAL","ten_worker_calls":0,"ten_worker_authorized":False,
+            "expected_gpu_count_if_separately_launched":40,"capture_id":meta["capture_id"],"combined_quote_sha256":digest(base/"step-5-combined.json"),
+            "verified_observations_sha256":digest(base/"verified-observations.json"),"wave_receipt_sha256":key,
+            "wave_eligible_input":"offline staged family queues only","attempted_families":quote["attempted_families"],
+            "retained_replies":quote["retained_replies"],"verified_training_positions":quote["fresh_positions"],"positions_credited_once":True,
+            "estimated_remaining_families_missing_from_frozen_queues":quote["estimated_unsupplied_families_after_per_shard_ceiling"],
+            "actual_all_pilot_charges_usd":finances["combined_posted_usd"],"inclusive_pilot_usd_per_million":combined["paid_pilot_usd_per_million_including_failed_precursor"],
+            "remaining_compute_at_observed_rate_usd":quote["frozen_reserve_only_scenario"]["future_compute_at_measured_usd_per_family"],
+            "conditional_frozen_work_cap_usd":quote["conditional_review_cap_usd_for_frozen_work"],"recommendation_basis":quote["decision"]}
+    if decision.exists():
+        prior=read(decision)
+        if prior!=result:
+            history=base/"accounting-history";history.mkdir(exist_ok=True);decision.replace(history/("prior-decision-"+digest(decision)+".json"))
+    if not decision.exists():
+        with decision.open("x") as f:json.dump(result,f,sort_keys=True,indent=2);f.write("\n")
+    print(json.dumps(result,sort_keys=True,indent=2))
+if __name__=="__main__":
+    if len(sys.argv)!=4:raise SystemExit("usage: prepare_wave_decision.py VERIFIED_V2_RECORD PILOT_QUEUES FROZEN_BATCH_ROOT")
+    run(*(Path(x).resolve() for x in sys.argv[1:]))

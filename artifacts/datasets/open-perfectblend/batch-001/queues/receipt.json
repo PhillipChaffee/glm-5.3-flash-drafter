@@ -1,0 +1,684 @@
+{
+  "assembler_sha256": "9201b1754e6bff2caf9c874d4b01b22f97919f8fa26c2c9d01ad689827408795",
+  "assignment_schema": {
+    "family_id": "VARCHAR",
+    "logical_shard": "INTEGER",
+    "queue_order": "BIGINT",
+    "source_row": "BIGINT",
+    "split": "VARCHAR"
+  },
+  "calibration_is_part_of_train": true,
+  "calibration_subset": {
+    "by_length_band": {
+      "2049..8192": 2,
+      "<=2048": 198
+    },
+    "by_opener_domain": {
+      "chat": 20,
+      "code": 80,
+      "math": 60,
+      "stem": 40
+    },
+    "by_source": {
+      "HuggingFaceH4/orca-math-word-problems-200k": 48,
+      "HuggingFaceH4/ultrafeedback_binarized": 20,
+      "Post-training-Data-Flywheel/AutoIF-instruct-61k": 16,
+      "meta-math/MetaMathQA": 6,
+      "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 18,
+      "mlabonne/ultrachat_200k_sft": 27,
+      "openbmb/UltraInteract_sft": 27,
+      "theblackcat102/evol-codealpaca-v1": 38
+    },
+    "candidate_families": 200,
+    "candidate_prefix_turns": 246,
+    "multi_turn_families": 22,
+    "prefix_turns_by_domain": {
+      "chat": 25,
+      "code": 103,
+      "math": 61,
+      "stem": 57
+    }
+  },
+  "candidate_family_caps": {
+    "test": 600,
+    "train": 4800,
+    "val": 600
+  },
+  "dispatch_authorized": false,
+  "distinct_generation_seeds": 7367,
+  "distinct_turn_ids": 7367,
+  "domain_cycle": [
+    "code",
+    "math",
+    "stem",
+    "code",
+    "chat",
+    "math",
+    "code",
+    "stem",
+    "code",
+    "math"
+  ],
+  "duckdb": "2.0.1",
+  "family_schema": {
+    "dispatch_authorized": "BOOLEAN",
+    "family_id": "VARCHAR",
+    "length_band": "VARCHAR",
+    "logical_shard": "INTEGER",
+    "opener_domain": "VARCHAR",
+    "prefix_turns": "BIGINT",
+    "prompt_len": "BIGINT",
+    "queue_order": "BIGINT",
+    "requires_long_context_qualification": "BOOLEAN",
+    "selection_rank": "BIGINT",
+    "source": "VARCHAR",
+    "source_row": "BIGINT",
+    "split": "VARCHAR",
+    "train_order": "BIGINT"
+  },
+  "files": {
+    "all_assignments.parquet": {
+      "bytes": 237380,
+      "rows": 6000,
+      "sha256": "84af5940577f90cecd6bb0e77fedf9ae942e4ba9a9d11755d96b5a7e842d2eb6"
+    },
+    "calibration/first-200.parquet": {
+      "bytes": 12446,
+      "rows": 200,
+      "sha256": "160fde65efc485741241d655a126471b559a0af2f67987b447652b2f7b079f6d"
+    },
+    "heldout/sealed-final-test/final-test-families.parquet": {
+      "bytes": 29333,
+      "rows": 600,
+      "sha256": "b90c0d443ab85aa921c341528bdeade729faaa5b3084695517bc370d41d370d8"
+    },
+    "heldout/sealed-final-test/final-test-turns.parquet": {
+      "bytes": 54762,
+      "rows": 743,
+      "sha256": "141fee121c66e9411b566008ec98a7d82aa5cb239e74e4867c1f8675510965fe"
+    },
+    "heldout/validation/validation-families.parquet": {
+      "bytes": 29245,
+      "rows": 600,
+      "sha256": "928f2bd5debfece576069e566723cf4ad0cf9ffc7e0780525eaa98cc074a9b24"
+    },
+    "heldout/validation/validation-turns.parquet": {
+      "bytes": 54528,
+      "rows": 733,
+      "sha256": "30f67da760bc94daac01e864ec7c3b1c9d6c1cc7a8f88af76c652ec8b74c4e72"
+    },
+    "train/shard-00/families.parquet": {
+      "bytes": 25105,
+      "rows": 480,
+      "sha256": "71ecd74328401c8bc7ff5558f9beb468e5f662741ea0871c16199fc974fa7ece"
+    },
+    "train/shard-00/turns.parquet": {
+      "bytes": 45253,
+      "rows": 601,
+      "sha256": "c8b1bbae0e94c7f90815ea2e1b513fa566c7e5e6a35e50ee573a8a3dc66f80bb"
+    },
+    "train/shard-01/families.parquet": {
+      "bytes": 25047,
+      "rows": 480,
+      "sha256": "b0123616fc84bf4cc526b848ca2a2e3eb435a465a1eb312d83520be8c1e59585"
+    },
+    "train/shard-01/turns.parquet": {
+      "bytes": 44997,
+      "rows": 583,
+      "sha256": "297674785461cbf29f88418d682c1a19addf00a376a613be414bf544e068066a"
+    },
+    "train/shard-02/families.parquet": {
+      "bytes": 24906,
+      "rows": 480,
+      "sha256": "6a2372a485fbe7be9f4fe755cc3d6f6b5fbd54d1f1c4a3faa4b6abd6880c2373"
+    },
+    "train/shard-02/turns.parquet": {
+      "bytes": 45065,
+      "rows": 587,
+      "sha256": "77d08ee4beae4a725b6e9f54087d4c04210b30e8440162fb516617c4fab46fea"
+    },
+    "train/shard-03/families.parquet": {
+      "bytes": 24998,
+      "rows": 480,
+      "sha256": "cd66ae9830ebf07b2ce84988ae6a6f2b2e8aabeb8d0d88e9efc88012d14f3628"
+    },
+    "train/shard-03/turns.parquet": {
+      "bytes": 44942,
+      "rows": 582,
+      "sha256": "0a08b0f0f1d5bcd92b9c5148aa1bafd168e1d76c4fa4f31ca1ff51c59f7d1770"
+    },
+    "train/shard-04/families.parquet": {
+      "bytes": 24881,
+      "rows": 480,
+      "sha256": "42c07d4b0afb9dc96531c0e371c5c0ac8663a14929fa54a16d0a9b27ba966652"
+    },
+    "train/shard-04/turns.parquet": {
+      "bytes": 45105,
+      "rows": 588,
+      "sha256": "9bfcc2b8ec9376b0a6eb8dac8391ec9dfe357fd9dec520366f4d762486e9d876"
+    },
+    "train/shard-05/families.parquet": {
+      "bytes": 24894,
+      "rows": 480,
+      "sha256": "e6501c11e23c985aefe5948e9d0026d2031ba25f9ce9521aec16682745b1504a"
+    },
+    "train/shard-05/turns.parquet": {
+      "bytes": 45031,
+      "rows": 585,
+      "sha256": "d94fa50cf1c83044f126347cdb376a523ddce4332419d0c144ef22b67ae68510"
+    },
+    "train/shard-06/families.parquet": {
+      "bytes": 24764,
+      "rows": 480,
+      "sha256": "b60cd4ad244f0b70e9548998f0a0bf7af91ed3f594305c4654bc0c16e3868744"
+    },
+    "train/shard-06/turns.parquet": {
+      "bytes": 44963,
+      "rows": 588,
+      "sha256": "d07ecbd8610fb975ff07d38849a06a99f692baf1976d4a709d07a8ef3864d547"
+    },
+    "train/shard-07/families.parquet": {
+      "bytes": 24808,
+      "rows": 480,
+      "sha256": "587e387f45ff8deea5aa0453994d13015e03a7cd7239b4416b37157ea22ed88e"
+    },
+    "train/shard-07/turns.parquet": {
+      "bytes": 45102,
+      "rows": 597,
+      "sha256": "320b171f8afdf9979519ad7e27104f36319dc47858289da11be5c9bdce233c64"
+    },
+    "train/shard-08/families.parquet": {
+      "bytes": 24805,
+      "rows": 480,
+      "sha256": "1bb5aec8652189d640c5d35675f6a283d472f36e54bec97a3ffe4a6d73cb48b8"
+    },
+    "train/shard-08/turns.parquet": {
+      "bytes": 44971,
+      "rows": 582,
+      "sha256": "5627a62eac7624e8f4891ffa2f2f0efff22d3e2f69f333533649955dc56e6df4"
+    },
+    "train/shard-09/families.parquet": {
+      "bytes": 24846,
+      "rows": 480,
+      "sha256": "7912c5dfe46190f1eba22846619e0a71a09484966b10d7ea6a3013bed4f36cc2"
+    },
+    "train/shard-09/turns.parquet": {
+      "bytes": 45139,
+      "rows": 598,
+      "sha256": "ffbe19235a83232b3b0b8e9e93092822322f5c40fcc148a3af360e0d93dc89e2"
+    }
+  },
+  "fresh_training_response_position_goal": 10000000,
+  "generation_performed": false,
+  "inputs": {
+    "opening_tokens": {
+      "bytes": 1659079,
+      "sha256": "3375c38951a27c5110e63405e66bf1dc51ea18f32bfc1c7f80d3d5e6893c0995"
+    },
+    "selection": {
+      "bytes": 689815,
+      "sha256": "cd53438d4dc4b6726689e0d9713bc209d07ae7c7f3579acf156a72f20c40e5c2"
+    },
+    "turns": {
+      "bytes": 758158,
+      "sha256": "ffca2b540bed96add685092b88c9afada8b550872bda2d32946686f4a0bfb4cb"
+    }
+  },
+  "model_outcomes": "unmeasured",
+  "offline_packaging_index": "all_assignments.parquet",
+  "pilot_prompt_limit_with_full_output_budget": 8192,
+  "recipe": {
+    "chat_template_sha256": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+    "clear_thinking": false,
+    "id": "first-10m-opb-generation-v1",
+    "max_output_tokens": 32768,
+    "reasoning_effort": "max",
+    "stop_token_ids": [
+      154820,
+      154827,
+      154829
+    ],
+    "target": "zai-org/GLM-5.3-Flash",
+    "target_revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+    "temperature": 1.0,
+    "tokenizer_sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+    "top_p": 0.95
+  },
+  "recipe_sha256": "8dc00b1713341ba0ef190802cd6952614a5249c675ec59614a873326f40f16d0",
+  "retained_training_reply_target_per_100": {
+    "chat": 10,
+    "code": 40,
+    "math": 30,
+    "stem": 20
+  },
+  "root_seed": 42,
+  "schema": "opb-first-10m-reserve-queues-v1",
+  "seed_namespace": "opb-turn-seed-v1",
+  "source_revision": "af60f3c18201652a83a93f46fcfee1b646ba3df7",
+  "splits": {
+    "test": {
+      "by_length_band": {
+        "2049..8192": 5,
+        "<=2048": 595
+      },
+      "by_opener_domain": {
+        "chat": 60,
+        "code": 240,
+        "math": 180,
+        "stem": 120
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 128,
+        "HuggingFaceH4/ultrafeedback_binarized": 62,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 52,
+        "meta-math/MetaMathQA": 20,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 53,
+        "mlabonne/ultrachat_200k_sft": 88,
+        "openbmb/UltraInteract_sft": 85,
+        "theblackcat102/evol-codealpaca-v1": 112
+      },
+      "candidate_families": 600,
+      "candidate_prefix_turns": 743,
+      "multi_turn_families": 81,
+      "prefix_turns_by_domain": {
+        "chat": 97,
+        "code": 291,
+        "math": 183,
+        "stem": 172
+      }
+    },
+    "train": {
+      "by_length_band": {
+        "2049..8192": 55,
+        "<=2048": 4745
+      },
+      "by_opener_domain": {
+        "chat": 480,
+        "code": 1920,
+        "math": 1440,
+        "stem": 960
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 1081,
+        "HuggingFaceH4/ultrafeedback_binarized": 512,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 410,
+        "meta-math/MetaMathQA": 155,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 491,
+        "mlabonne/ultrachat_200k_sft": 638,
+        "openbmb/UltraInteract_sft": 645,
+        "theblackcat102/evol-codealpaca-v1": 868
+      },
+      "candidate_families": 4800,
+      "candidate_prefix_turns": 5891,
+      "multi_turn_families": 578,
+      "prefix_turns_by_domain": {
+        "chat": 680,
+        "code": 2423,
+        "math": 1509,
+        "stem": 1279
+      }
+    },
+    "val": {
+      "by_length_band": {
+        "2049..8192": 3,
+        "<=2048": 597
+      },
+      "by_opener_domain": {
+        "chat": 60,
+        "code": 240,
+        "math": 180,
+        "stem": 120
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 127,
+        "HuggingFaceH4/ultrafeedback_binarized": 65,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 56,
+        "meta-math/MetaMathQA": 20,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 57,
+        "mlabonne/ultrachat_200k_sft": 86,
+        "openbmb/UltraInteract_sft": 83,
+        "theblackcat102/evol-codealpaca-v1": 106
+      },
+      "candidate_families": 600,
+      "candidate_prefix_turns": 733,
+      "multi_turn_families": 72,
+      "prefix_turns_by_domain": {
+        "chat": 90,
+        "code": 295,
+        "math": 184,
+        "stem": 164
+      }
+    }
+  },
+  "status": "candidate_indices_only",
+  "train_family_glob": "train/shard-??/families.parquet",
+  "train_shards": {
+    "shard-00": {
+      "by_length_band": {
+        "2049..8192": 5,
+        "<=2048": 475
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 110,
+        "HuggingFaceH4/ultrafeedback_binarized": 51,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 41,
+        "meta-math/MetaMathQA": 15,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 51,
+        "mlabonne/ultrachat_200k_sft": 63,
+        "openbmb/UltraInteract_sft": 65,
+        "theblackcat102/evol-codealpaca-v1": 84
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 601,
+      "multi_turn_families": 60,
+      "prefix_turns_by_domain": {
+        "chat": 68,
+        "code": 249,
+        "math": 149,
+        "stem": 135
+      }
+    },
+    "shard-01": {
+      "by_length_band": {
+        "2049..8192": 5,
+        "<=2048": 475
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 109,
+        "HuggingFaceH4/ultrafeedback_binarized": 52,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 41,
+        "meta-math/MetaMathQA": 15,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 50,
+        "mlabonne/ultrachat_200k_sft": 64,
+        "openbmb/UltraInteract_sft": 64,
+        "theblackcat102/evol-codealpaca-v1": 85
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 583,
+      "multi_turn_families": 59,
+      "prefix_turns_by_domain": {
+        "chat": 63,
+        "code": 242,
+        "math": 153,
+        "stem": 125
+      }
+    },
+    "shard-02": {
+      "by_length_band": {
+        "2049..8192": 5,
+        "<=2048": 475
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 109,
+        "HuggingFaceH4/ultrafeedback_binarized": 51,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 42,
+        "meta-math/MetaMathQA": 15,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 49,
+        "mlabonne/ultrachat_200k_sft": 63,
+        "openbmb/UltraInteract_sft": 64,
+        "theblackcat102/evol-codealpaca-v1": 87
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 587,
+      "multi_turn_families": 57,
+      "prefix_turns_by_domain": {
+        "chat": 69,
+        "code": 248,
+        "math": 149,
+        "stem": 121
+      }
+    },
+    "shard-03": {
+      "by_length_band": {
+        "2049..8192": 5,
+        "<=2048": 475
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 109,
+        "HuggingFaceH4/ultrafeedback_binarized": 50,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 42,
+        "meta-math/MetaMathQA": 16,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 48,
+        "mlabonne/ultrachat_200k_sft": 64,
+        "openbmb/UltraInteract_sft": 63,
+        "theblackcat102/evol-codealpaca-v1": 88
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 582,
+      "multi_turn_families": 58,
+      "prefix_turns_by_domain": {
+        "chat": 65,
+        "code": 243,
+        "math": 148,
+        "stem": 126
+      }
+    },
+    "shard-04": {
+      "by_length_band": {
+        "2049..8192": 5,
+        "<=2048": 475
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 108,
+        "HuggingFaceH4/ultrafeedback_binarized": 51,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 41,
+        "meta-math/MetaMathQA": 16,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 49,
+        "mlabonne/ultrachat_200k_sft": 63,
+        "openbmb/UltraInteract_sft": 64,
+        "theblackcat102/evol-codealpaca-v1": 88
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 588,
+      "multi_turn_families": 57,
+      "prefix_turns_by_domain": {
+        "chat": 76,
+        "code": 237,
+        "math": 150,
+        "stem": 125
+      }
+    },
+    "shard-05": {
+      "by_length_band": {
+        "2049..8192": 5,
+        "<=2048": 475
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 108,
+        "HuggingFaceH4/ultrafeedback_binarized": 51,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 41,
+        "meta-math/MetaMathQA": 16,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 48,
+        "mlabonne/ultrachat_200k_sft": 64,
+        "openbmb/UltraInteract_sft": 64,
+        "theblackcat102/evol-codealpaca-v1": 88
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 585,
+      "multi_turn_families": 57,
+      "prefix_turns_by_domain": {
+        "chat": 66,
+        "code": 240,
+        "math": 150,
+        "stem": 129
+      }
+    },
+    "shard-06": {
+      "by_length_band": {
+        "2049..8192": 6,
+        "<=2048": 474
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 107,
+        "HuggingFaceH4/ultrafeedback_binarized": 53,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 41,
+        "meta-math/MetaMathQA": 16,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 47,
+        "mlabonne/ultrachat_200k_sft": 65,
+        "openbmb/UltraInteract_sft": 64,
+        "theblackcat102/evol-codealpaca-v1": 87
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 588,
+      "multi_turn_families": 57,
+      "prefix_turns_by_domain": {
+        "chat": 72,
+        "code": 235,
+        "math": 155,
+        "stem": 126
+      }
+    },
+    "shard-07": {
+      "by_length_band": {
+        "2049..8192": 6,
+        "<=2048": 474
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 107,
+        "HuggingFaceH4/ultrafeedback_binarized": 52,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 40,
+        "meta-math/MetaMathQA": 16,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 48,
+        "mlabonne/ultrachat_200k_sft": 64,
+        "openbmb/UltraInteract_sft": 66,
+        "theblackcat102/evol-codealpaca-v1": 87
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 597,
+      "multi_turn_families": 56,
+      "prefix_turns_by_domain": {
+        "chat": 64,
+        "code": 245,
+        "math": 155,
+        "stem": 133
+      }
+    },
+    "shard-08": {
+      "by_length_band": {
+        "2049..8192": 6,
+        "<=2048": 474
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 107,
+        "HuggingFaceH4/ultrafeedback_binarized": 51,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 40,
+        "meta-math/MetaMathQA": 15,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 50,
+        "mlabonne/ultrachat_200k_sft": 64,
+        "openbmb/UltraInteract_sft": 66,
+        "theblackcat102/evol-codealpaca-v1": 87
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 582,
+      "multi_turn_families": 58,
+      "prefix_turns_by_domain": {
+        "chat": 67,
+        "code": 238,
+        "math": 146,
+        "stem": 131
+      }
+    },
+    "shard-09": {
+      "by_length_band": {
+        "2049..8192": 7,
+        "<=2048": 473
+      },
+      "by_opener_domain": {
+        "chat": 48,
+        "code": 192,
+        "math": 144,
+        "stem": 96
+      },
+      "by_source": {
+        "HuggingFaceH4/orca-math-word-problems-200k": 107,
+        "HuggingFaceH4/ultrafeedback_binarized": 50,
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k": 41,
+        "meta-math/MetaMathQA": 15,
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 51,
+        "mlabonne/ultrachat_200k_sft": 64,
+        "openbmb/UltraInteract_sft": 65,
+        "theblackcat102/evol-codealpaca-v1": 87
+      },
+      "candidate_families": 480,
+      "candidate_prefix_turns": 598,
+      "multi_turn_families": 59,
+      "prefix_turns_by_domain": {
+        "chat": 70,
+        "code": 246,
+        "math": 154,
+        "stem": 128
+      }
+    }
+  },
+  "train_turn_glob": "train/shard-??/turns.parquet",
+  "turn_schema": {
+    "dispatch_authorized": "BOOLEAN",
+    "domain": "VARCHAR",
+    "family_id": "VARCHAR",
+    "generation_seed": "BIGINT",
+    "logical_shard": "INTEGER",
+    "queue_order": "BIGINT",
+    "requires_accepted_predecessor": "BOOLEAN",
+    "requires_long_context_qualification": "BOOLEAN",
+    "source_message_index": "BIGINT",
+    "source_row": "BIGINT",
+    "split": "VARCHAR",
+    "train_order": "BIGINT",
+    "turn_id": "VARCHAR",
+    "user_ordinal": "BIGINT"
+  }
+}

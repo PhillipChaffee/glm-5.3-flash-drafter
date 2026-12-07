@@ -1,0 +1,21 @@
+"""Show contiguous blinded prompts in bounded pages; the complete input is always available by ID."""
+import argparse,json
+from pathlib import Path
+
+def clipped(s,n,full):
+    if full or len(s)<=n:return s
+    left=n*2//3
+    return s[:left]+" [… %d characters omitted …] "%(len(s)-n)+s[-(n-left):]
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument('blind',type=Path);p.add_argument('low',type=int);p.add_argument('high',type=int,nargs='?')
+    p.add_argument('--chars',type=int,default=850);p.add_argument('--full',action='store_true')
+    a=p.parse_args()
+    for i in range(a.low,(a.high or a.low)+1):
+        raw=json.loads((a.blind/f'{i:05d}.json').read_text());text=raw['request']
+        if 'history' in raw:
+            hist=raw['history'] if a.full else raw['history'][-2:]
+            summary=[f"{m['role']}: "+clipped(m['text'],380,a.full) for m in hist]
+            print(f"{i:05d} (source context) {json.dumps(summary,ensure_ascii=False)}")
+        print(f"{i:05d} ({len(text)} chars) {json.dumps(clipped(text,a.chars,a.full),ensure_ascii=False)}")

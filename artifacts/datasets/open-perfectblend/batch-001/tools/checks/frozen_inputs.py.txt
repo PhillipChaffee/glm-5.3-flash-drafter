@@ -1,0 +1,188 @@
+"""Read-only CPU access to the two pinned OpenPerfectBlend releases."""
+
+import hashlib
+import json
+import os
+import re
+import struct
+from pathlib import Path
+
+import duckdb
+
+
+HERE = Path(__file__).resolve().parent
+REV = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+AUDIT = "af60f3c-family-audit-v1"
+STRUCT = REV + "-structural-v1"
+RELEASE_SHA = "9a46d17e74cbe29cdebb126b43bbb0c9ebacc50e82064f9f0ea3f44298701c43"
+STRUCT_SHA = "177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad"
+TARGET_SHA = {
+    "tokenizer.json": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+    "chat_template.jinja": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+    "tokenizer_config.json": "98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc",
+}
+HIST = "evidence/history/"
+HIST_FILES = (
+    "input_sources.json", "history_rows.parquet", "history_splits.parquet",
+    "serving_requests.parquet", "serving_exact_turn_matches.parquet", "serving_prompt_registry.parquet",
+    "combined_candidate_context.parquet", "chat.jsonl", "code.jsonl", "long_context_4k_48k.jsonl",
+    "evidence/prompt_pool.jsonl", "evidence/journal.jsonl", "evidence/samples_meta.jsonl",
+    "evidence/stage1a_regen.json", "evidence/stage1b_tier_a_500k_v2.json",
+    "evidence/prepare_v1.json", "evidence/serving_result.json", "evidence/10m_sampling_audit.json",
+    "evidence/raw-a-v1.json", "evidence/raw-a-v2.json", "evidence/raw-a-v3.json",
+)
+TABLES = {
+    "members": "families/family_members.parquet", "splits": "families/family_splits.parquet",
+    "holds": "families/exclusions.parquet", "crosses": "families/cross_family_turn_matches.parquet",
+    "claims": "families/frozen_claims.parquet", "edges": "families/parent_opening_links.parquet",
+    "hrows": HIST + "history_rows.parquet", "hsplits": HIST + "history_splits.parquet",
+    "hrequests": HIST + "serving_requests.parquet", "hexact": HIST + "serving_exact_turn_matches.parquet",
+    "hregistry": HIST + "serving_prompt_registry.parquet", "hcontext": HIST + "combined_candidate_context.parquet",
+    "bhits": "evidence/benchmark/benchmark_hits.parquet", "phits": "evidence/parent_hits.parquet",
+    "shits": "evidence/historical-similarity/serving_similarity_hits.parquet",
+}
+
+
+class VerificationError(ValueError):
+    """A required invariant did not hold; never emit an affirmative verdict."""
+
+
+def require(condition, label):
+    if not condition:
+        raise VerificationError(label)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def read_json(path):
+    return json.loads(path.read_bytes())
+
+
+def read_lines(path):
+    with path.open("rb") as stream:
+        return [json.loads(line) for line in stream]
+
+
+def write_json(path, obj):
+    require(path.resolve().is_relative_to(HERE), "receipt destination must be under checks/")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + "\n")
+    tmp.replace(path)
+
+
+def target_dir(opb):
+    return Path(os.environ.get("OPB_TARGET_DIR", str(opb.parents[2] / "reference/glm-5.3-flash")))
+
+
+def pinned_inputs(opb):
+    """Hash actual bytes before using a receipt, inventory, source shard, or ledger."""
+    audit, struct_dir = opb / AUDIT, opb / STRUCT
+    records = {}
+
+    def check(path, expected_sha, expected_size=None, key=None):
+        size = path.stat().st_size
+        require(expected_size is None or size == expected_size, f"wrong payload size: {path}")
+        actual = file_sha(path)
+        require(actual == expected_sha, f"wrong payload SHA-256: {path}")
+        records[key or str(path.relative_to(opb))] = {"sha256": actual, "bytes": size}
+
+    check(audit / "release.json", RELEASE_SHA)
+    check(struct_dir / "receipt.json", STRUCT_SHA)
+    release, structural = read_json(audit / "release.json"), read_json(struct_dir / "receipt.json")
+    require((release["input_receipt_sha256"], release["structural_input"], structural["source_revision"]) ==
+            (STRUCT_SHA, STRUCT, REV), "release and structural version are not linked")
+    for name, entry in structural["files"].items():
+        check(struct_dir / name, entry["sha256"], entry["bytes"])
+    needed = set(TABLES.values()) | {HIST + n for n in HIST_FILES} | {"families/family_receipt.json", "RUBRIC.md"}
+    for name in sorted(needed):
+        entry = release["payloads"][name]
+        check(audit / name, entry["sha256"], entry["bytes"])
+    family = read_json(audit / "families/family_receipt.json")
+    require(family["source_receipt_sha256"] == STRUCT_SHA and
+            all(records[AUDIT + "/families/" + k]["sha256"] == v for k, v in family["output_hashes"].items()),
+            "family receipt has different input/output digests")
+    for name, expected in TARGET_SHA.items():
+        check(target_dir(opb) / name, expected, key="target/" + name)
+    return records
+
+
+def connect(opb):
+    d = duckdb.connect(":memory:", config={
+        "threads": "2", "memory_limit": "1500MB", "temp_directory": str(HERE / "duckdb-spill"),
+    })
+    for name, rel in TABLES.items():
+        d.from_parquet(str(opb / AUDIT / rel)).create_view(name)
+    for name, rel in (("rowidx", "source_rows"), ("uidx", "user_turns")):
+        d.from_parquet(str(opb / STRUCT / (rel + ".parquet"))).create_view(name)
+    return d
+
+
+def query_dicts(d, sql, params=None):
+    cur = d.execute(sql, params or [])
+    cols = [col[0] for col in cur.description]
+    return [dict(zip(cols, values, strict=True)) for values in cur.fetchall()]
+
+
+def zero(d, name, sql):
+    count = d.execute("SELECT count(*) FROM (" + sql + ") offences").fetchone()[0]
+    require(count == 0, f"{name}: {count} violations")
+
+
+def same_set(d, label, left, right):
+    zero(d, label, f"({left} EXCEPT ALL {right}) UNION ALL ({right} EXCEPT ALL {left})")
+
+
+def offsets(opb, d):
+    manifest = read_json(opb / STRUCT / "source_manifest.json")
+    require(manifest["revision"] == REV and len(manifest["shards"]) == 6, "wrong source manifest")
+    base = 0
+    for i, part in enumerate(manifest["shards"]):
+        name = f"train-{i:05d}-of-00006.parquet"
+        path = opb / STRUCT / "source" / name
+        n = d.execute("SELECT count(*) FROM read_parquet(?)", [str(path)]).fetchone()[0]
+        require((part["shard"], part["first_source_row"], part["rows"], part["path"]) ==
+                (i, base, n, "data/" + name), f"wrong raw offset: {name}")
+        yield i, base, n, path
+        base += n
+    require(base == 1420909, "raw shard row counts changed")
+
+
+def source_records(opb, d, ids):
+    pending = set(ids)
+    for i, base, n, path in offsets(opb, d):
+        wanted = sorted(k - base for k in pending if base <= k < base + n)
+        if wanted:
+            result = d.execute("""
+                SELECT file_row_number, source, conversations FROM read_parquet(?, file_row_number=true)
+                WHERE file_row_number IN (SELECT unnest(?::BIGINT[]))
+            """, [str(path), wanted]).fetchall()
+            for local, source, messages in result:
+                pending.remove(base + local)
+                yield base + local, i, local, source, messages
+    require(not pending, f"unresolved raw source rows: {len(pending)}")
+
+
+def message_hash(messages):
+    # The underlying parquet struct order is {from,value}; do not normalize text or whitespace.
+    text = json.dumps(messages, separators=(",", ":"), ensure_ascii=False)
+    # DuckDB's JSON writer uppercases hexadecimal digits in actual C0 escapes.
+    # An even backslash run is literal source text such as "\\u000b".
+    text = re.sub(r"(\\+)u(00[01][0-9a-f])",
+                  lambda m: m[1] + "u" + m[2].upper() if len(m[1]) % 2 else m[0], text)
+    return sha(text.encode())
+
+
+def tokens_sha(ids):
+    return sha(struct.pack(f"<{len(ids)}I", *ids))
+
+
+def split_v1(family):
+    slot = int.from_bytes(hashlib.sha256(f"split-v1:42:{family}".encode()).digest()[:8], "big") % 10000
+    return slot, "train" if slot < 8000 else ("val" if slot < 9000 else "test")

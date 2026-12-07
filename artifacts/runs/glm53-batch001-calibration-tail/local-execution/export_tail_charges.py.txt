@@ -1,0 +1,56 @@
+"""Read fresh provider pricing, full-ID stop evidence, and hourly billing. No allocation or reservation."""
+from datetime import UTC,datetime,timedelta
+from decimal import Decimal as D
+import html
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.request import Request,urlopen
+
+import tail_host as h
+from tail_limits import RUN,VOLUME_NAME
+sys.path.append(str(h.HERE.parent/"replacement"))
+from past_app import check_saved_stop
+
+def get(*args):
+    return json.loads(subprocess.check_output([h.CLI,*args,"--json"],timeout=30))
+
+def export():
+    root=h.RECORDS;one=root/"glm53-batch001-calibration";two=h.PREVIOUS
+    v1=h.read(one/"pilot-billing-settled.json");v2=h.read(two/"pilot-billing-latest.json");cpu=h.read(two/"read-only-target-probe/billing.json")
+    auth=h.read(one/"pilot-authorization.json")
+    prior={**v1["apps"],**v2["apps"],cpu["app"]:cpu["apps"][0]}
+    ids=set(prior)|{v1["volume_id"],v2["volume_id"]}|set(auth["historical_volume_exposure"]["volume_ids"])|{v["object_id"] for v in auth["scoped_prior_charge_rows"]}
+    required={row["description"] for row in prior.values()}|{RUN,VOLUME_NAME}
+    all_states=get("app","list")
+    for aid,row in prior.items():
+        known=[x for x in all_states if x["app_id"]==aid]
+        h.check(not known or known==[row],"changed historical app state")
+        check_saved_stop(row)
+    app_rows=dict(prior)
+    for x in all_states:
+        if x["description"]==RUN:app_rows[x["app_id"]]=x;ids.add(x["app_id"])
+        elif int(x.get("tasks") or 0)>0:h.check(False,"unrelated provider work active during budget verification")
+    if (h.CTL/"volume.json").exists():ids.add(h.read(h.CTL/"volume.json")["id"])
+    if (h.CTL/"app.json").exists():
+        aid=h.read(h.CTL/"app.json")["app_id"];ids.add(aid)
+        if aid not in app_rows:
+            st=h.read(h.CTL/"stopped.json")
+            row={"app_id":aid,"description":RUN,"state":"stopped","tasks":"0","created_at":datetime.fromtimestamp(st["created_unix"],UTC).isoformat(),
+                 "stopped_at":datetime.fromtimestamp(st["stopped_unix"],UTC).isoformat()}
+            check_saved_stop(row); app_rows[aid]=row
+    start=datetime(2026,12,2,tzinfo=UTC);end=(datetime.now(UTC)+timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
+    all_rows=get("billing","report","--start",start.date().isoformat(),"--end",end.date().isoformat(),"-r","h","--show-resources")
+    prices_url="https://modal.com/pricing";q=Request(prices_url,headers={"User-Agent":"first200-tail-bounded-pricing-check"})
+    body=html.unescape(urlopen(q,timeout=15).read().decode());text=" ".join(re.sub(r"<[^>]+>"," ",re.sub(r"(?is)<(script|style)\b.*?</\1>"," ",body)).split())
+    prices=["H200 SXM $ 0.001386","CPU $ 0.0000131","Memory $ 0.00000222","Volumes $ 0.09","Network Egress $ 0.04"]
+    h.check(all(s in text for s in prices),"provider rates differ from approved limits")
+    rows=[v for v in all_rows if v["object_id"] in ids or v.get("description") in required]
+    now=datetime.now(UTC);d=h.OUTPUT/"provider-exports";d.mkdir(exist_ok=True);f=d/(now.strftime("%Y%m%dT%H%M%S%fZ")+".json")
+    statement={"source":"modal-billing-report","period_start_utc":start.isoformat(),"period_end_utc":end.isoformat(),"as_of_utc":now.isoformat(),
+               "queried_object_ids":sorted(ids),"apps":list(app_rows.values()),"billing_rows":rows,"pricing_url":prices_url,"rate_evidence":prices}
+    h.put(f,statement);print(f,flush=True)
+    return f
+if __name__=="__main__":export()

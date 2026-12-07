@@ -1,0 +1,37 @@
+"""Check failure-prone family, exclusion and legacy split cases in isolation."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from hashlib import sha256
+import duckdb
+
+from build_families import components,split_tables
+
+def test():
+    d=duckdb.connect()
+    d.execute("CREATE TABLE r(source_row BIGINT,source VARCHAR, opening_sha256 BLOB,source_request_path_sha256 BLOB, pilot_opening_match BOOLEAN,blank_user_turns INTEGER)")
+    keys=[sha256(f"opening:{i}".encode()).digest() for i in range(10)]
+    d.executemany("INSERT INTO r VALUES (?,?,?,?,?,0)",[(i,'fixture',k,k,i==0) for i,k in enumerate(keys)])
+    d.execute("CREATE TABLE parent_edges(opening_sha256 BLOB,parent_key VARCHAR)")
+    d.executemany("INSERT INTO parent_edges VALUES (?,?)",[(keys[0],'p'),(keys[1],'p'),(keys[1],'q'),(keys[2],'q'),(keys[5],'external'),(keys[6],'external')])
+    d.execute("CREATE TABLE opens AS SELECT DISTINCT opening_sha256 FROM r")
+    d.execute("CREATE TABLE hist(source_row BIGINT,reason VARCHAR)")
+    d.execute("CREATE TABLE missing(source_row BIGINT,reason VARCHAR)")
+    d.execute("CREATE TABLE hist_split(source_row BIGINT,historical_split VARCHAR)")
+    d.executemany("INSERT INTO hist_split VALUES (?,?)",[(0,'val'),(2,'test'),(4,'val')])
+    d.execute("CREATE TABLE bench(source_row BIGINT,reason VARCHAR,benchmark_id VARCHAR)")
+    d.execute("CREATE TABLE pbench(parent_key VARCHAR,reason VARCHAR,benchmark_id VARCHAR)")
+    d.execute("INSERT INTO pbench VALUES ('external','fixture','k')")
+    d.execute("CREATE TABLE siblings(opening_sha256 BLOB,spelling_key BLOB)")
+    d.execute("CREATE TABLE near(left_opening BLOB,right_opening BLOB,similarity DOUBLE)")
+    d.execute("CREATE TABLE markers(source_row BIGINT,marker VARCHAR)")
+    d.executemany("INSERT INTO siblings VALUES (?,?)",[(keys[i],keys[3]) for i in (7,8)])
+    with TemporaryDirectory() as td:components(d,Path(td)/'conn.csv')
+    split_tables(d)
+    vals={i:(fam,split,excluded) for i,fam,split,excluded in d.execute("SELECT source_row,m.family_id,split,NOT passes_recorded_screens FROM members m JOIN assignment USING(family_id)").fetchall()}
+    assert vals[0]==vals[1]==vals[2] and vals[0][1:]==(None,True)
+    assert vals[4][1:]==('val',False) and vals[5]==vals[6] and vals[6][2]
+    assert vals[7][0]!=vals[8][0] and vals[7][2] and vals[8][2]
+    assert not vals[3][2] and not vals[9][2]
+    print('Fixture verified transitive family links, historical conflict quarantine, inherited split, propagated parent match and unmerged spelling holds.')
+
+if __name__=='__main__':test()

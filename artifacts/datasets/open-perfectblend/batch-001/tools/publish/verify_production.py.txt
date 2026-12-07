@@ -1,0 +1,87 @@
+"""Verify the selected families, reviews, exact user bytes, offline tokens, and no-dispatch state."""
+import argparse,json,struct
+from hashlib import file_digest,sha256
+from pathlib import Path
+import duckdb
+
+def digest(path):
+    with path.open('rb') as f:return file_digest(f,'sha256').hexdigest()
+
+def verify(root,work,batch,save):
+    fam=root/'af60f3c-family-audit-v1';v=root/'af60f3c18201652a83a93f46fcfee1b646ba3df7-structural-v1'
+    reviews=work/'compiled-reviews/reviewed_turns.parquet' if (work/'compiled-reviews/reviewed_turns.parquet').is_file() else batch/'annotations/reviewed_turns.parquet'
+    d=duckdb.connect(config={'threads':3,'memory_limit':'3GB'})
+    files={'sel':batch/'selection.parquet','t':batch/'turns.parquet','op':batch/'opening_tokens.parquet','q':batch/'queues/all_assignments.parquet',
+           'a':reviews,'all_f':fam/'families/family_splits.parquet','mx':fam/'families/family_members.parquet','ex':fam/'families/exclusions.parquet',
+           'struct':v/'source_rows.parquet','st':v/'user_turns.parquet','cal':batch/'queues/calibration/first-200.parquet'}
+    for k,f in files.items():d.execute(f'CREATE TEMP TABLE {k} AS SELECT * FROM read_parquet(?)',[str(f)])
+    for k,pattern in (('queue_turns','queues/train/shard-??/turns.parquet'),('train_indices','queues/train/shard-??/families.parquet'),('g','data/train/shard-??.parquet')):
+        d.execute(f'CREATE TEMP TABLE {k} AS SELECT * FROM read_parquet(?)',[str(batch/pattern)])
+    d.execute("CREATE TEMP TABLE admissions AS SELECT * FROM read_parquet(?)",[str(batch/'queues/admission/training_order.parquet')])
+    d.execute("""CREATE TEMP TABLE in_file AS SELECT shard_admission_order AS ord, user_ordinal AS pos,
+        lag(shard_admission_order) OVER(PARTITION BY filename ORDER BY file_row_number) AS prev_ord,
+        lag(user_ordinal) OVER(PARTITION BY filename ORDER BY file_row_number) AS prev_pos
+        FROM read_parquet(?, filename=true,file_row_number=true)""",[str(batch/'data/train/shard-??.parquet')])
+    checks={
+     'family_identity_count':"SELECT abs(count(*)-6000)+abs(count(DISTINCT family_id)-6000)+abs(count(DISTINCT source_row)-6000) FROM sel",
+     'rank_uniqueness':"SELECT count(*)-count(DISTINCT selection_rank) FROM sel",
+     'family_not_in_frozen_split':"SELECT count(*) FROM sel s LEFT JOIN all_f f USING(family_id) WHERE f.family_id IS NULL OR s.split IS DISTINCT FROM f.split OR NOT f.passes_recorded_screens",
+     'excluded_family_selected':"SELECT count(*) FROM ex JOIN sel USING(family_id)",
+     'noncanonical_source_path':"SELECT count(*) FROM sel s LEFT JOIN mx m USING(source_row) WHERE m.family_id IS DISTINCT FROM s.family_id OR m.path_representative!=s.source_row OR m.source IS DISTINCT FROM s.source",
+     'turn_missing_from_source':"SELECT count(*) FROM t LEFT JOIN st USING(source_row,user_ordinal) WHERE st.user_text_sha256 IS DISTINCT FROM t.user_text_sha256 OR t.source_message_index IS DISTINCT FROM st.source_message_index",
+     'selected_noneligible_turns':"SELECT count(*) FROM t LEFT JOIN a USING(source_row,user_ordinal) WHERE a.domain IS DISTINCT FROM t.domain OR a.label NOT IN ('C','M','S','G') OR t.family_id IS DISTINCT FROM a.family_id OR t.case_sha256 IS DISTINCT FROM a.case_sha256",
+     'rejected_prefix_gap':"SELECT count(*) FROM t a1 JOIN a a2 ON a1.source_row=a2.source_row AND a2.user_ordinal<=a1.user_ordinal WHERE a2.domain IS NULL",
+     'declared_prefix_wrong':"SELECT count(*) FROM (SELECT family_id,count(*) n,count(DISTINCT user_ordinal) nu,min(user_ordinal) lo,max(user_ordinal) hi FROM t GROUP BY 1) x FULL JOIN sel s USING(family_id) WHERE s.selected_prefix_turns IS DISTINCT FROM x.n OR x.n!=x.nu OR x.lo!=0 OR x.hi!=x.n-1 OR s.selected_prefix_turns>original_user_turns",
+     'positive_turn_hidden_or_invented':"SELECT count(*) FROM sel s WHERE s.selected_prefix_turns IS DISTINCT FROM COALESCE((SELECT min(a.user_ordinal) FROM a WHERE a.family_id=s.family_id AND a.domain IS NULL),s.original_user_turns)",
+     'all_user_positions_reviewed_on_chosen_path':"SELECT count(*) FROM (SELECT s.family_id,s.original_user_turns,count(DISTINCT a.user_ordinal) AS n FROM sel s LEFT JOIN a USING(family_id,source_row) GROUP BY 1,2 HAVING n!=s.original_user_turns)",
+     'bad_opener_domain_or_address':"SELECT count(*) FROM sel s LEFT JOIN t ON s.family_id=t.family_id AND t.user_ordinal=0 WHERE s.opener_domain IS DISTINCT FROM t.domain OR t.source_row IS DISTINCT FROM s.source_row",
+     'invalid_offline_opening_length':"SELECT count(*) FROM sel s LEFT JOIN op USING(source_row) WHERE s.prompt_len IS DISTINCT FROM op.prompt_len OR op.prompt_len!=len(op.opening_ids) OR op.opening_sha256 IS DISTINCT FROM s.opening_sha256 OR s.prompt_len>8192 OR s.prompt_len<1",
+     'bad_calibration_or_overlap':"SELECT count(*) FROM cal c LEFT JOIN train_indices q USING(family_id) WHERE q.logical_shard NOT IN(0,1) OR c.train_order IS DISTINCT FROM q.train_order OR q.split!='train' OR q.family_id IS NULL",
+     'missing_train_source_payload':"SELECT count(*) FROM t ANTI JOIN g USING(source_row,user_ordinal,family_id) WHERE t.split='train'",
+     'extra_train_source_payload':"SELECT count(*) FROM g ANTI JOIN t USING(source_row,user_ordinal,family_id)",
+     'incorrect_user_message_bytes':"SELECT count(*) FROM g WHERE split!='train' OR user_text_sha256!=unhex(sha256(user_content)) OR recheck_after_regeneration!=(user_ordinal>0) OR (offline_opening_ids IS NULL)!=(user_ordinal>0)",
+     'parent_and_seed_inconsistent':"SELECT count(*) FROM queue_turns qt JOIN g USING(family_id,user_ordinal) WHERE qt.turn_id!=g.logical_turn_id OR qt.requires_accepted_predecessor!=(qt.user_ordinal>0) OR qt.generation_seed IS NULL OR qt.generation_seed!=g.generation_seed OR qt.dispatch_authorized OR g.dispatch_authorized OR qt.split!='train'",
+     'generation_seed_duplicates':"SELECT count(*)-count(DISTINCT generation_seed) FROM queue_turns",
+     'queue_family_pointing_to_heldout':"SELECT count(*) FROM train_indices x LEFT JOIN all_f f USING(family_id) WHERE f.split IS DISTINCT FROM 'train' OR x.dispatch_authorized",
+     'wrong_shard_admission_or_family_order':"SELECT count(*) FROM g LEFT JOIN admissions a USING(family_id,source_row) WHERE a.admission_order IS DISTINCT FROM g.admission_order OR g.shard_admission_order IS DISTINCT FROM a.shard_admission_order OR g.logical_shard IS DISTINCT FROM a.logical_shard",
+     'source_rows_not_physically_in_admission_order':"SELECT count(*) FROM in_file WHERE (prev_ord IS NULL AND (ord!=0 OR pos!=0)) OR (ord=prev_ord AND pos!=prev_pos+1) OR (ord!=prev_ord AND (ord!=prev_ord+1 OR pos!=0))",
+    }
+    errors={key:d.execute(sql).fetchone()[0] for key,sql in checks.items()}
+    assert not any(errors.values()),errors
+    counts=d.execute("SELECT split,count(*) FROM sel GROUP BY split").fetchall();assert dict(counts)=={'train':4800,'val':600,'test':600}
+    assert d.execute("SELECT count(*),count(DISTINCT family_id),count(DISTINCT train_order),min(train_order),max(train_order) FROM cal").fetchone()==(200,200,200,0,199)
+    assert d.execute("SELECT count(*),count(DISTINCT family_id),count(DISTINCT admission_order),min(admission_order),max(admission_order) FROM admissions").fetchone()==(4800,4800,4800,0,4799)
+    for step,mix in json.loads((batch/'queues/admission/policy.json').read_text())['checkpoints'].items():
+        assert dict(d.execute('SELECT domain,count(*) FROM g WHERE admission_order<? GROUP BY 1',[int(step)]).fetchall())==mix['planned_task_counts']
+    assert dict(d.execute("SELECT opener_domain,count(*) FROM cal GROUP BY 1").fetchall())=={'code':80,'math':60,'stem':40,'chat':20}
+    calpath=str(batch/'data/calibration/first-200.parquet')
+    assert d.execute("SELECT count(DISTINCT family_id),min(train_order),max(train_order),countif(dispatch_authorized),count(DISTINCT split),min(split) FROM read_parquet(?)",[calpath]).fetchone()==(200,0,199,0,1,'train')
+    assert d.execute('SELECT count(*) FROM (SELECT family_id,user_ordinal,generation_seed,user_text_sha256 FROM read_parquet(?) EXCEPT ALL SELECT family_id,user_ordinal,generation_seed,user_text_sha256 FROM g WHERE train_order<200)',[calpath]).fetchone()[0]==0
+    assert d.execute('SELECT count(*) FROM g WHERE train_order<200').fetchone()==d.execute('SELECT count(*) FROM read_parquet(?)',[calpath]).fetchone()
+    assert [x[1] for x in d.execute("SELECT logical_shard,count(*) FROM train_indices GROUP BY 1 ORDER BY 1").fetchall()]==[480]*10
+    for sh,m in d.execute('SELECT logical_shard,map_from_entries(list((opener_domain,n))) FROM (SELECT logical_shard,opener_domain,count(*) n FROM train_indices GROUP BY 1,2) GROUP BY 1').fetchall():
+        assert m=={'code':192,'math':144,'stem':96,'chat':48},m
+    for file,sp,n in ((batch/'data/validation/heldout.parquet','val',600),(batch/'data/sealed-test/heldout.parquet','test',600)):
+        assert d.execute("SELECT min(split),max(split),count(DISTINCT family_id),countif(sha256(user_content)!=lower(hex(user_text_sha256))) FROM read_parquet(?)",[str(file)]).fetchone()==(sp,sp,n,0)
+        diff=d.execute("SELECT count(*) FROM (SELECT family_id,user_ordinal FROM t WHERE split=? EXCEPT SELECT family_id,user_ordinal FROM read_parquet(?))",[sp,str(file)]).fetchone()[0]
+        diff+=d.execute("SELECT count(*) FROM (SELECT family_id,user_ordinal FROM read_parquet(?) EXCEPT SELECT family_id,user_ordinal FROM t WHERE split=?)",[str(file),sp]).fetchone()[0]
+        assert not diff
+    marker=(154822,154824,154826);suffix=(154828,154841);tokens=0
+    cur=d.execute('SELECT opening_ids,opening_ids_sha256 FROM op')
+    while part:=cur.fetchmany(100):
+        for ids,h in part:
+            assert tuple(ids[:3])==marker and tuple(ids[-2:])==suffix and sha256(struct.pack(f'<{len(ids)}i',*ids)).digest()==h
+            tokens+=len(ids)
+    approved={k:str(p.relative_to(batch)) for k,p in files.items() if p.is_relative_to(batch)}
+    receipt={'zero_violation_checks':errors,'all_splits_counts':dict(counts),'tranche_admissions':0,'fresh_training_tokens':0,
+             'calibration':'200 of existing training families, exactly 100 from each of shards 0 and 1; 80/60/40/20 openings.',
+             'token_readback':{'opening_families':6000,'offline_input_tokens':tokens,'digest':'int32 little-endian SHA256 and pinned prefix/suffix compared for all selected rows'},
+             'read_only_source':'User-text hashes, declared contiguous prefix, and split compared with the full structural and family ledgers, independent of filenames.',
+             'batch_files':{k:{'path':n,'sha256':digest(batch/n)} for k,n in approved.items()}}
+    save.parent.mkdir(parents=True,exist_ok=True);save.write_text(json.dumps(receipt,sort_keys=True,indent=2)+'\n')
+    print(len(errors),'zero-violation SQL invariants, exact family/queue quotas, and complete offline token readback passed.')
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    for n in ('root','work','batch','receipt'):p.add_argument(n,type=Path)
+    a=p.parse_args();verify(*(x.resolve() for x in (a.root,a.work,a.batch,a.receipt)))

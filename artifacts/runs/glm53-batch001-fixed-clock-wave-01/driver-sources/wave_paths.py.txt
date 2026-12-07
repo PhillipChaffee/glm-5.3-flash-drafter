@@ -1,0 +1,68 @@
+"""Local identity and immutable receipts for the single operator-approved fixed-clock wave."""
+from contextlib import contextmanager
+from decimal import Decimal as D
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+HERE=Path(__file__).resolve().parent
+REPO=Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+RUNS=REPO/"artifacts/runs";BATCH=REPO/"artifacts/datasets/open-perfectblend/batch-001"
+WAVE=RUNS/"glm53-batch001-fixed-clock-wave-01";TAIL=RUNS/"glm53-batch001-calibration-tail"
+PRICE=RUNS/"glm53-batch001-time-limited-wave-estimate"
+LEDGER=RUNS/"glm53-arm-a-combined-capture/budget.json";INPUTS=WAVE/"inputs";CONTROL=WAVE/"control"
+RUN="batch001-first10m-fixed-clock-wave-v1";NAME="glm53-batch001-first10m-fixed-clock-wave-v1"
+APPROVAL="d19eaf7149615fd571caf88825cc9b1b17d6a94c96e30590bdc3fab0d549f578"
+ESTIMATE="44b297bdcfc14f7bb0c8f3d1c9fb31c4ddcba54a89ec5196d78680ea686364f0"
+INDEPENDENT_PRICE="7cd6d38e79e5e138120f018f8c8fe4dd7c18b450a8957bc0fb9a35cae1b513cb"
+MANIFEST="4014d64148432b965df126c005f921e69c026bf26560205f765f3612b7a4e990"
+REPORT="1b17cf239196a4a3cf532f004a5c65494cf1b8dfd25ce70af8e8699560858b66"
+CAPTURE_RECIPE="129953330b7efd2a875408e468305d30b4fbe9ac1d651878e8590beaae92e886"
+SLOTS=tuple(f"shard-{i:02d}" for i in range(10))
+SDK="/Users/phillipchaffee/.local/share/uv/tools/modal/bin/python"
+CLI="/Users/phillipchaffee/.local/bin/modal";CPU_PY=HERE.parent/"cpu-env/bin/python"
+ASSETS=HERE.parent/"live-driver/assets";METADATA=HERE.parent/"evidence/target-weight-metadata.json"
+CODE=WAVE/"package";WEIGHTS_NAME="glm-serve-weights";WEIGHTS_ID="vo-Ui9FEDKtK5wwSZi6rhqj5V"
+IMAGE="im-fCBjQGbNaxANP6uXkwNCfE";TARGET_REV="46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
+META_SHA="6974f46d7d3640dcf29ea755986e15e6b67cf3abd47fc6ec7a71c7bbc9fbbc17"
+ASSET_NAMES=("chat_template.jinja","tokenizer.json","tokenizer_config.json","generation_config.json","config.json","processor_config.json")
+RATE=4*D(".001386")+8*D(".0000131")+96*D(".00000222")
+STARTUP,CLOSE=120,35
+
+def check(ok,msg):
+    if not ok: raise ValueError(msg)
+def canonical(v):return json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+def read(p):return json.loads(Path(p).read_bytes())
+def digest(p):
+    with Path(p).open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+def publish(p,body,*,replace=False):
+    p=Path(p);p.parent.mkdir(parents=True,exist_ok=True)
+    data=canonical(body)+b"\n"
+    if p.exists():
+        if p.read_bytes()==data:return
+        check(replace,"conflicting immutable evidence: "+str(p))
+    with NamedTemporaryFile(dir=p.parent,prefix=".preparing-",delete=False) as out:
+        temp=Path(out.name)
+        try:
+            out.write(data);out.flush();os.fsync(out.fileno())
+            if replace:os.replace(temp,p)
+            else:os.link(temp,p)
+        finally:temp.unlink(missing_ok=True)
+@contextmanager
+def locked(path):
+    with Path(path).open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);yield
+
+def evidence():
+    e=read(PRICE/"estimate.json");a=read(WAVE/"operator-approval.json")
+    check(digest(WAVE/"operator-approval.json")==APPROVAL and digest(PRICE/"estimate.json")==digest(REPO/"docs/research/first-10m-time-limited-estimate.json")==ESTIMATE and
+          digest(PRICE/"independent-check.json")==INDEPENDENT_PRICE and a["estimate_sha256"]==ESTIMATE and
+          a["run_id"]==RUN and a["volume_name"]==NAME and a["limits"]==e["proposed_hard_limits"] and a["shard_limits"]==e["shards"] and
+          a["scope"]==e["proposed_scope"] and a["scope"]["max_new_gpu_calls"]==10 and a["scope"]["total_h200_at_peak"]==40 and
+          a["new_training_authorized"] is False and a["extra_calibration_retries_authorized"] is False,"wrong operator decision or estimate")
+    check(e["remaining_positions"]==9_486_897 and e["measured"]["unique_positions"]==513_103 and set(e["shards"])==set(SLOTS) and
+          D(a["limits"]["additional_usd_to_approve"])==2522 and D(a["limits"]["proposed_cumulative_cap_usd_at_settlement"])==2658,"unexpected spending authority")
+    return a,e

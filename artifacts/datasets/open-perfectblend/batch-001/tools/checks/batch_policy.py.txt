@@ -1,0 +1,197 @@
+"""CPU reserve policy checks that do not require a target model or peer reviews."""
+
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from frozen_inputs import RELEASE_SHA, STRUCT_SHA, TARGET_SHA, file_sha, read_json, require, sha
+from frozen_inputs import REV
+
+
+DOMAINS = {"code", "math", "stem", "chat"}
+SPLITS = ("train", "val", "test")
+TRAIN_SHARD = ("train_shard", "training_shard", "train_shard_id", "shard_id", "logical_shard", "shard")
+LEN_BAND = ("opening_length_band", "prompt_length_band", "length_band", "prompt_band")
+HASH_KEYS = ("selection_sha256", "selection_key", "rank_sha256", "selection_hash", "family_rank_hash")
+AUTH = ("training_authorized", "generation_authorized", "gpu_authorized", "paid_generation_authorized", "dispatch_authorized", "admitted")
+ELIG_FIELDS = {
+    "instruction": ("instruction", "instruction_language"),
+    "answer": ("answer", "answer_language", "output_language"),
+    "context": ("context", "context_status"),
+    "disposition": ("disposition", "eligibility_disposition", "eligibility"),
+    "reason": ("reason", "eligibility_reason", "decision_reason", "eligibility_evidence_id"),
+}
+
+
+def first(record, names):
+    return next((k for k in names if k in record), None)
+
+
+def hex_digest(value, label):
+    text = bytes(value).hex() if isinstance(value, (bytes, bytearray, memoryview)) else value
+    require(isinstance(text, str) and re.fullmatch(r"[0-9a-f]{64}", text), label)
+    return text
+
+
+def check_authorization(row, split):
+    for name in AUTH:
+        if name in row:
+            require(row[name] is False or row[name] is None, f"{name}: reserve claims an actual authorization/admission")
+    for name in ("counts_toward_training", "use_for_training", "training_candidate"):
+        if name in row and split != "train":
+            require(row[name] is False or row[name] is None, f"{name}: held-out family marked for training")
+
+
+def train_shard(value):
+    if type(value) is int:
+        return value
+    match = re.fullmatch(r"(?:(?:training|train)[_:/-]?)?(?:shard[_:/-]?)?([0-9]+)", str(value).strip().lower())
+    require(match, "training shard is missing or unrecognized")
+    return int(match[1])
+
+
+def held_owner(value, split):
+    if value is None or (type(value) is int and value == -1):
+        return True
+    word = str(value).lower().replace("_", "-").strip()
+    common = {"", "none", "no-train-shard", "held-out", "heldout", "not-applicable"}
+    names = {"val": {"val", "validation", "heldout-val", "heldout-validation", "sealed-validation"},
+             "test": {"test", "final-test", "heldout-test", "sealed", "sealed-test", "sealed-final-test"}}
+    return word in common | names[split]
+
+
+def verify_shard_map(selection, physical=None):
+    """Ten distinct training owners; held-outs may never receive a training owner."""
+    first_row = next(iter(selection.values()))
+    fields = [k for k in TRAIN_SHARD if k in first_row]
+    logical = {}
+    for name in fields:
+        this = {}
+        for n, s in selection.items():
+            if s["split"] == "train":
+                this[n] = train_shard(s[name])
+            else:
+                require(held_owner(s[name], s["split"]), "held-out family assigned to a training shard")
+        require(not logical or logical == this, "conflicting logical training shard fields")
+        logical = this
+    physical = physical or {}
+    require(not (logical and physical) or logical == physical, "physical and logical shard ownership differ")
+    owners = logical or physical
+    if not owners:
+        return {}, {"status": "unproven", "reason": "No declared training shard field or recognized shard manifests."}
+    train_rows = {n for n, s in selection.items() if s["split"] == "train"}
+    require(set(owners) == train_rows, "training shard membership omits train or includes held-out rows")
+    counts = Counter(owners.values())
+    require(set(counts) == set(range(10)) or set(counts) == set(range(1, 11)),
+            "expected exactly ten numbered nonempty train shards")
+    return owners, {"status": "verified", "counts": dict(sorted(counts.items())),
+                    "logical_fields": fields, "physical_membership_read": bool(physical),
+                    "validation_in_training": 0, "final_test_in_training": 0}
+
+
+def audit_decisions(turns):
+    """Only read the final turn disposition, never individual reviewers' files or votes."""
+    first_row = next(iter(turns))
+    fields = {k: first(first_row, options) for k, options in ELIG_FIELDS.items()}
+    validators = {
+        "instruction": lambda v: v == "en", "answer": lambda v: v in ("en", "neutral"),
+        "context": lambda v: v == "present", "disposition": lambda v: v == "eligible",
+        "reason": lambda v: isinstance(v, str) and bool(v.strip()),
+    }
+    for r in turns:
+        for code, name in fields.items():
+            if name:
+                require(validators[code](r[name]), "selected turn does not have admissible final " + code)
+    missing = [k for k, v in fields.items() if not v]
+    compact = all(k in first_row for k in ("case_sha256", "kind", "review_id", "user_text_sha256", "review_resolution"))
+    if compact:
+        case_ids, case_hashes = set(), set()
+        for r in turns:
+            key = (r["kind"], r["review_id"])
+            require(key not in case_ids and r["case_sha256"] not in case_hashes, "duplicate source-bound final case identity")
+            case_ids.add(key)
+            case_hashes.add(r["case_sha256"])
+            require(r["review_resolution"] in {"primary", "independent_agreement", "independent_adjudication"},
+                    "selected held, unknown or unresolved review disposition")
+    return {"status": "verified_source_bound_declared_dispositions" if not missing or compact else "unproven",
+            "missing_final_fields": missing, "checked_fields": {k: v for k, v in fields.items() if v},
+            "compact_case_binding": compact,
+            "scope": "For the compact format, known domain and accepted resolution on a case reconstructed from raw text are a recorded eligible disposition; individual language/context decisions are not exposed. Does not certify semantic correctness or consult peer reviews."}
+
+
+def public_recipe(batch):
+    """Optional machine-readable public recipe. Do not load or execute producer code."""
+    for name in ("selection_recipe.json", "recipe.json", "selection_policy.json"):
+        path = batch / name
+        if path.is_file():
+            raw = read_json(path)
+            require(isinstance(raw, dict), "selection recipe is not an object")
+            return path, raw
+    return None, {}
+
+
+def verify_public_claims(recipe):
+    """Validate published facts, even if the rest of the recipe cannot be replayed."""
+    for key, value in (("seed", 42), ("selection_seed", 42), ("split_seed", 42), ("release_sha256", RELEASE_SHA),
+                       ("family_release_sha256", RELEASE_SHA), ("structural_receipt_sha256", STRUCT_SHA),
+                       ("tokenizer_sha256", TARGET_SHA["tokenizer.json"]), ("template_sha256", TARGET_SHA["chat_template.jinja"]),
+                       ("chat_template_sha256", TARGET_SHA["chat_template.jinja"]),
+                       ("reasoning_effort", "max"), ("clear_thinking", False), ("temperature", 1.0), ("top_p", 0.95)):
+        if key in recipe:
+            actual = recipe[key]
+            require(actual == value and (type(value) is not bool or type(actual) is bool), "unsupported recipe: " + key)
+    check_authorization(recipe, "train")
+    for key in ("generation_recipe", "opening_recipe", "tokenization", "sampling"):
+        if isinstance(recipe.get(key), dict):
+            verify_public_claims(recipe[key])
+
+
+def verify_ranks(selection, recipe):
+    """The batch-001 final order differs from the provisional in-stratum retrieval priority."""
+    template = "batch-001-admit:42:{family_id}"
+    if "rank_hash_template" in recipe:
+        require(recipe["rank_hash_template"] == template, "rank recipe differs from fixed batch-001 policy")
+    hashes = {r["family_id"]: sha(template.format(family_id=r["family_id"]).encode()) for r in selection.values()}
+    require(len(set(hashes.values())) == len(selection), "selection hash collision")
+    ordered = sorted(selection.values(), key=lambda r: (hashes[r["family_id"]], r["family_id"]))
+    for i, r in enumerate(ordered, 1):
+        require(type(r["selection_rank"]) is int and r["selection_rank"] == i,
+                "global selection rank does not reproduce one-based batch-001 admission order")
+        for k in ("admit_sha256", "admission_order_sha256"):
+            if k in r:
+                require(hex_digest(r[k], "invalid rank hash") == hashes[r["family_id"]], "admission-order hash mismatch")
+    return {"recipe_status": "verified_selected_hash_order", "hash_template": template, "rank_uniqueness_scope": "global",
+            "ordered_families": len(ordered), "ordered_family_sha256": sha("".join(r["family_id"]+"\n" for r in ordered).encode()),
+            "scope": "Replays final order. Choice among eligible alternates by stratum and vector swaps is a separate claim."}
+
+
+def check_manifest(batch, used):
+    """Bind any recognized published payload hashes; always return hashes of the actual consumed files."""
+    files = {str(p.relative_to(batch)): {"sha256": file_sha(p), "bytes": p.stat().st_size} for p in sorted(set(used))}
+    checked = []
+    for name in ("release.json", "manifest.json", "selection_manifest.json", "receipt.json"):
+        path = batch / name
+        if not path.is_file():
+            continue
+        doc = read_json(path)
+        if name == "release.json":
+            require(doc.get("structural_receipt_sha256")==STRUCT_SHA and doc.get("family_release_sha256")==RELEASE_SHA and
+                    doc.get("source_blend_revision")==REV and doc.get("fresh_tokens_delivered")==0 and
+                    doc.get("families_by_split")=={"train":4800,"val":600,"test":600},
+                    "sealed reserve release identity, fresh count or split counts differ")
+            require(set(files)<=set(doc.get("payloads",{})), "sealed reserve omits one or more consumed payloads")
+        for key in ("payloads", "files", "output_hashes", "sha256"):
+            entries = doc.get(key, {})
+            if not isinstance(entries, dict):
+                continue
+            for fname in files.keys() & entries.keys():
+                exp = entries[fname]
+                if isinstance(exp, dict):
+                    if "bytes" in exp:
+                        require(exp["bytes"] == files[fname]["bytes"], "published payload size differs: " + fname)
+                    exp = exp.get("sha256")
+                require(exp == files[fname]["sha256"], "published payload hash differs: " + fname)
+                checked.append((name, fname))
+        check_authorization(doc, "train")
+        files[name] = {"sha256": file_sha(path), "bytes": path.stat().st_size}
+    return files, checked

@@ -1,0 +1,63 @@
+"""Reopen the original opening and new successor; certify the two independent generation events."""
+from datetime import UTC,datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+
+r=Path(__file__).resolve().parent
+repo=Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+parent=repo/"artifacts/runs/glm53-arm-a-native-trainer-qualification"
+dst=parent/"successor-01";old=parent/"retry-02";driver=r/"live-driver";data=driver/"control/readback"
+def load(path):return json.loads(path.read_bytes())
+def dig(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+def copied(src,target):
+    if not target.exists():shutil.copyfile(src,target)
+    assert dig(src)==dig(target)
+m,=load(data/"volume-get.json")["committed_markers"];m0,=load(old/"live-readback/volume-get.json")["committed_markers"]
+assert m["turn_id"].endswith(":t1") and m0["turn_id"].endswith(":t0")
+prep=load(old/"held-followup-input.json")
+for base,marker in [(old/"live-readback",m0),(data,m)]:
+    assert dig(base/marker["raw_file"])==marker["raw_sha256"] and dig(base/marker["file"])==marker["sha256"]
+raw=load(data/m["raw_file"]);first=load(old/"live-readback"/m0["raw_file"])
+assert raw["history_proof"]["predecessor_raw_sha256"]==prep["predecessor_raw_sha256"]==m0["raw_sha256"]
+assert raw["history_proof"]["predecessor_tensor_sha256"]==prep["predecessor_tensor_sha256"]==m0["sha256"]
+assert raw["prompt_token_ids"]==prep["prompt_token_ids"]
+assert raw["family_id"]==first["family_id"] and raw["source_row"]==first["source_row"] and raw["user_ordinal"]==1
+assert raw["finish_reason"]=="stop" and raw["generated_ids"][-1]==raw["terminal_label"]
+assert load(data/"teacher-cpu.json")["passed"] and load(data/"seal-readback.json")["scope"]=="real-volume-get"
+live=dst/"live-readback";live.mkdir(exist_ok=True)
+for p in data.iterdir():
+    assert p.is_file() and not p.is_symlink() and p.suffix in (".json",".safetensors")
+    copied(p,live/p.name)
+ctl=dst/"live-control";ctl.mkdir(exist_ok=True)
+for p in (driver/"control").glob("*.json"):copied(p,ctl/p.name)
+env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1","CUDA_VISIBLE_DEVICES":"","PYTHONSAFEPATH":"1",
+     "PYTHONPATH":"/tmp/opencode-scratch/combined-regen-capture/selection-research-16278/native-trainer-qualification/trainer-ed2b95e"}
+py=r/"cpu-env/bin/python"
+for command,receipt in [([py,parent/"tools/live-verify_model_teacher.py.txt",live,r/"frozen-weights",driver,dst/"production-teacher.json"],"production-teacher.json"),
+                        ([py,parent/"tools/live-verify_live_positions.py.txt",live,dst/"position-readback.json"],"position-readback.json")]:
+    if not (dst/receipt).exists():subprocess.run(command,check=True,env=env,cwd=r)
+teacher=load(dst/"production-teacher.json");mask=load(dst/"position-readback.json");t,=teacher["outcomes"];pos,=mask["records"]
+assert teacher["passed"] and pos["all_sampled_history_ids_match"] and pos["first_label_position"]==len(prep["prompt_token_ids"])
+assert pos["complete_generated_positions"]==len(raw["generated_ids"]) and pos["last_label_position"]==pos["first_label_position"]+len(raw["generated_ids"])-1
+assert load(dst/"live-control/worker-result.json")["status"]=="stopped_successor"
+assert len([p for p in live.glob("*-t0*")])==0
+receipt={"qualified":True,"utc":datetime.now(UTC).isoformat(),"run_id":load(data/"result.json")["run_id"],
+         "app":load(ctl/"call.json")["app"],"call":load(ctl/"call.json")["call"],"production_admissions":0,
+         "positions_from_history_counted":0,"prompt_len":len(raw["prompt_token_ids"]),"successor_len":len(raw["generated_ids"]),
+         "feature_rows":pos["feature_rows"],"terminal_label":pos["terminal_label"],"first_label_position":pos["first_label_position"],
+         "last_label_position":pos["last_label_position"],"teacher_exact":t["top1_exact"],"probes":len(t["samples"]),
+         "max_logprob_error":t["max_logprob_error"],"predecessor_tensor_sha256":m0["sha256"],"successor_tensor_sha256":m["sha256"],
+         "frozen_prompt_ids_sha256":hashlib.sha256(struct.pack(f'<{len(raw["prompt_token_ids"])}I',*raw["prompt_token_ids"])).hexdigest(),
+         "native_manifest_sha256":mask["manifest_sha256"],"teacher_receipt_sha256":dig(dst/"production-teacher.json"),
+         "positions_receipt_sha256":dig(dst/"position-readback.json"),"independent_readback_sha256":dig(live/"volume-get.json")}
+f=dst/"successor-qualification.json"
+if not f.exists():f.write_text(json.dumps(receipt,indent=2,sort_keys=True)+"\n")
+else:assert {k:v for k,v in load(f).items() if k!="utc"}=={k:v for k,v in receipt.items() if k!="utc"}
+print(json.dumps(load(f),indent=2,sort_keys=True))

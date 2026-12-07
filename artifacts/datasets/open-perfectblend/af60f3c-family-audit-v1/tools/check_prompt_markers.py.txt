@@ -1,0 +1,31 @@
+"""Find raw user turns containing literal target role or sequence boundary tokens."""
+import argparse,json,re
+from pathlib import Path
+from hashlib import file_digest
+import duckdb
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('version',type=Path);p.add_argument('tokenizer',type=Path);p.add_argument('out',type=Path);a=p.parse_args()
+    v,t,o=[x.resolve() for x in (a.version,a.tokenizer,a.out)]
+    inventory=json.loads((v/'source_manifest.json').read_text());added=json.loads(t.read_text())['added_tokens']
+    names={154820,154822,154824,154825,154826,154827,154828,154829}
+    tokens={e['content']:e['id'] for e in added if e['id'] in names and e['special']};assert len(tokens)==8
+    expr='|'.join(re.escape(k) for k in tokens)
+    d=duckdb.connect(config={'threads':3,'memory_limit':'2GB'});d.execute('CREATE TEMP TABLE offsets(filename VARCHAR,base BIGINT)')
+    d.executemany('INSERT INTO offsets VALUES (?,?)',[(str(v/'source'/Path(s['path']).name),s['first_source_row']) for s in inventory['shards']])
+    d.execute("""CREATE TEMP TABLE matches AS WITH raw AS (SELECT base+file_row_number AS source_row,conversations FROM
+        read_parquet(?,filename=true,file_row_number=true) JOIN offsets USING(filename)),text AS (
+        SELECT source_row,source_message_index,user_ordinal,raw.conversations[source_message_index+1].value AS body
+        FROM raw JOIN read_parquet(?) u USING(source_row))
+        SELECT source_row,user_ordinal,source_message_index,unnest(list_distinct(regexp_extract_all(body,?))) AS marker FROM text""",
+        [str(v/'source/*.parquet'),str(v/'user_turns.parquet'),expr])
+    for k in tokens:
+        assert d.execute("SELECT regexp_extract_all(?,?)",['x '+k+' y',expr]).fetchone()[0]==[k]
+    d.execute("COPY (SELECT * FROM matches ORDER BY source_row,user_ordinal,marker) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)",[str(o/'prompt_markers.parquet')])
+    n=d.execute("SELECT count(DISTINCT source_row),count(DISTINCT (source_row,user_ordinal)) FROM matches").fetchone()
+    stats={'scope':'Case-sensitive literals from the pinned GLM tokenizer in current user input, not synthetic wrappers; hold for prompt-boundary review, never silently rewrite source text.',
+        'markers_to_ids':tokens,'user_turns_scanned':1884616,'source_rows_matched':n[0],'user_turns_matched':n[1],
+        'matches_by_marker':dict(d.execute("SELECT marker,count(*) FROM matches GROUP BY 1 ORDER BY 1").fetchall()),
+        'tokenizer_sha256':file_digest(t.open('rb'),'sha256').hexdigest()}
+    (o/'prompt_marker_receipt.json').write_text(json.dumps(stats,sort_keys=True,indent=2)+'\n');print(json.dumps(stats,sort_keys=True))

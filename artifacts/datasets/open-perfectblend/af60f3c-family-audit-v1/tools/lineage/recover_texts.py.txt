@@ -1,0 +1,82 @@
+"""Recover original parent text and retain its exact byte address in the published file."""
+
+from hashlib import sha256
+from itertools import groupby
+import re
+
+
+LOGIC_HEADER = b"Solve the following problem step-by-step:"
+MATH_HEADER = "Solve the following math problem step-by-step.\n"
+COT_HEADER = MATH_HEADER + "Simplify your answer as much as possible. Present your final answer as \\boxed{Your Answer}.\n"
+
+
+def verified_instruction_span(parent_id, observations):
+    """Return one deterministic original UTF-8 span with exactly the published parent ID."""
+    goal = bytes.fromhex(parent_id)
+    items = [(row, text.encode("utf-8")) for row, text in observations]
+    for row, raw in items:
+        if sha256(raw).digest() == goal:
+            return row, 0, len(raw), raw, "full_instruction"
+    for row, raw in items:
+        for cut in re.finditer(b"\n", raw):
+            start = cut.end()
+            if sha256(raw[start:]).digest() == goal:
+                return row, start, len(raw), raw[start:], "instruction_line_suffix"
+    # Some logic instructions append prior reasoning on the SAME line as the request.
+    # The ID, not a guessed delimiter or a textual heuristic, decides the endpoint.
+    for row, raw in items:
+        for header in re.finditer(re.escape(LOGIC_HEADER), raw):
+            start = header.start()
+            if start and raw[start - 1] != ord("\n"):
+                continue
+            state = sha256()
+            for end in range(start + 1, len(raw) + 1):
+                state.update(raw[end - 1:end])
+                if state.digest() == goal:
+                    return row, start, end, raw[start:end], "instruction_logic_header_span"
+    return None
+
+
+def build_text_evidence(d):
+    d.execute("""CREATE TEMP TABLE text_evidence AS
+        SELECT 'text:'||sha256(original_question) parent_key, original_question parent_text,
+               min(upstream_row)::BIGINT upstream_row, 'original_question'::VARCHAR upstream_field,
+               0::BIGINT utf8_start, octet_length(encode(original_question))::BIGINT utf8_end,
+               'published_original_question'::VARCHAR method
+        FROM mm WHERE original_question IS NOT NULL GROUP BY original_question""")
+    observations = d.execute("""SELECT parent_id, min(upstream_row) upstream_row, instruction
+        FROM ui WHERE regexp_full_match(parent_id,'[0-9a-f]{64}') AND instruction IS NOT NULL
+        GROUP BY parent_id,instruction ORDER BY parent_id,upstream_row""").fetchall()
+    rows = []
+    for parent_id, group in groupby(observations, key=lambda item: item[0]):
+        match = verified_instruction_span(parent_id, [(row, text) for _, row, text in group])
+        if match is None:
+            continue
+        row, start, end, payload, method = match
+        assert sha256(payload).hexdigest() == parent_id and len(payload) == end - start
+        rows.append(("ultrainteract:" + parent_id, payload.decode("utf-8"), row,
+                     "instruction", start, end, method))
+    # UNNEST inserts complete columns without a long per-row sequence of DuckDB transactions.
+    for i in range(0, len(rows), 4096):
+        cols = list(zip(*rows[i:i + 4096], strict=True))
+        d.execute("""INSERT INTO text_evidence SELECT unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),
+            unnest(?::BIGINT[]),unnest(?::VARCHAR[]),unnest(?::BIGINT[]),unnest(?::BIGINT[]),
+            unnest(?::VARCHAR[])""", [list(col) for col in cols])
+    assert d.execute("""SELECT count(*)=count(DISTINCT parent_key)
+        AND bool_and(split_part(parent_key,':',2)=sha256(parent_text)) FROM text_evidence""").fetchone()[0]
+
+
+def build_math_body_evidence(d):
+    """Keep fixed task-wrapper evidence separate from all canonical parent strings and joins."""
+    d.execute("""CREATE TEMP TABLE math_body AS WITH observed AS (
+        SELECT DISTINCT 'ultrainteract:'||parent_id parent_key,task FROM ui WHERE task IN ('Math_CoT','Math_PoT')
+    ), with_header AS (
+        SELECT parent_key,task,parent_text, if(task='Math_CoT', ?, ?) exact_header
+        FROM observed JOIN text_evidence USING (parent_key)
+    ), bodies AS (
+        SELECT parent_key,task,octet_length(encode(exact_header))::BIGINT utf8_start,
+               substr(parent_text,length(exact_header)+1) problem_text
+        FROM with_header WHERE starts_with(parent_text,exact_header)
+    ) SELECT parent_key,task,utf8_start,'text:'||sha256(problem_text) problem_text_key,problem_text
+      FROM bodies WHERE NOT is_placeholder(problem_text) AND NOT has_unsafe_bytes(problem_text)""",
+              [COT_HEADER, MATH_HEADER])

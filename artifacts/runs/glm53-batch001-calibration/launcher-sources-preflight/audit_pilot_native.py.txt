@@ -1,0 +1,55 @@
+"""Count only retained tensors from the native reader, using the independent frozen queue identities."""
+from collections import Counter,defaultdict
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+from glm_flash_drafter.features import CANONICAL_ARMS
+from gpu.modal_workers.native_capture import NativeCaptureReader
+
+def hash_file(path):
+    with path.open("rb") as file:return hashlib.file_digest(file,"sha256").hexdigest()
+
+def audit(identities,capture):
+    checked=json.loads(identities.read_bytes()); queue={t["turn_id"]:t for t in checked["manifest"]}
+    if len(queue)!=246 or len({t["family"] for t in queue.values()})!=200:raise ValueError("not the fixed first 200")
+    manifest=json.loads((capture/"native-capture.json").read_bytes())
+    records={r["record_id"]:r for r in manifest["records"]}
+    turns=Counter();tokens=Counter();shards=Counter();families=Counter();by_family_shard={};shard_bytes=Counter()
+    mask_count=0; stored_rows=0;tensor_bytes=0;lengths=[];multiturn=[];seen=set()
+    reader=NativeCaptureReader(capture,CANONICAL_ARMS["A"])
+    try:
+        if list(reader.iter_split("val")) or list(reader.iter_split("test")):raise ValueError("held-out records in a training manifest")
+        for _,s in reader.iter_split("train"):
+            identity=queue[s.record_id];record=records[s.record_id]
+            if (s.record_id in seen or identity["family"]!=s.family or identity["domain"]!=s.domain or s.split!="train"):raise ValueError("wrong ownership or duplicate turn")
+            seen.add(s.record_id)
+            p,g=record["prompt_len"],record["output_len"]
+            if s.loss_mask!=tuple([0]*p+[1]*g) or s.hidden_states.shape!=(p+g-1,3,4096) or s.token_ids[-1]!=record["terminal_label"]:
+                raise ValueError("incompatible native mask, rows, or terminal label")
+            if identity["ordinal"]==0:
+                import struct
+                prompt=s.token_ids[:p]
+                if hashlib.sha256(struct.pack(f"<{len(prompt)}I",*prompt)).hexdigest()!=identity["opening_ids_sha256"]:raise ValueError("engine prefix differs")
+            else:
+                if any(f"{s.family}:t{i}" not in records for i in range(identity["ordinal"])):raise ValueError("missing accepted predecessor")
+                multiturn.append(s.record_id)
+            byte_count=(capture/record["file"]).stat().st_size
+            tensor_bytes+=byte_count; stored_rows+=p+g-1; lengths.append(p);mask_count+=sum(s.loss_mask);shard=identity["shard"]
+            turns[s.domain]+=1;tokens[s.domain]+=g;families[s.family]+=g;shards[shard]+=g;shard_bytes[shard]+=byte_count
+            by_family_shard[s.family]=shard
+        if seen!=set(records) or mask_count!=sum(tokens.values()):raise ValueError("missing training records")
+    finally:reader.close()
+    if not seen:raise ValueError("no accepted records")
+    return {"native_manifest_sha256":manifest["manifest_sha256"],"native_manifest_file_sha256":hash_file(capture/"native-capture.json"),
+            "independent_frozen_queue_receipt_sha256":hash_file(identities),"retained_positions":mask_count,"retained_replies":len(seen),
+            "retained_feature_rows":stored_rows,"retained_tensor_bytes":tensor_bytes,"accepted_families":len(families),
+            "positions_by_shard":dict(shards),"tensor_bytes_by_shard":dict(shard_bytes),"replies_by_domain":dict(turns),"positions_by_domain":dict(tokens),
+            "native_prompt_lengths_minmax":[min(lengths),max(lengths)],"short_inputs":sum(p<=2048 for p in lengths),
+            "long_inputs":sum(p>2048 for p in lengths),"multi_turn_records":len(multiturn),"full_history_and_heldout_masks_checked":True,
+            "per_family_positions":dict(families),"per_family_logical_shard":by_family_shard}
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser();p.add_argument("frozen_identities",type=Path);p.add_argument("capture_root",type=Path)
+    args=p.parse_args();print(json.dumps(audit(args.frozen_identities,args.capture_root),indent=2,sort_keys=True))

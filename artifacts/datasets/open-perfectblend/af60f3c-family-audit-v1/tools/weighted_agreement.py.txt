@@ -1,0 +1,26 @@
+"""Estimate agreement for the screened training-family sampling frame, not production traffic."""
+import argparse,json
+from collections import Counter
+from pathlib import Path
+import duckdb
+
+def main():
+    p=argparse.ArgumentParser()
+    for k in ("version","families","sample","annotations","out"):p.add_argument(k,type=Path)
+    a=p.parse_args();d=duckdb.connect(config={'threads':2})
+    weights=dict(d.execute("""SELECT m.source,count(DISTINCT m.family_id) FROM read_parquet(?) m JOIN read_parquet(?) f USING(family_id)
+         JOIN read_parquet(?) r USING(source_row) WHERE f.passes_recorded_screens AND f.split='train' AND r.blank_user_turns=0 GROUP BY m.source""",
+         [str(a.families/'family_members.parquet'),str(a.families/'family_splits.parquet'),str(a.version/'source_rows.parquet')]).fetchall())
+    pop=sum(weights.values());by_src={src:Counter() for src in weights}
+    for src,h,t,elig in d.execute('SELECT source,task_hint,domain,disposition FROM read_parquet(?)',[str(a.annotations)]).fetchall():
+        c=by_src[src];c["n"]+=1;c["eligible"]+= (elig=="eligible");c["nonabstain"]+=h!="unknown";c["correct_nonabstain"]+=t==h!="unknown"
+    assert len(weights)==8 and all(c["n"]==50 for c in by_src.values())
+    def weighted(key):
+        return sum(weights[s]/pop*by_src[s][key]/by_src[s]['n'] for s in weights)
+    sizes={s:{"training_family_source_pairs":weights[s],"sample":dict(by_src[s])} for s in weights}
+    output={"frame":"Each screened training (source, family) pair has one unit of weight. Multi-source families may contribute to multiple strata; the selected 400 identities are distinct. These descriptive reweighted estimates do not use production traffic or token shares, and agent labels are not human gold.",
+            "frame_units":pop,"sources":sizes,"weighted_nonabstaining_fraction":weighted('nonabstain'),"weighted_eligible_fraction":weighted('eligible'),
+            "weighted_known_domain_accuracy":weighted('correct_nonabstain')/weighted('nonabstain')}
+    a.out.write_text(json.dumps(output,indent=2,sort_keys=True)+'\n');print('Source-family-weighted descriptive estimate:',round(output['weighted_nonabstaining_fraction'],3),'nonabstaining; corpus token or deployment weights not assumed.')
+
+if __name__=="__main__":main()

@@ -1,0 +1,25 @@
+"""Prepare disagreements for a third reviewer; use only returned, hash-verified primary slices."""
+import argparse,json
+from pathlib import Path
+from hashlib import file_digest
+from check_tsv import read_rows
+
+def sha(p):
+    with p.open('rb') as fp:return file_digest(fp,'sha256').hexdigest()
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('work',type=Path);p.add_argument('cohort',type=Path);a=p.parse_args();w,q=a.work.resolve(),a.cohort.resolve()
+    primary={}
+    for e in json.loads((w/'review/returned.json').read_text()):
+        f=w/e['path'];assert sha(f)==e['sha256']
+        for id,r in read_rows(f).items(): primary[e['kind'],id]=r
+    sec=read_rows(q/'secondary.tsv');mapping=json.loads((q/'case_mapping.json').read_text());dis={}
+    assert sha(q/'secondary.tsv')==json.loads((q/'returned.json').read_text())['sha256']
+    for m in mapping:
+        k=m['kind'],m['primary_id'];id=m['id']
+        if primary[k][0]!=sec[id][0]:
+            dis[id]={'primary':primary[k],'secondary':sec[id],'final_id':id}
+    ds=q/'cohort_disagreements.json';txt=json.dumps(dis,indent=2,sort_keys=True)+'\n'
+    if ds.exists():assert ds.read_text()==txt
+    else:ds.write_text(txt)
+    print(f'{len(dis)} disagreements among {len(mapping)}:',','.join(str(k) for k in dis),'digest:',sha(ds))

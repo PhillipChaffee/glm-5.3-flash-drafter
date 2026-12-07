@@ -1,0 +1,79 @@
+{
+  "build_script_sha256": "cc5d84cd6e2d0b8b9b91f177a586aaa175d55bc1c4032c8796f11ea5902f8646",
+  "catalog_scan": {
+    "blank_old_replies": 42,
+    "blank_user_turns": 16,
+    "distinct_complete_conversations": 1420909,
+    "distinct_exact_openings": 888588,
+    "distinct_exact_request_paths": 890621,
+    "distinct_paths_counted_by_opening": 890621,
+    "multi_user_rows": 215296,
+    "nonalternating_rows": 0,
+    "old_replies": 1822492,
+    "openings_with_multiple_request_paths": 1695,
+    "openings_with_multiple_rows": 189333,
+    "pilot_opening_matched_rows": 2276,
+    "rows_with_blank_user": 16,
+    "source_rows": 1420909,
+    "unique_addresses": 1420909,
+    "user_messages": 1884616,
+    "user_only_rows": 62124
+  },
+  "duckdb": "2.0.1",
+  "files": {
+    "pilot_opening_exclusions.jsonl": {
+      "bytes": 390130,
+      "sha256": "16a43f2d137654bfc54538e2ec598e8f3168d85be125565d07c734239860fd5b"
+    },
+    "schema.json": {
+      "bytes": 1118,
+      "sha256": "e0c1123905c825201faf4baf7b8e053a659b93ed93aa95518bb9f71bac88a32b"
+    },
+    "source/train-00000-of-00006.parquet": {
+      "bytes": 248696008,
+      "sha256": "06d223e493c9e3822c7862ae0705c1a0e4705fd21385276917fc8348e7ce7b0f"
+    },
+    "source/train-00001-of-00006.parquet": {
+      "bytes": 247525250,
+      "sha256": "b596ee25d864caee19f34f9dd26dbddbff08b8b8b7621b12307aca4999eb92ab"
+    },
+    "source/train-00002-of-00006.parquet": {
+      "bytes": 246915862,
+      "sha256": "4f19b5301415821c3668f51c2c9efd4d8273f3bc996a17ebb4ab9a774b366ded"
+    },
+    "source/train-00003-of-00006.parquet": {
+      "bytes": 247511584,
+      "sha256": "bcb8dba3d5404f2a1e3efda56d32455ccb8341ac1c62c71b46910570b2a304cc"
+    },
+    "source/train-00004-of-00006.parquet": {
+      "bytes": 246966726,
+      "sha256": "0bf70a9f4d429bedc055d14055eef7d3c1d015e10f819036089daf9503422d55"
+    },
+    "source/train-00005-of-00006.parquet": {
+      "bytes": 245744891,
+      "sha256": "932bde36acc6887b7c176bad9ffa5b83d1850b2e8735e302613b85976ac9a12d"
+    },
+    "source_manifest.json": {
+      "bytes": 1603,
+      "sha256": "416834ecb824d23f6323ad2fa0d4d9586131ecac0688c7f50b2258a70587b688"
+    },
+    "source_rows.parquet": {
+      "bytes": 140252625,
+      "sha256": "df8692b9918c82406371218ad8eb73f4872d5188585ead81ce166ad798e7cd09"
+    },
+    "user_turns.parquet": {
+      "bytes": 68543800,
+      "sha256": "54e30ebc75f84a643b991b2867bce5cb075d3e80ba10fcb6faf98548a1fc404a"
+    }
+  },
+  "independent_locator_comparison": {
+    "mismatches": 0,
+    "user_messages_compared": 919
+  },
+  "roles": {
+    "gpt": 1822492,
+    "human": 1884616
+  },
+  "schema": "structural-v1",
+  "source_revision": "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+}

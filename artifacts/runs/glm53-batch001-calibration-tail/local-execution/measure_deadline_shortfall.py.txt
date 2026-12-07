@@ -1,0 +1,77 @@
+"""Reconcile a deadline for each original turn, independently of the collector status label."""
+from collections import Counter
+from datetime import datetime,UTC
+from pathlib import Path
+from statistics import median
+import json
+import sys
+
+import tail_host as h
+from tail_limits import PLAN_SHA,SLOTS
+
+
+def measure():
+    down=h.read(h.OUTPUT/"volume-readback.json");old=h.read(h.PREVIOUS/"reader-report/report.json")
+    order={r["turn_id"]:r for r in h.read(h.PREVIOUS/"reader-report/source-order.json")}
+    root=h.OUTPUT/"download";result={};totals=Counter();by_domain=Counter();all_ids=set();unprotected=set()
+    def checked(p):
+        h.check(h.digest(p)==down["objects"][p.relative_to(root).as_posix()]["sha256"],"downloaded evidence changed")
+        return h.read(p)
+    for slot,i in SLOTS.items():
+        shard=f"shard-{i:02d}";queue=h.read(h.RAW_QUEUES/(shard+".json"))["turns"];q={r["family_id"]+":t"+str(r["user_ordinal"]):r for r in queue}
+        ret=checked(root/"leases"/slot/"returned.json");t0=checked(root/"leases"/slot/"started.json")
+        h.check(ret==h.read(h.CTL/slot/(slot+".result.json")) and ret["plan_sha256"]==PLAN_SHA and ret["result"]["status"]=="deadline","foreign or non-deadline return")
+        shr=root/"capture"/shard;inv=shr/"invocations"/ret["result"]["invocation_id"]
+        progress=checked(inv/"progress.json");end=checked(inv/"end.json");h.check(end["durable_end"] and end["status"]=="deadline","missing durable collector deadline")
+        old_ids={t for t in q if order[t]["state"]=="committed"};started0={t for t in q if any("external_id" in a for a in order[t]["attempts"])}
+        new={};cutoffs={};acknowledged=set();enqueue_times=[];first_enqueue=None
+        for f in sorted(shr.glob("turns/*/attempt-*/enqueued.json")):
+            d=f.parent;tid=d.parent.name;t=q[tid];enq=checked(f);intent=checked(d/"intent.json")
+            h.check(tid not in acknowledged|old_ids and enq["intent_sha256"]==h.digest(d/"intent.json") and intent["turn_id"]==tid
+                    and intent["generation_seed"]==t["generation_seed"] and intent["split"]==t["split"]=="train" and
+                    intent["source_row"]==t["source_row"] and intent["domain"]==t["domain"],"invalid source or repeated acknowledgement")
+            acknowledged.add(tid);enqueue_times.append(enq["enqueue_time_ns"])
+            if (d/"cutoff.json").exists():
+                c=checked(d/"cutoff.json")
+                h.check({p.name for p in d.iterdir()}=={"enqueued.json","intent.json","cutoff.json"} and c["reason"]=="deadline" and
+                        c["enqueue_sha256"]==h.digest(f) and intent["prompt_token_ids"]==t["offline_opening_ids"] and t["user_ordinal"]==0,"not a cleanly recorded interrupted opening")
+                eid=enq["external_id"]
+                h.check(progress["outstanding"][eid]==tid,"progress does not belong to the cutoff")
+                children=[k for k,v in q.items() if v["family_id"]==t["family_id"] and v["user_ordinal"]>0]
+                cutoffs[tid]={"domain":t["domain"],"source_row":t["source_row"],"original_state":order[tid]["state"],"later_user_turns":children,
+                              "generation_seed":t["generation_seed"],"original_prompt_len":len(t["offline_opening_ids"]),"enqueue_time_ns":enq["enqueue_time_ns"],
+                              "cutoff_time_ns":c["time_ns"],"last_sample_generated_length":progress["engine"]["decoded_tokens"][eid],
+                              "cutoff_sha256":h.digest(d/"cutoff.json"),"accepted_positions":0}
+            else:
+                marker=checked(d/"accepted.json");fin=checked(d/"final.json");tensor=down["objects"][(d/"connector.safetensors").relative_to(root).as_posix()]
+                h.check(marker["file_sha256"]==fin["file_sha256"]==tensor["sha256"] and marker["enqueued.json"]==h.digest(f) and
+                        fin["finish_reason"]=="stop" and len(fin["output_token_ids"])>0,"wrong acceptance")
+                new[tid]=len(fin["output_token_ids"])
+        h.check(set(new)|set(cutoffs)==acknowledged and all_ids.isdisjoint(new) and set(new).isdisjoint(cutoffs),"bad attempt partition")
+        families={q[t]["family_id"] for t in acknowledged|started0};h.check(len(families)==100,"missing fixed family")
+        all_ids.update(old_ids|set(new));unprotected.update(cutoffs)
+        long_retained=[q[t]["source_row"] for t in new if q[t]["user_ordinal"]==0 and len(q[t]["offline_opening_ids"])>2048]
+        sample=sorted(r["last_sample_generated_length"] for r in cutoffs.values())
+        first_enqueue=min(enqueue_times)/1e9
+        wall=ret["finished"]-ret["started"]
+        h.check(t0["started"]==ret["started"] and ret["result"]["accepted_this_invocation"]==len(new) and ret["result"]["wave_positions"]==sum(new.values()),"worker and independent evidence differ")
+        missing_children=sum(len(x["later_user_turns"]) for x in cutoffs.values())
+        items={"distinct_attempted_families":len(families),"old_replies":len(old_ids),"new_replies":len(new),"new_positions":sum(new.values()),
+               "unique_unfinished_openings":len(cutoffs),"never_started_openings":0,"conditional_descendants_of_cutoffs":missing_children,
+               "originally_interrupted_reissued":sum(order[t]["state"]=="enqueued" for t in acknowledged),
+               "repeated_original_successes":len(old_ids&acknowledged),"accepted_new_followups":sum(q[t]["user_ordinal"]>0 for t in new)}
+        by_domain.update(x["domain"] for x in cutoffs.values());totals.update(items)
+        result[shard]={**items,"cutoffs":cutoffs,"last_sample_generated_lengths":sample,
+              "long_original_openings_now_retained":long_retained,"seconds_to_first_ack":first_enqueue-ret["started"],
+              "worker_seconds":wall,"last_sample_unix":progress["time_ns"]/1e9,"invocation_id":ret["result"]["invocation_id"],
+              "first_ack_unix":first_enqueue}
+    h.check(len(all_ids)==totals["old_replies"]+totals["new_replies"] and all_ids.isdisjoint(unprotected),"repeated credit")
+    verified={**dict(totals),"potential_unique_accepted_replies":len(all_ids),"old_positions":old["counts"]["fresh_positions"],
+              "old_plus_new_positions":old["counts"]["fresh_positions"]+totals["new_positions"],"unretained_openings_by_domain":dict(by_domain)}
+    payload={"status":"source_deadlines_verified","scope":"readback evidence only; not a ten-worker forecast","summary":verified,"shards":result,
+             "cutoff_positions_counted":0,"volume_readback_sha256":h.digest(h.OUTPUT/"volume-readback.json"),"previous_manifest_sha256":old["manifest_sha256"],
+             "provider_stop_sha256":h.digest(h.CTL/"provider-stop.json"),"plan_sha256":PLAN_SHA,"ten_worker_authorized":False}
+    h.put(h.OUTPUT/"deadline-shortfall.json",payload)
+    return payload
+
+if __name__=="__main__":print(json.dumps(measure()["summary"],sort_keys=True))

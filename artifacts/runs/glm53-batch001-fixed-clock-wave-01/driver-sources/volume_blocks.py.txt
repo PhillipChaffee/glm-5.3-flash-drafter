@@ -1,0 +1,122 @@
+"""Resumable block accounting extracted unchanged from the verified 4.30 GB V2 readback."""
+import asyncio
+import hashlib
+import math
+import os
+import sqlite3
+from pathlib import Path
+import aiohttp
+from modal._utils.blob_utils import BLOCK_SIZE
+from modal_proto import api_pb2
+import tail_host as p
+
+work = p.OUTPUT / "readback-journal"
+dest = p.OUTPUT / "download"
+MAX_BLOCK_TRIES = 5
+
+def local_metadata(name):
+    database = sqlite3.connect(work / "block-transfers.sqlite")
+    database.execute("PRAGMA synchronous=FULL")
+    database.execute("CREATE TABLE IF NOT EXISTS transfer(path TEXT, idx INTEGER, attempt INTEGER, max_bytes INTEGER, digest TEXT, PRIMARY KEY(path,idx,attempt))")
+    database.execute("CREATE TABLE IF NOT EXISTS complete_file(path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, digest TEXT NOT NULL)")
+    database.commit()
+    return database
+
+class Downloader:
+    def __init__(self, db, client, http, vid):
+        self.db=db
+        self.client=client
+        self.http=http
+        self.vid=vid
+        self.slots=asyncio.Semaphore(10)
+        self.file_slots=asyncio.Semaphore(6)
+        self.blocks=work/"received-blocks"
+        self.blocks.mkdir(exist_ok=True)
+        self.objects={}
+
+    async def metadata(self,name,size):
+        from grpclib.exceptions import StreamTerminatedError
+        for attempt in range(3):
+            try:
+                result=await asyncio.wait_for(self.client.stub.VolumeGetFile2(api_pb2.VolumeGetFile2Request(volume_id=self.vid,path=name)),40)
+                break
+            except (StreamTerminatedError, ConnectionError, TimeoutError):
+                if attempt==2: raise RuntimeError("provider file metadata unavailable: "+name) from None
+                await asyncio.sleep(attempt+1)
+        p.check((result.size,result.start,result.len)==(size,0,size),"provider file metadata changed")
+        expected=math.ceil(size/BLOCK_SIZE)
+        p.check(len(result.get_urls)==expected or size==0 and len(result.get_urls) in (0,1),"provider block boundaries differ")
+        return list(result.get_urls)
+
+    async def block(self,name,index,url,length):
+        key=hashlib.sha256(name.encode()).hexdigest()+"-"+str(index)
+        saved=self.blocks/key
+        rows=self.db.execute("SELECT attempt,max_bytes,digest FROM transfer WHERE path=? AND idx=? ORDER BY attempt",(name,index)).fetchall()
+        p.check(all(row[1]==length for row in rows),"block identity changed")
+        matches=[r for r in rows if r[2]]
+        if not saved.exists() and len(matches)==1:
+            staged=self.blocks/(key+"-try"+str(matches[0][0]))
+            p.check(staged.is_file() and staged.stat().st_size==length and p.digest(staged)==matches[0][2],"verified block missing")
+            staged.rename(saved)
+        if saved.is_file():
+            p.check(len(matches)==1 and saved.stat().st_size==length and p.digest(saved)==matches[0][2],"unbound local block")
+            return saved
+        p.check(not any(r[2] for r in rows),"previously verified block missing")
+        async with self.slots:
+            for attempt in range(len(rows)+1,MAX_BLOCK_TRIES+1):
+                self.db.execute("INSERT INTO transfer VALUES (?,?,?,?,NULL)",(name,index,attempt,length))
+                self.db.commit()
+                part=self.blocks/(key+"-try"+str(attempt))
+                n=0;sha=hashlib.sha256()
+                try:
+                    async with self.http.get(url,allow_redirects=False) as response:
+                        if response.status in (408,429,500,502,503,504):raise ConnectionError("provider temporary response")
+                        p.check(response.status==200, "non-success response on provider block: "+str(response.status))
+                        if response.content_length is not None:p.check(response.content_length==length,"provider block length changed")
+                        with part.open("xb") as f:
+                            async for chunk in response.content.iter_chunked(256*1024):
+                                n+=len(chunk);p.check(n<=length,"oversized provider block")
+                                f.write(chunk);sha.update(chunk)
+                            if n!=length:raise ConnectionError("short provider block")
+                            f.flush();os.fsync(f.fileno())
+                except (aiohttp.ClientError,ConnectionError,TimeoutError) as err:
+                    if attempt==MAX_BLOCK_TRIES:raise RuntimeError(f"provider block {name}#{index} exhausted its fixed transfer allowance ({type(err).__name__})") from None
+                    await asyncio.sleep(min(attempt,4));continue
+                # The attempt's file and digest survive a later interrupted assembly.
+                self.db.execute("UPDATE transfer SET digest=? WHERE path=? AND idx=? AND attempt=?",(sha.hexdigest(),name,index,attempt));self.db.commit()
+                part.rename(saved)
+                return saved
+        raise RuntimeError("block allowance already exhausted: "+name)
+
+    async def file(self,name,size):
+        async with self.file_slots:
+            out=dest/name
+            out.parent.mkdir(parents=True,exist_ok=True)
+            row=self.db.execute("SELECT bytes,digest FROM complete_file WHERE path=?",(name,)).fetchone()
+            if row:
+                p.check(out.is_file() and out.stat().st_size==row[0]==size and p.digest(out)==row[1],"completed local object changed")
+                self.objects[name]={"bytes":size,"sha256":row[1]}
+                return
+            urls=await self.metadata(name,size)
+            parts=await asyncio.gather(*(self.block(name,i,u,min(BLOCK_SIZE,size-i*BLOCK_SIZE)) for i,u in enumerate(urls)))
+            if out.is_file():
+                # Crash after publication but before the file-complete transaction.
+                expected=hashlib.sha256()
+                for part in parts:
+                    with part.open('rb') as f:
+                        while chunk:=f.read(2**20):expected.update(chunk)
+                p.check(out.stat().st_size==size and p.digest(out)==expected.hexdigest(),"unproven file already present")
+                h=expected.hexdigest()
+            else:
+                sha=hashlib.sha256();count=0
+                temporary=self.blocks/(hashlib.sha256(name.encode()).hexdigest()+".assembling")
+                with temporary.open("wb") as file:
+                    for part in parts:
+                        with part.open("rb") as source:
+                            while chunk:=source.read(2**20):
+                                count+=len(chunk);file.write(chunk);sha.update(chunk)
+                    file.flush();os.fsync(file.fileno())
+                p.check(count==size,"size after assembly differs")
+                h=sha.hexdigest();temporary.rename(out)
+            self.db.execute("INSERT INTO complete_file VALUES (?,?,?)",(name,size,h));self.db.commit()
+            self.objects[name]={"bytes":size,"sha256":h}

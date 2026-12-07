@@ -1,0 +1,60 @@
+"""Price a separate calibration-only decision, without changing the ledger or opening a call."""
+from decimal import Decimal as D, ROUND_CEILING
+from math import ceil
+import json
+
+import tail_host as h
+from tail_limits import RATE, STARTUP_SECONDS, TAIL_SECONDS
+
+
+def ceiling(value):
+    return int(D(value).to_integral_value(rounding=ROUND_CEILING))
+
+
+def plan():
+    r=h.OUTPUT;source=r/"deadline-shortfall.json";p=h.read(source);bill=h.read(r/"combined-finance.json");s=p["summary"]
+    h.check(bill["within_caps"] and not bill["pending"] and s["distinct_attempted_families"]==200 and s["unique_unfinished_openings"]==22,
+            "do not size a retry without the actual dispositions and posted charges")
+    by_shard={};copy_budget=0
+    for shard,rows in p["shards"].items():
+        cuts=rows["cutoffs"];depth=max(len(x["later_user_turns"])+1 for x in cuts.values())
+        root=r/"download/capture"/shard
+        rates=[]
+        for x in cuts.values():
+            enq=x["enqueue_time_ns"]/1e9
+            # The first cohort was already running at full concurrency; exclude shorter-lived refills.
+            if enq-rows["first_ack_unix"]<=15:
+                elapsed=rows["last_sample_unix"]-enq
+                rates.append(x["last_sample_generated_length"]/elapsed)
+        h.check(rates and min(rates)>0,"no independently bound long-lived lanes for a duration scenario")
+        tps=min(rates);warm=rows["seconds_to_first_ack"]
+        longest=warm+32768/tps
+        # All remaining openings fit in the first 16 lanes. Later turns are conditional.
+        seconds=ceil(longest*1.2/1800)*1800
+        possible=len(cuts)+rows["conditional_descendants_of_cutoffs"]
+        gib=min(16,ceil((possible*((40960-1)*(3*4096*2+8)+4096)+32*2**20)/2**30))
+        copy_budget+=gib
+        by_shard[shard]={"openings":len(cuts),"conditional_followups":rows["conditional_descendants_of_cutoffs"],
+                "longest_remaining_chain":depth,"observed_seconds_before_first_ack":round(warm,2),
+                "observed_first_lane_min_decoded_tokens_s":round(tps,4),"first_window_full_length_scenario_seconds":round(longest,2),
+                "remaining_seconds_for_stalls_or_successors_at_that_rate":round(seconds-longest,2),
+                "hard_function_seconds_if_separately_approved":seconds,"new_volume_gib_cap":gib}
+    compute=sum((D(row["hard_function_seconds_if_separately_approved"]+STARTUP_SECONDS+TAIL_SECONDS)*RATE for row in by_shard.values()),D(0))
+    month=copy_budget*D(".09");egress=copy_budget*5*D(".04");bound=compute+month+egress+D(1);requested=ceiling(bound)
+    proposal={"scope":"new calibration only; not a ten-worker forecast","approved":False,"paid_actions":0,
+              "free_policy_decision":"Under a separately approved fixed-clock analysis only: leave every budget cutoff at zero and do not count its unattempted descendants. Existing natural-completion audit remains partial.",
+              "strict_completion_option":{"new_calls_max":2,"concurrent_workers_max":2,"total_lifetime_pilot_calls_if_approved":8,
+                 "h200_per_worker":4,"preserve_verified_prior_replies":s["potential_unique_accepted_replies"],
+                 "strict_scope":"One fresh attempt for each of the 22 documented deadline openings plus only their eligible successors; original IDs, prompts, seeds and separate attempt provenance. No other input.",
+                 "by_shard":by_shard,"compute_usd_ceiling":str(compute),"storage_gib_cap":copy_budget,"30d_retention_usd":str(month),
+                 "get_with_five_attempts_usd":str(egress),"other_usd":1,"worst_additional_usd":str(bound),"requested_reservation_usd":requested,
+                 "minimum_rounded_shared_cap_at_current_liabilities":ceiling(D(bill["shared_liabilities_usd"])+requested),
+                 "minimum_rounded_cumulative_cap_at_current_liabilities":ceiling(D(bill["cumulative_liabilities_usd"])+requested),
+                 "limits":"Early stop on exhaustion or deadline. No guarantee of natural completion. The earlier engine did not retain a resumable KV state. One full 32768-token sample can terminate without usable data."},
+              "old_pilot_usd_cap":108,"old_cumulative_usd_cap":"148.59","all_pilot_paid_usd":bill["combined_published_pilot_usd"],
+              "shared_headroom_at_settlement_usd":bill["shared_headroom_usd"],"cumulative_headroom_at_settlement_usd":bill["cumulative_headroom_usd"],
+              "shortfall_sha256":h.digest(source),"settlement_sha256":h.digest(r/"combined-finance.json"),"ten_worker_authorized":False}
+    h.put(r/"unapproved-residual-options.json",proposal);return proposal
+
+
+if __name__=="__main__":print(json.dumps(plan(),sort_keys=True))

@@ -1,0 +1,39 @@
+import json
+import sys
+from pathlib import Path
+
+def render(root):
+    s=json.loads((root/"summary.json").read_text()); offline=s['offline']; p=s['matched_throughput']; core=s['first_two_rounds']
+    print("# Do usage-weighted streams improve GLM-5.3-Flash drafters?\n")
+    print("This pilot compares a usage-weighted mean of the four completed residual streams with the ordinary mean. Each row compares the same trained architecture and the same target layers.\n")
+    print("## Offline acceptance\n")
+    print("All six checkpoints saw the same 250,001 supervised tokens. Each pair used the same initial projection and shared weights. The evaluation used 5,482 full eight-token anchors in 11 held-out families.\n")
+    print("| Arm | Layers, zero-indexed | Raw `S_tau` | Weighted `S_tau` | Weighted minus raw | Paired 95% interval | First-token survival, raw → weighted |\n| --- | --- | ---: | ---: | ---: | --- | --- |")
+    for a,layers in [('A','42, 43, 44'),('G','41, 42, 43'),('B','8, 17, 26, 35, 44')]:
+        o=offline[a]
+        print(f"| {a} | {layers} | {o['raw']:.6f} | {o['weighted']:.6f} | {o['delta']:+.6f} | [{o['lo']:+.6f}, {o['hi']:+.6f}] | {100*o['raw_first']:.3f}% → {100*o['weighted_first']:.3f}% |")
+    print("\n`S_tau` estimates committed tokens per verification cycle, including the target token. The interval resamples paired prompt families and counts their eligible anchors. The intervals do not correct for testing three arms.\n")
+    print("## Serving throughput\n")
+    print("Each engine served the same 96 prompts on four H200s with vLLM 0.34.0. Each pass tested concurrency 1, 4, 16, and 32 and generated up to 64 tokens per prompt. The two baselines participated in the first two rounds.\n")
+    print("| Arm | Matched rounds | Raw tokens/s | Weighted tokens/s | Pooled change | Per-round change, min to max | Weighted speed vs target, first two rounds |\n| --- | ---: | ---: | ---: | ---: | --- | ---: |")
+    for a in 'AGB':
+        q=p[a]
+        print(f"| {a} | {len(q['rounds'])} | {q['raw']:.2f} | {q['weighted']:.2f} | {100*(q['ratio']-1):+.2f}% | {100*(q['minimum']-1):+.2f}% to {100*(q['maximum']-1):+.2f}% | {core[a+'_weighted']/core['target_only']:.3f}× |")
+    print(f"\nTarget-only reached {core['target_only']:.2f} tokens/s. Native MTP reached {core['native_mtp']:.2f} tokens/s. Each rate counts real output tokens divided by time inside generation, excluding engine startup.\n")
+    print("## Acceptance observed in vLLM\n")
+    print("| Arm | Accepted / proposed, raw | Accepted / proposed, weighted | Accepted per cycle, raw | Accepted per cycle, weighted |\n| --- | --- | --- | --- | --- |")
+    for a in 'AGB':
+        c=[p[a].get(n+'_acceptance') for n in (a,a+'_weighted')]
+        f=lambda v: 'Unavailable' if not v else f"{v['accepted']:,}/{v['proposed']:,} ({100*v['accept_fraction']:.2f}%)"
+        g=lambda v: 'Unavailable' if not v else f"{v['accepted_per_cycle']:.4f}"
+        print(f"| {a} | {f(c[0])} | {f(c[1])} | {g(c[0])} | {g(c[1])} |")
+    print("\n## Output agreement and limits\n")
+    print("The weighted capture passed prefill and decode checks for every selected layer. The three weighted checkpoints also passed the 25 rollback cases each. The timing workload is a separate check.\n")
+    print("| Greedy output comparison | Identical complete token sequences | Total |\n| --- | ---: | ---: |")
+    for k,(same,total) in s['exact_outputs'].items():print(f"| `{k}` | {same:,} | {total:,} |")
+    print(f"\nAll {s['total_requests']:,} timed requests finished with output. Complete-output disagreement limits any claim of identical behavior. The long-context bucket ranged from {min(s['bench_inputs']['long_context_4k_48k']['lengths']):,} to {max(s['bench_inputs']['long_context_4k_48k']['lengths']):,} input tokens.\n")
+    print("The weights came from 11 word tokens and two short prompts. The experiment tests those fixed weights at pilot exposure, not token-dependent weighting or a full-scale training run.\n")
+    print(f"Experiment ID: `{s['budget']['experiment_id']}`. Compute recorded: ${s['budget']['spent_usd']:.2f}. Ledger storage provision at this snapshot: ${s['budget']['estimated_storage_monthly_usd']:.2f} per month. Cap: ${s['budget']['cap_usd']:.2f}.\n")
+    print("Raw timing rows, capture and rollback evidence, training receipts, the machine-readable summary, and the submitted drivers are in `artifacts/runs/glm53-usage-weighted-exp1/` in the experiment worktree.")
+
+if __name__=="__main__":render(Path(sys.argv[1]))

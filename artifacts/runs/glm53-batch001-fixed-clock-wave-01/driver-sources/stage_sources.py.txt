@@ -1,0 +1,61 @@
+"""Join the untouched train rows to their authorized indexes; emit no original assistant replies."""
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+
+import duckdb
+import wave_paths as w
+from gpu.modal_workers.calibration_contract import GENERATION_RECIPE, RELEASE, SOURCE_REVISION
+from gpu.modal_workers.calibration_queue import release_receipt,reviewed_training_turns
+
+
+def stage(review):
+    a,e=w.evidence()
+    receipt=release_receipt(w.BATCH.resolve(strict=True));rev=w.read(review)
+    assert rev["source_revision"]==SOURCE_REVISION
+    held={x["turn_id"]:x for x in rev["holds"]};w.check(len(held)==len(rev["holds"]),"repeated source review")
+    result=w.read(w.REPO/"docs/research/first-200-native-calibration-result.json");assert all(w.digest(w.REPO/k)==h for k,h in result["source_sha256"].items())
+    post=w.TAIL/"postflight-20261205T011957380229Z";r=w.read(post/"readback/report.json")
+    assert w.digest(post/"readback/report.json")==w.REPORT and r["combined_native"]["manifest_sha256"]==w.MANIFEST and r["qualification"]=="partial"
+    raw=reviewed_training_turns(w.BATCH,pilot=False);remaining=[t for t in raw if t.admission_order>=200]
+    assert len(remaining)==5645 and set(held)<={t.turn_id for t in remaining}
+    for t in remaining:
+        if t.turn_id in held:
+            assert (t.source_row,t.user_ordinal)==(held[t.turn_id]["source_row"],held[t.turn_id]["user_ordinal"])
+    covered=set();rows=set();pins={}
+    with TemporaryDirectory(dir=w.WAVE) as tmp:
+        out=Path(tmp)/"inputs";out.mkdir()
+        for i,s in enumerate(w.SLOTS):
+            original=w.PRICE/"pricing-queues"/(s+".json");line=e["shards"][s]
+            index=w.read(original);w.check(w.digest(original)==line["price_index_sha256"] and not index["dispatch_authorized"],"changed priced queue")
+            data=[t for t in remaining if t.logical_shard==i]
+            op=[t for t in data if t.user_ordinal==0];fs=[t.family_id for t in op]
+            assert fs==index["remaining_family_ids_in_admission_order"] and len(fs)==len(set(fs))==line["families_remaining"]
+            assert not covered.intersection(fs) and not set(index["already_attempted_family_ids"]).intersection(fs)
+            assert len(data)==line["remaining_candidate_turns"] and all(t.split=="train" and t.admission_order>=200 for t in data)
+            assert rows.isdisjoint({t.source_row for t in op}) and all(x<y for x,y in zip([t.shard_admission_order for t in op],[t.shard_admission_order for t in op][1:]))
+            covered.update(fs);rows.update(t.source_row for t in op)
+            body={"schema":"batch001-fixed-clock-wave-queue-v1","shard":s,"logical_shard":i,"split":"train","release_sha256":RELEASE,"source_revision":SOURCE_REVISION,
+                 "capture_recipe_sha256":w.CAPTURE_RECIPE,"generation_recipe_sha256":GENERATION_RECIPE,"estimate_sha256":w.ESTIMATE,
+                 "operator_approval_sha256":w.APPROVAL,"prior_manifest_sha256":w.MANIFEST,"prior_positions":line["credit"],"target_positions":1_000_000,
+                 "window_seconds":4800,"shard_byte_limit":line["budgeted_volume_bytes_including_in_progress_writes"],"function_limit_seconds":line["maximum_function_seconds"],
+                 "source_index_sha256":line["price_index_sha256"],"excluded_review_turn_ids":[t.turn_id for t in data if t.turn_id in held],"turns":[asdict(t) for t in data]}
+            path=out/(s+".json");w.publish(path,body)
+            shutil.copyfile(original,out/("index-"+s+".json"))
+            pins[s]={"queue_sha256":w.digest(path),"source_index_sha256":w.digest(original),"eligible_source_families_before_holds":len(fs),
+                     "reviewed_turns":len(data),"held_at_source":len(body["excluded_review_turn_ids"]),"prior_positions":line["credit"],
+                     "target_remaining":line["positions_needed"],"byte_cap":line["budgeted_volume_bytes_including_in_progress_writes"],"function_seconds":line["maximum_function_seconds"]}
+        assert len(rows)==len(covered)==4600 and sum(x["prior_positions"] for x in pins.values())==513103
+        source={"schema":"fixed-clock-ten-train-queues-v1","run_id":w.RUN,"approval_sha256":w.APPROVAL,"estimate_sha256":w.ESTIMATE,"capture_recipe_sha256":w.CAPTURE_RECIPE,
+                "frozen_train_rows":4800,"previously_attempted_rows_excluded":200,"remaining_distinct_source_rows":len(rows),"expected_new_source_rows":3700,
+                "train_turns_before_source_holds":len(remaining),"source_hold_turns":len(held),"scope_review_sha256":w.digest(review),"shards":pins}
+        w.publish(out/"source-manifest.json",source)
+        if w.INPUTS.exists():
+            assert {p.name:w.digest(p) for p in out.iterdir()}=={p.name:w.digest(p) for p in w.INPUTS.iterdir()}
+        else:out.rename(w.INPUTS)
+    print("Staged",len(rows),"distinct remaining OPB training rows;",len(remaining),"candidate user turns;",len(held),"explicit source holds.")
+
+if __name__=="__main__":stage(Path(sys.argv[1]).resolve(strict=True))

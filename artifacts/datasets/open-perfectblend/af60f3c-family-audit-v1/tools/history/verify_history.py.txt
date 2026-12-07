@@ -1,0 +1,153 @@
+"""Read the saved tables independently and compare them with their source inputs."""
+
+from argparse import ArgumentParser
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import duckdb
+from tokenizers import Tokenizer
+
+from history_inputs import CATALOG, HERE, REPO, sha, write_json
+
+
+def readback(repo, rebuild):
+    expected = json.loads((HERE / "coverage.json").read_bytes())
+    receipt = json.loads((HERE / "evidence/serving_result.json").read_bytes())
+    d = duckdb.connect(config={"threads": 1, "temp_directory": str(HERE)})
+    for name, data in expected["tables"].items():
+        f = HERE / name
+        assert data["sha256"] == sha(f)
+        assert data["schema"] == [list(r[:2]) for r in d.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(f)]).fetchall()]
+        stem = f.stem
+        d.read_parquet(str(f)).create_view(stem)
+        assert d.execute(f"SELECT count(*) FROM {stem}").fetchall() == [(data["records"],)]
+
+    requests = d.sql("""SELECT serving_id, bucket, file_row_index, source_row, actual_ids_sha256,
+        token_transform, rendered_input_text, actual_token_count FROM serving_requests ORDER BY bucket,file_row_index""").fetchall()
+    tok = Tokenizer.from_file(str(repo / "reference/glm-5.3-flash/tokenizer.json"))
+    pool = {r["turn_id"]: r for r in map(json.loads, (HERE / "evidence/prompt_pool.jsonl").open())}
+    actual_by_bucket = {}
+    for bucket, report in receipt["inputs"].items():
+        data = (HERE / (bucket + ".jsonl")).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == report["sha256"]
+        actual_by_bucket[bucket] = [json.loads(x) for x in data.splitlines()]
+    seen = set()
+    for key, bucket, index, n, ids_hash, change, text, length in requests:
+        measured = actual_by_bucket[bucket][index]
+        ids = measured["prompt_token_ids"]
+        native = pool[measured["turn_id"]]["prompt_token_ids"]
+        assert measured["family_id"] == f"opb_{n}" and measured["turn_id"] == f"opb_{n}:t0"
+        assert tok.encode(text, add_special_tokens=False).ids == ids and len(ids) == length
+        assert ids_hash == hashlib.sha256(b"".join(struct.pack("<I", i) for i in ids)).hexdigest()
+        if change == "unchanged":
+            assert ids == native
+        else:
+            assert bucket == "long_context_4k_48k" and len(ids) == 4096
+            assert all(t == native[i % len(native)] for i,t in enumerate(ids))
+            assert (len(native) > len(ids)) == (change == "prefix_4096")
+        assert key not in seen
+        seen.add(key)
+    assert len(seen) == sum(map(len, actual_by_bucket.values())) == 96
+
+    catalog = repo / CATALOG
+    d.read_parquet(str(catalog / "source_rows.parquet")).create_view("catalog_rows")
+    d.read_parquet(str(catalog / "user_turns.parquet")).create_view("catalog_turns")
+    d.read_json(str(HERE / "evidence/samples_meta.jsonl"), format="newline_delimited").create_view("cached")
+    d.read_json(str(HERE / "evidence/journal.jsonl"), format="newline_delimited").create_view("journal")
+    d.read_json(str(catalog / "pilot_opening_exclusions.jsonl"), format="newline_delimited").create_view("old")
+    assert d.execute("SELECT count(*) FROM history_rows ANTI JOIN old USING (source_row)").fetchall() == [(0,)]
+    assert d.execute("SELECT count(*) FROM serving_requests ANTI JOIN history_rows USING (source_row)").fetchall() == [(0,)]
+    assert d.execute("""SELECT count(*) FROM serving_prompt_registry u
+        LEFT JOIN catalog_turns t USING(source_row,user_ordinal,source_message_index)
+        WHERE t.source_row IS NULL OR unhex(sha256(u.prompt_text)) != t.user_text_sha256
+            OR u.source_text_sha256 != sha256(u.prompt_text)""").fetchall() == [(0,)]
+    assert d.execute("""SELECT count(*) FROM serving_requests r LEFT JOIN
+        (SELECT serving_id, count(*) n, countif(is_current_user) current_count
+         FROM serving_prompt_registry GROUP BY serving_id) u USING(serving_id)
+        WHERE u.n IS NULL OR u.n != r.source_user_turns OR u.current_count != 1""").fetchall() == [(0,)]
+
+    # Independently look up each exported hash hit at its original physical source position.
+    exact = d.sql("""SELECT m.source_row,m.source_message_index,m.user_ordinal, m.matched_text_sha256,
+            c.source_shard,c.row_in_shard, u.prompt_text,u.visible_user_text,m.match_provenance
+        FROM serving_exact_turn_matches m JOIN catalog_rows c USING(source_row)
+        JOIN serving_prompt_registry u USING(benchmark_id)""").fetchall()
+    raw_by_addr = {}
+    for shard in json.loads((catalog / "source_manifest.json").read_bytes())["shards"]:
+        want = sorted({r[5] for r in exact if r[4] == shard["shard"]})
+        if not want:
+            continue
+        f = catalog / "source" / Path(shard["path"]).name
+        for local, conv in d.execute("""SELECT file_row_number,conversations FROM
+            read_parquet(?,file_row_number=true) WHERE file_row_number IN (SELECT unnest(?))""",
+            [str(f), want]).fetchall():
+            raw_by_addr[shard["shard"],local] = conv
+    for n, i, _, h, shard, local, original, visible, kind in exact:
+        m = raw_by_addr[shard,local][i]
+        assert m["from"] == "human" and m["value"] == (original if kind == "verified_original_user_text" else visible)
+        assert hashlib.sha256(m["value"].encode("utf-8")).hexdigest() == h
+    assert d.execute("""WITH patterns AS (
+            SELECT unhex(sha256(prompt_text)) h FROM serving_prompt_registry UNION
+            SELECT unhex(sha256(visible_user_text)) FROM serving_prompt_registry WHERE visible_user_text != ''),
+        want AS (SELECT source_row,source_message_index,user_ordinal FROM catalog_turns JOIN patterns ON user_text_sha256=h),
+        got AS (SELECT DISTINCT source_row,source_message_index,user_ordinal FROM serving_exact_turn_matches)
+        SELECT (SELECT count(*) FROM (FROM want EXCEPT FROM got)) +
+               (SELECT count(*) FROM (FROM got EXCEPT FROM want))""").fetchall() == [(0,)]
+
+    # Rank only the original accepted-journal population, independently in SQL.
+    d.execute("""CREATE TEMP TABLE original_107 AS WITH ranked AS (
+        SELECT split_part(turn_id, ':', 1) f,
+            row_number() OVER (ORDER BY sha256('42:'||split_part(turn_id, ':', 1))) AS rank
+        FROM journal WHERE finish_reason='stop')
+        SELECT substr(f,5)::BIGINT source_row, CASE WHEN rank<=85 THEN 'train'
+            WHEN rank<=96 THEN 'val' ELSE 'test' END AS historical_split FROM ranked""")
+    assert d.execute("""SELECT count(*) FROM original_107 ANTI JOIN history_splits h
+        ON original_107.source_row = h.source_row AND original_107.historical_split = h.historical_split
+        AND h.priority <= 2""").fetchall() == [(0,)]
+    assert d.execute("""SELECT count(*) FROM cached c ANTI JOIN history_splits h
+        ON substr(c.family,5)::BIGINT = h.source_row AND c.split=h.historical_split AND h.priority=1""").fetchall() == [(0,)]
+    assert d.execute("SELECT list(source_row ORDER BY source_row) FROM history_splits WHERE priority=2").fetchall() == [([880,1221],)]
+    combined = {(int(x[0][4:].split(":")[0]), x[3]) for b in json.loads((HERE / "evidence/raw-a-v3.json").read_bytes())["selection"] for x in b}
+    assert combined == set(d.sql("SELECT source_row,historical_split FROM history_splits WHERE priority=3").fetchall())
+    assert d.sql("SELECT priority,count(*) FROM history_splits GROUP BY priority ORDER BY priority").fetchall() == [(1,105),(2,2),(3,32)]
+    overlaps = d.sql("""SELECT s.historical_split, count(*) FROM history_splits s
+         SEMI JOIN serving_requests r USING(source_row) WHERE s.priority<=2 GROUP BY ALL ORDER BY 1""").fetchall()
+    assert dict(overlaps) == {"train":53,"val":5,"test":3}
+    denied = d.sql("""SELECT historical_scope, historical_scope_split,comparison_split,count(*)
+       FROM pilot_split_disagreements GROUP BY ALL ORDER BY 1,2,3""").fetchall()
+    assert denied == [("accepted_107","test","val",2),("accepted_107","val","train",7),
+                      ("combined_available_464","train","val",7),("combined_available_464","val","test",3)]
+    d.close()
+
+    result = {"verified_tables": {k:v["sha256"] for k,v in expected["tables"].items()},
+              "three_files_sha256_match_serving_receipt": True, "exact_measured_token_array_roundtrips": len(seen),
+              "complete_catalog_hash_hit_reconciliation": True,
+              "raw_source_strings_checked_per_link": len(exact),
+              "source_turns_checked": len({(r[0],r[1]) for r in exact}),
+              "persisted_cache_claims_checked": 105, "all_107_frozen_claims_checked_independently_in_sql": True,
+              "materialized_combined_plan_claims_checked": len(combined),
+              "all_exclusion_rows_in_immutable_list": True, "disagreement_counts": denied}
+    if rebuild:
+        with TemporaryDirectory(prefix=".rebuild-", dir=HERE) as tmp:
+            dest = Path(tmp)
+            subprocess.run([sys.executable,"-B",str(HERE/"build_history.py"),"--repo",str(repo),
+                            "--output",str(dest)], check=True, capture_output=True)
+            compared = sorted([*expected["tables"],"coverage.json"])
+            assert all((HERE/f).read_bytes() == (dest/f).read_bytes() for f in compared)
+            result["byte_identical_offline_rebuild"] = compared
+    write_json(HERE/"readback.json", result)
+    return result
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, default=REPO)
+    parser.add_argument("--rebuild", action="store_true")
+    args = parser.parse_args()
+    if not __debug__:
+        raise RuntimeError("Run without -O.")
+    print(json.dumps(readback(args.repo, args.rebuild), sort_keys=True))

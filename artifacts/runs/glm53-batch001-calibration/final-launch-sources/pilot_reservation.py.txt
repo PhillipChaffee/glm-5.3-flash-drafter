@@ -1,0 +1,69 @@
+"""Reserve only inside an existing authorized ceiling. A plan, model estimate, or fixture cannot increase it."""
+from datetime import datetime,UTC,timedelta
+from decimal import Decimal as D
+import fcntl
+import html
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.request import Request,urlopen
+from pilot_controller import CTL, CLI, LEDGER, RECORD, REPO, RUN, QUEUES,check,read,write_once,digest,code_identity
+from pilot_limits import priced_pilot
+from pilot_prior_costs import prior_volume_exposure,required_headroom
+sys.path.insert(0,str(REPO))
+from glm_flash_drafter.budget import BudgetLedger
+
+def reserve():
+    proof=REPO/"artifacts/runs/glm53-arm-a-native-trainer-qualification/successor-01/successor-qualification.json"
+    check(read(proof)["qualified"],"no qualified successor")
+    admission=RECORD/"pilot-authorization.json";check(not admission.exists() and not CTL.exists(),"pilot already claimed; inspect existing evidence")
+    stage=read(RECORD/"staging.json")
+    check(stage["code_sha256"]==code_identity(),"staged code changed")
+    review=read(RECORD/"independent-dry-review.json")
+    check(review["passed"] and review["code_sha256"]==stage["code_sha256"],"pilot review absent or stale")
+    for i in (0,1):
+        check(stage["queues"][str(i)]==digest(QUEUES/f"shard-{i:02d}.json"),"authenticated queue changed")
+    apps=json.loads(subprocess.check_output([CLI,"app","list","--json"],timeout=25))
+    check(not any(int(a.get("tasks") or 0)>0 or a["description"].startswith(RUN) for a in apps),"active tasks or prior pilot")
+    q=Request("https://modal.com/pricing",headers={"User-Agent":"GLM-first200-preflight"})
+    html0=html.unescape(urlopen(q,timeout=11).read().decode());txt=" ".join(re.sub("<[^>]+>"," ",re.sub(r"(?is)<(script|style)\b.*?</\1>"," ",html0)).split())
+    prices=["H200 SXM $ 0.001386","CPU $ 0.0000131","Memory $ 0.00000222","Volumes $ 0.09","Network Egress $ 0.04"]
+    check(all(x in txt for x in prices),"provider rate changed; reprice before reservation")
+    current=datetime.now(UTC);end=(current+timedelta(days=1)).date().isoformat()
+    prefix=REPO/"artifacts/runs/glm53-arm-a-native-trainer-qualification";historic=LEDGER.parent
+    ids={read(historic/f"raw-a-v{i}-call.json")["app"] for i in (1,2,3)}
+    ids.update(read(prefix/f)["app"] for f in ("live-control/app.json","retry-02/live-control/app.json","successor-01/live-control/app.json"))
+    total_rows=json.loads(subprocess.check_output([CLI,"billing","report","--start","2026-12-02","--end",end,"-r","h","--show-resources","--json"],timeout=30))
+    rows=[x for x in total_rows if x["object_id"] in ids]
+    check({x["object_id"] for x in rows}==ids,"incomplete provider history")
+    lock=(historic/".qualification-budget.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    ledger=BudgetLedger(LEDGER,experiment_id="glm53-arm-a-combined-capture");snapshot=ledger.summary()
+    delta=sum(D(x["cost"]) for x in rows)-D(str(snapshot.spent_usd))
+    check(abs(delta)<D(".00000001"),f"reconcile prior actuals before pilot reservation: delta {delta}")
+    cap=D(priced_pilot()["reservation_usd"]);operator=read(RECORD/"operator-pilot-budget.json");vols=prior_volume_exposure(REPO,total_rows)
+    check(D(priced_pilot()["conservative_bound_usd"])<=cap<=D(str(operator["limit_usd"]))<=108 and operator["ten_worker_approval"] is False and D(str(snapshot.cap_usd))==D(operator["new_cumulative_ceiling_usd"]),"pilot budget ceiling is not approved")
+    intent=RECORD/"reservation.intent.json"
+    bound={"run_id":RUN,"stage":"stage_4","incremental_usd":str(cap),"capture_code":stage["code_sha256"],"queues":stage["queues"],
+           "review_sha256":digest(RECORD/"independent-dry-review.json"),"retention_days":30,"retention_owner":"project experiment owner"}
+    existing=read(LEDGER)["reservations"]
+    if existing:
+        check(set(existing)=={RUN} and intent.is_file() and read(intent)==bound and D(str(existing[RUN]["estimated_usd"]))==cap,"unknown outstanding reservation")
+    available=D(str(snapshot.remaining_usd))+(cap if existing else D(0))
+    needed=required_headroom(cap,vols,snapshot.estimated_storage_monthly_usd)
+    check(available>=needed,f"no pilot reservation available after prior Volume charges: need ${needed}, have ${available:.2f}")
+    if not existing:
+        if intent.is_file():check(read(intent)==bound,"previous pilot reservation intent differs")
+        else:write_once(intent,bound)
+        ledger.reserve_run(RUN,"stage_4",float(cap),experiment_id="glm53-arm-a-combined-capture")
+    record={"scope":"200 training families; shards 0 and 1 only","run_id":RUN,"full_wave_authorized":False,
+            "instruction":"Operator directed completing the fixed two-worker calibration and stopping at step 5 for approval.",
+            "issued_utc":current.isoformat(),"queues":stage["queues"],"code_sha256":stage["code_sha256"],
+            "review_sha256":digest(RECORD/"independent-dry-review.json"),"ledger_sha256":digest(LEDGER),"limits":priced_pilot(),
+            "operator_budget_sha256":digest(RECORD/"operator-pilot-budget.json"),"retention_days":30,"retention_owner":"project experiment owner",
+            "published_pricing_source":q.full_url,"rate_evidence":prices,"scoped_prior_charge_rows":rows,"historical_volume_exposure":vols}
+    write_once(admission,record)
+    print(f"Reserved ${cap} for only the fixed pilot; no full-wave authority.")
+
+if __name__=="__main__":reserve()

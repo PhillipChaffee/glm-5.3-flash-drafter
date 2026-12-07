@@ -1,0 +1,160 @@
+"""Import surviving split declarations and reconcile incompatible candidate lists separately."""
+
+from collections import Counter
+from hashlib import sha256
+import json
+
+from history_inputs import HERE, json_lines
+from history_serving import source_row
+
+
+def sorted_rows(families):
+    return sorted(map(source_row, families))
+
+
+def claims_for_pilots(pool, served, exclusions, historical_splitter):
+    evidence = HERE / "evidence"
+
+    def read(name):
+        return json.loads((evidence / name).read_bytes())
+
+    journal = json_lines(evidence / "journal.jsonl")
+    attempts = {}
+    accepted = {}
+    for rec in journal:
+        f, suffix = rec["turn_id"].split(":")
+        assert suffix == "t0" and f not in attempts and f in pool and rec["attempt_index"] == 0
+        assert rec["prompt_token_ids"] == pool[f]["prompt_token_ids"]
+        assert rec["prompt_len"] == pool[f]["prompt_len"]
+        assert rec["completion_len"] == len(rec["completion_token_ids"])
+        attempts[f] = rec
+        if rec["finish_reason"] == "stop":
+            accepted[f] = rec
+        else:
+            assert rec["finish_reason"] == "length"
+    regen = read("stage1a_regen.json")
+    capture = read("stage1b_tier_a_500k_v2.json")
+    assert len(attempts) == regen["committed_attempts"] == 112
+    assert len(accepted) == regen["accepted_turns"] == capture["captured_samples"] == 107
+    assert sum(r["prompt_len"] + r["completion_len"] for r in accepted.values()) == capture["captured_tokens"]
+    old = historical_splitter(list(accepted), seed=42)
+    audit = read("10m_sampling_audit.json")["pilot"]
+    counts = Counter(old.values())
+    response_tokens = Counter()
+    for f, split in old.items():
+        response_tokens[split] += accepted[f]["completion_len"]
+    assert {s: {"families": count, "tokens": response_tokens[s]} for s, count in counts.items()} == audit["splits"]
+    meta = json_lines(evidence / "samples_meta.jsonl")
+    assert len(meta) == 105
+    cached = {}
+    order = list(accepted)
+    claims = []
+    for idx, rec in enumerate(meta):
+        f, s = rec["family"], rec["split"]
+        assert (idx, f, rec["record_id"], s) == (rec["sample_index"], order[idx], pool[f]["turn_id"], old[f])
+        cached[f] = s
+        claims.append((source_row(f), s, "frozen_cache_sidecar", 1, "samples_meta.jsonl", f"sample_index={idx}"))
+    prep = read("prepare_v1.json")
+    assert prep["ok"] is True
+    assert {**dict(Counter(cached.values())), "positions": sum(
+        accepted[f]["prompt_len"] + accepted[f]["completion_len"] for f in cached)} == prep["counts"]
+    missing = accepted.keys() - cached.keys()
+    assert missing == {"opb_880", "opb_1221"}
+    for f in sorted(missing):
+        assert old[f] == "train"
+        claims.append((source_row(f), old[f], "frozen_stage1_rule_replay", 2,
+                       "journal.jsonl+stage1_capture.py+regeneration.py",
+                       "same 107 accepted IDs and seed as the original capture; sidecar absent"))
+
+    run = [read(f"raw-a-v{i}.json") for i in (1, 2, 3)]
+    batches = run[-1]["selection"]
+    assert all(r["selection"] == batches for r in run) and [len(b) for b in batches] == [16, 16]
+    assert all(r["status"] == "failed" for r in run) and all(not r["batches"] for r in run[:2])
+    assert len(run[-1]["batches"]) == 1
+    timed = run[-1]["batches"][0]
+    assert timed["attempts"] == 16 and timed["accepted"] == timed["responses"] == timed["usable_train_tokens"] == 0
+    assert len(timed["cancelled_at_deadline"]) == 16 and timed["records"] == []
+    cancelled = {r["family_id"]: r["split"] for r in timed["cancelled_at_deadline"]}
+    assert cancelled == {x[0].split(":")[0]: x[3] for x in batches[0]}
+    available = pool.keys() - attempts.keys()
+    assert len(available) == 464
+    provisional = historical_splitter(sorted(available), seed=42)
+    expected = [[], []]
+    for domain, quota in (("code", 6), ("math", 5), ("stem", 3), ("chat", 2)):
+        group = sorted((f for f in available if pool[f]["domain"] == domain),
+                       key=lambda f: sha256(("combined-arm-a-v1:" + pool[f]["turn_id"]).encode()).digest())
+        for i, f in enumerate(group[:2 * quota]):
+            expected[i % 2].append([pool[f]["turn_id"], domain, pool[f]["prompt_len"], provisional[f]])
+    assert expected == batches
+    selected = {}
+    for batch_id, batch in enumerate(batches, 1):
+        for idx, (turn, _, _, split) in enumerate(batch):
+            f = turn.split(":")[0]
+            assert f in available and f not in selected
+            selected[f] = split
+            basis = "enqueued/cancelled" if batch_id == 1 else "plan only"
+            claims.append((source_row(f), split, "recorded_combined_pilot_plan", 3,
+                           "raw-a-v1.json+raw-a-v2.json+raw-a-v3.json",
+                           f"selection[{batch_id-1}][{idx}]; {basis}; no completion retained"))
+    assert len(selected) == 32 and not selected.keys() & accepted.keys()
+    assert meta[7]["record_id"] == "opb_107:t0"
+    assert run[-1]["qualification"]["matched_all_input_token_ids"] and run[-1]["qualification"]["passed"]
+    assert pool["opb_107"]["prompt_len"] == run[-1]["qualification"]["prompt_tokens"]
+
+    cohorts = {
+        "pilot_pool_576": set(pool),
+        "stage1_stop": set(accepted),
+        "stage1_length_cutoff": attempts.keys()-accepted.keys(),
+        "combined_plan_enqueued_cancelled": set(cancelled),
+        "combined_plan_second_batch_only": selected.keys()-cancelled.keys(),
+        "combined_qualification": {"opb_107"},
+    }
+    for reason, ids in cohorts.items():
+        exclusions.update((source_row(f), reason) for f in ids)
+    for f in served & accepted.keys():
+        exclusions.add((source_row(f), f"serving_overlap_historical_{old[f]}"))
+    for f in served & selected.keys():
+        exclusions.add((source_row(f), f"serving_overlap_combined_plan_{selected[f]}"))
+    # The old audit ran this as a failure demonstration. It did not declare a release.
+    hypothetical_pool = historical_splitter(sorted(pool), seed=42)
+    differences = []
+    for scope, full in (("accepted_107", old), ("combined_available_464", provisional)):
+        for f, split in sorted(full.items()):
+            if hypothetical_pool[f] != split:
+                differences.append((source_row(f), scope, split, "audit_counterfactual_all_576",
+                                    hypothetical_pool[f], "excluded; counterfactual is not a prior split"))
+    assert sum(s == "val" and cmp == "train" and k == "accepted_107" for _, k, s, _, cmp, _ in differences) == audit["old_val_into_train_if_resplit_pool"]
+    assert (len(available - selected.keys()), len(attempts.keys() - accepted.keys())) == (432, 5)
+    candidate_context = [(source_row(f), split, f in selected, "driver ranked 464; persisted only the selected 32")
+                         for f, split in provisional.items()]
+    split_map = {**old, **selected}
+    assert len(claims) == len(split_map) == 139
+    coverage = {
+        "historical_stage1": {"attempts": len(attempts), "accepted": len(old), "length_cutoffs": len(attempts)-len(old),
+            "split_counts": dict(counts), "accepted_response_tokens_by_split": dict(response_tokens),
+            "cache_sidecar_rows": len(meta), "cache_sidecar_counts": dict(Counter(cached.values())),
+            "sidecar_absent_but_frozen_train_rows": sorted_rows(missing),
+            "journal_to_pool_exact_token_matches": len(attempts)},
+        "combined": {"in_memory_candidate_population": len(available), "explicitly_declared": len(selected),
+            "selected_counts": dict(Counter(selected.values())), "runs_with_identical_ordered_plans": 3,
+            "attempted_then_cancelled": len(cancelled), "planned_only": len(selected)-len(cancelled),
+            "retained_completions": 0, "unselected_without_recorded_combined_split": len(available)-len(selected),
+            "known_qualification_row": 107, "overlap_with_stage1_attempts": len(attempts.keys() & selected.keys())},
+        "overlap": {"serving_in_stage1_accepted": dict(Counter(old[f] for f in served & accepted.keys())),
+            "serving_in_stage1_cutoffs": sorted_rows((served & attempts.keys()) - accepted.keys()),
+            "serving_in_combined_plan": sorted_rows(served & selected.keys()),
+            "serving_outside_stage1_attempts": len(served - attempts.keys()),
+            "serving_without_any_recorded_assignment": len(served - split_map.keys())},
+        "split_authority": {"recorded_or_recovered_rows": len(claims),
+            "incompatible_persisted_splits_same_source_row": 0,
+            "pilot_rows_without_recorded_split": len(pool)-len(claims),
+            "counterfactual_full_pool_disagreements": dict(Counter(x[1] for x in differences)),
+            "counterfactual_disagreement_source_rows": {
+                f"{scope}:{s}_to_{alt}": sorted(n for n,k,v,_,w,_ in differences if (k,v,w) == (scope,s,alt))
+                for scope,s,alt in sorted({(x[1],x[2],x[4]) for x in differences})},
+            "all_576_vs_explicit_combined_32_disagreements": sum(hypothetical_pool[f] != s for f,s in selected.items()),
+            "policy": "Keep actual Stage 1 assignments; retain the combined plan below them. Do not make an assignment from a serving bucket, the unselected driver candidates, or the whole-pool counterfactual. Exclude all pilot rows. Quarantine joins with incompatible stored assignments."},
+        "cohort_source_rows": {k: sorted_rows(v) for k,v in cohorts.items() if k != "pilot_pool_576"},
+        "serving_source_rows_already_in_576": sorted_rows(served),
+    }
+    return claims, candidate_context, differences, coverage

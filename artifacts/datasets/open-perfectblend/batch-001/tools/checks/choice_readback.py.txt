@@ -1,0 +1,101 @@
+"""Replay the batch-001 family choice from published final dispositions and candidate opening lengths."""
+
+from collections import Counter, defaultdict
+
+from frozen_inputs import query_dicts, require, sha
+
+
+ORDER = ("code","math","stem","chat")
+SHARES = (.4,.3,.2,.1)
+
+
+def deviation(v):
+    n=sum(v)
+    return sum((v[i]/n - SHARES[i])**2 for i in range(4))
+
+
+def pick(candidates, quotas):
+    """Independent selected-ID oracle. Within-stratum swaps preserve the fixed opening quotas."""
+    cells=defaultdict(list)
+    for r in candidates:
+        cells[r["cell"]].append(r)
+    priority={r["family_id"]:sha(("batch-001-selection:42:"+r["family_id"]).encode()) for r in candidates}
+    score={};by_dom=defaultdict(list)
+    for key,families in cells.items():
+        dom=key[0]
+        fams=sorted((r["family_id"] for r in families),key=priority.__getitem__)
+        for i,fid in enumerate(fams,1):
+            score[fid]=i/len(fams)**.66
+            by_dom[dom].append(fid)
+    chosen=set()
+    for dom,quota in zip(ORDER,quotas,strict=True):
+        require(len(by_dom[dom])>=quota,"not enough eligible candidates for "+dom)
+        chosen.update(sorted(by_dom[dom],key=lambda fid:(score[fid],priority[fid]))[:quota])
+    v=tuple(sum(r["v"][j] for r in candidates if r["family_id"] in chosen) for j in range(4))
+    initial=sum(v)
+    swaps=0
+    while swaps<500 and any(abs(v[i]/sum(v)-SHARES[i])>.0025 for i in range(4)):
+        best=None
+        for records in cells.values():
+            by_vec=defaultdict(lambda:[[],[]])
+            for r in records:
+                fid=r["family_id"]
+                by_vec[r["v"]][int(fid not in chosen)].append(fid)
+            outgoing={v:max(inside,key=score.__getitem__) for v,(inside,_) in by_vec.items() if inside}
+            incoming={v:min(outside,key=score.__getitem__) for v,(_,outside) in by_vec.items() if outside}
+            for old,rm in outgoing.items():
+                for new,add in incoming.items():
+                    if old==new:continue
+                    proposal=tuple(x-a+b for x,a,b in zip(v,old,new,strict=True))
+                    if not .9*initial<=sum(proposal)<=1.1*initial:continue
+                    error=deviation(proposal)
+                    if not error<deviation(v)-1e-14:continue
+                    key=(error,score[add]-score[rm],priority[add],priority[rm])
+                    if best is None or key<best[0]:best=(key,rm,add,proposal)
+        if best is None:break
+        _,rm,add,v=best
+        chosen.difference_update([rm])
+        chosen.add(add)
+        swaps+=1
+    return chosen,swaps
+
+
+def replay_choice(d, batch, selected, final_metadata):
+    inventory=batch/"candidate_dispositions.parquet"
+    if not inventory.is_file() or final_metadata["status"]!="verified_final_dispositions":
+        return {"status":"unproven","reason":"Final candidate dispositions and bound final turn codes are needed."}
+    # Never project reviewer IDs, primary/secondary votes, topics, answers, or raw review packets.
+    rows=query_dicts(d,"""
+        SELECT c.family_id,c.source_row,c.split,c.domain AS opener,c.prompt_len,c.first_hold,c.disposition,
+               m.source,s.split AS canonical_split,s.passes_recorded_screens,m.path_representative,r.user_turns,
+               f.user_ordinal,f.domain
+        FROM read_parquet(?) c
+        LEFT JOIN members m USING(family_id,source_row) LEFT JOIN splits s USING(family_id)
+        LEFT JOIN rowidx r USING(source_row) LEFT JOIN read_parquet(?) f USING(family_id,source_row)
+        ORDER BY c.family_id,f.user_ordinal
+    """,[str(inventory),final_metadata["file"]])
+    paths=defaultdict(list)
+    for r in rows:paths[r["family_id"]].append(r)
+    candidates=defaultdict(list)
+    for fid,rs in paths.items():
+        r=rs[0];domains=[x["domain"] for x in rs]
+        require([x["user_ordinal"] for x in rs]==list(range(r["user_turns"])) and
+                r["opener"]==domains[0], "incomplete or wrong final opener among candidate alternatives")
+        require(r["passes_recorded_screens"] is True and r["split"]==r["canonical_split"] and
+                r["source_row"]==r["path_representative"],"held family, alias or split change among alternates")
+        stop=domains.index(None) if None in domains else len(domains)
+        require(r["first_hold"]==(stop if stop<len(domains) else None),"candidate inventory has a different first hold")
+        require(type(r["prompt_len"]) is int and r["prompt_len"]>0,"invalid candidate opening length")
+        if stop==0 or r["prompt_len"]>8192:continue
+        counts=Counter(domains[:stop])
+        require(set(counts)<=set(ORDER),"unexpected eligible task code")
+        candidates[r["split"]].append({"family_id":fid,"cell":(r["opener"],r["source"],r["prompt_len"]>2048,r["user_turns"]>1),
+                                       "v":tuple(counts[k] for k in ORDER)})
+    result={}
+    for split,quotas in (("train",(1920,1440,960,480)),("val",(240,180,120,60)),("test",(240,180,120,60))):
+        ids,swaps=pick(candidates[split],quotas)
+        actual={r["family_id"] for r in selected.values() if r["split"]==split}
+        require(ids==actual,"chosen family set does not replay from published final eligible alternatives: "+split)
+        result[split]={"eligible_openers":len(candidates[split]),"exchanges":swaps,"selected":len(ids)}
+    return {"status":"verified_choice_from_published_candidate_bank","splits":result,"candidate_families":len(paths),
+            "scope":"Final family choice replayed from the published candidate inventory, final domains/holds and recorded candidate opening lengths. All selected opening lengths are independently rendered. This is not a semantic audit of unselected alternatives or a full re-extraction of the initial retrieval bank."}

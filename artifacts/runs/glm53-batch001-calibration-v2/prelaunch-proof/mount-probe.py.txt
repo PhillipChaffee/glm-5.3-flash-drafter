@@ -1,0 +1,36 @@
+"""One bounded CPU-only verification of the deployed read-only target, with no model initialization."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import resource
+import sys
+import time
+
+def main(expected):
+    import modal
+    from gpu.modal_workers.calibration_engine import _verify_weights
+    started=time.time(); root=Path("/weights/weights/target"); assets=Path("/root/target-assets")
+    original=root/"chat_template.jinja"
+    names=("chat_template.jinja","tokenizer.json","tokenizer_config.json","config.json","generation_config.json","processor_config.json","model.safetensors.index.json")
+    def hash_file(p):
+        with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+    routes={}
+    for name in names:
+        path=root/name;real=path.resolve(strict=True);st=real.stat()
+        routes[name]={"resolved":str(real),"under_resolved_target":real.is_relative_to(root.resolve(strict=True)),
+                      "hardlink_count":st.st_nlink,"leaf_is_symlink":path.is_symlink(),"sha256":hash_file(path),"size":st.st_size}
+    source=Path(sys.modules[_verify_weights.__module__].__file__)
+    assert hash_file(source)==expected["engine_source_sha256"]
+    proof={"source_commit":expected["commit"],"source_sha256":hash_file(source),"target_volume":expected["weights_volume_id"],
+           "call":modal.current_function_call_id(),"input":modal.current_input_id(),"started_unix":started,
+           "read_only_vfs":bool(os.statvfs(root).f_flag & os.ST_RDONLY),"routes":routes,"python":sys.version,
+           "previous_check_would_refuse":original.resolve(strict=True)!=original or original.stat().st_nlink!=1,
+           "gpu_requested":False,"no_model_implementation_imported":"vllm" not in sys.modules,"no_torch_imported":"torch" not in sys.modules}
+    try:
+        _verify_weights(root,assets)
+        proof.update(verified_target=True,weight_shards_verified=62)
+    except Exception as e:
+        proof.update(verified_target=False,error=f"{type(e).__name__}: {e}")
+    proof.update(finished_unix=time.time(),resource_usage_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024)
+    return proof

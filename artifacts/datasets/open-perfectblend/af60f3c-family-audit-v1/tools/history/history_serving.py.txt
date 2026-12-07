@@ -1,0 +1,223 @@
+"""Join measured input IDs to immutable conversations and extract public user messages."""
+
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import struct
+
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+from tokenizers import Tokenizer
+
+from history_inputs import BUCKETS, HERE, REV, json_lines
+
+
+def source_row(family):
+    match = re.fullmatch(r"opb_(0|[1-9][0-9]*)", family)
+    if match is None:
+        raise ValueError(f"Invalid historical family ID: {family!r}")
+    return int(match[1])
+
+
+def token_digest(ids):
+    return sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
+
+
+def text_digest(text):
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def read_conversations(db, catalog, source_rows):
+    manifest = json.loads((catalog / "source_manifest.json").read_bytes())
+    assert manifest["revision"] == REV
+    conversations = {}
+    for shard in manifest["shards"]:
+        base = shard["first_source_row"]
+        indices = sorted(row - base for row in source_rows if base <= row < base + shard["rows"])
+        if not indices:
+            continue
+        raw = catalog / "source" / Path(shard["path"]).name
+        records = db.execute("""
+            SELECT file_row_number, source, conversations FROM read_parquet(?, file_row_number=true)
+            WHERE file_row_number IN (SELECT unnest(?))
+        """, [str(raw), indices]).fetchall()
+        for local, source, messages in records:
+            conversations[base + local] = (source, messages)
+    assert set(conversations) == set(source_rows)
+    return conversations
+
+
+def check_pilot_exclusions(db, catalog, pool):
+    """Check the old row list, its IDs, and the catalog's independent source addresses."""
+    old = json_lines(catalog / "pilot_opening_exclusions.jsonl")
+    old_by_row = {r["source_row"]: r for r in old}
+    assert len(old_by_row) == len(old) == 2276 and {r["pilot_id"] for r in old} == set(pool)
+    indexed = db.execute("""
+        SELECT source_row, source, lower(hex(opening_sha256))
+        FROM read_parquet(?) WHERE pilot_opening_match ORDER BY source_row
+    """, [str(catalog / "source_rows.parquet")]).fetchall()
+    assert indexed == sorted((r["source_row"], r["source"], r["opening_sha256"]) for r in old)
+    assert len(set(x[2] for x in indexed)) == len(pool) == 576
+    conversations = read_conversations(db, catalog, set(old_by_row))
+    for n, (source, conv) in conversations.items():
+        entry = old_by_row[n]
+        assert source == entry["source"] and conv[0]["from"] == "human"
+        opening = json.dumps(conv[:1], separators=(",", ":"), ensure_ascii=False)
+        assert text_digest(opening) == entry["opening_sha256"]
+        representative = source_row(entry["pilot_id"])
+        assert conv[0] == conversations[representative][1][0]
+    for family, row in pool.items():
+        n = source_row(family)
+        assert old_by_row[n]["pilot_id"] == family and old_by_row[n]["source"] == row["source"]
+    return old_by_row, conversations
+
+
+def render_pool(repo, pool, conversations):
+    ref = repo / "reference/glm-5.3-flash"
+    tokenizer = Tokenizer.from_file(str(ref / "tokenizer.json"))
+    template = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+    ).from_string((ref / "chat_template.jinja").read_text())
+
+    def render(messages, generation):
+        return template.render(messages=messages, tools=[], reasoning_effort="max",
+                               clear_thinking=False, add_generation_prompt=generation)
+
+    verified = {}
+    for f, r in pool.items():
+        n = source_row(f)
+        assert r["turn_id"] == f"{f}:t0" and r["prompt_len"] == len(r["prompt_token_ids"])
+        _, conversation = conversations[n]
+        messages, addresses = [], []
+        for address, m in enumerate(conversation):
+            role = {"human": "user", "gpt": "assistant"}[m["from"]]
+            clean = m["value"].strip()
+            if clean:
+                messages.append({"role": role, "content": clean})
+                addresses.append(address)
+        while messages and messages[-1]["role"] != "user":
+            messages.pop()
+            addresses.pop()
+        assert messages
+        rendered = render(messages, True)
+        assert tokenizer.encode(rendered, add_special_tokens=False).ids == r["prompt_token_ids"], f
+        assert tokenizer.decode(r["prompt_token_ids"], skip_special_tokens=False) == rendered, f
+        users = []
+        for i, m in enumerate(messages):
+            if m["role"] != "user":
+                continue
+            end_text = render(messages[:i+1], False)
+            assert rendered.startswith(end_text) and end_text.endswith(m["content"])
+            end = len(end_text)
+            addr = addresses[i]
+            ordinal = sum(x["from"] == "human" for x in conversation[:addr])
+            users.append((ordinal, addr, conversation[addr]["value"], end - len(m["content"]), end))
+        verified[f] = (rendered, users)
+    return tokenizer, verified
+
+
+def expected_bucket(bucket, pool_records):
+    if bucket == "code":
+        return [r for r in pool_records if r["domain"] == "code"][:32]
+    if bucket == "chat":
+        return [r for r in pool_records if r["domain"] in {"chat", "math", "stem"}][:32]
+    assert bucket == "long_context_4k_48k"
+    result = [r for r in pool_records if len(r["prompt_token_ids"]) >= 4096]
+    for r in sorted(pool_records, key=lambda r: len(r["prompt_token_ids"]), reverse=True):
+        if len(result) == 32:
+            break
+        ids = r["prompt_token_ids"]
+        variant = (ids * ((4096 + len(ids) - 1) // len(ids)))[:4096]
+        result.append({**r, "prompt_token_ids": variant})
+    return result
+
+
+def serving_registry(repo, pool, conversations, rows):
+    receipt = json.loads((HERE / "evidence/serving_result.json").read_bytes())
+    assert receipt["run_id"] == "arm_a_followup_20261201_gpu_v1" and receipt["status"] == "complete"
+    assert set(receipt["inputs"]) == set(BUCKETS)
+    assert all(r["prompt_count"] == len(r["output_digests"]) == 32 for r in receipt["rows"])
+    tokenizer, verified = render_pool(repo, pool, conversations)
+    requests, registry = [], []
+    bucket_counts, families = {}, set()
+    for bucket, digest in BUCKETS.items():
+        actual = json_lines(HERE / f"{bucket}.jsonl")
+        lengths = [len(r["prompt_token_ids"]) for r in actual]
+        assert receipt["inputs"][bucket] == {"sha256": digest, "count": len(actual),
+                                            "min_len": min(lengths), "max_len": max(lengths)}
+        assert actual == expected_bucket(bucket, list(pool.values())), bucket
+        transforms = Counter()
+        for position, rec in enumerate(actual):
+            f = rec["family_id"]
+            n = source_row(f)
+            rows.add((n, f"serving_{bucket}"))
+            families.add(f)
+            ids = rec["prompt_token_ids"]
+            pool_ids = pool[f]["prompt_token_ids"]
+            pool_text, users = verified[f]
+            actual_text = tokenizer.decode(ids, skip_special_tokens=False)
+            assert tokenizer.encode(actual_text, add_special_tokens=False).ids == ids
+            if ids == pool_ids:
+                transform = "unchanged"
+                assert actual_text == pool_text
+            elif len(pool_ids) > len(ids):
+                transform = "prefix_4096"
+                assert len(ids) == 4096 and pool_ids[:4096] == ids and pool_text.startswith(actual_text)
+            else:
+                transform = "repeat_then_prefix_4096"
+                assert len(ids) == 4096 and len(pool_ids) < 4096 and actual_text.startswith(pool_text)
+                assert all(x == pool_ids[i % len(pool_ids)] for i, x in enumerate(ids))
+            transforms[transform] += 1
+            serving_id = f"historical_serving:arm-a-20261201:{bucket}:{position:02d}:{f}"
+            requests.append((serving_id, n, rec["turn_id"], bucket, position, transform,
+                             len(ids), rec["prompt_len"], token_digest(ids), token_digest(pool_ids),
+                             len(users), actual_text))
+            for user_idx, (ordinal, addr, source_text, start, end) in enumerate(users):
+                # Addresses refer to the first occurrence of the historical template in a repeated input.
+                fragment = actual_text[start:min(end, len(pool_text))]
+                clean = source_text.strip()
+                assert clean.startswith(fragment)
+                if clean != fragment:
+                    assert transform == "prefix_4096"
+                    provenance = "source_original_for_truncated_user_segment"
+                elif clean != source_text:
+                    provenance = "source_original_before_outer_whitespace_trim"
+                else:
+                    provenance = "exact_user_text_in_served_input"
+                benchmark_id = f"{serving_id}:user{ordinal}"
+                registry.append((benchmark_id, source_text, serving_id, n, ordinal, addr,
+                                 user_idx == len(users)-1, provenance, fragment, text_digest(source_text)))
+        bucket_counts[bucket] = {"entries": len(actual), "original_rows": len({r["family_id"] for r in actual}),
+                                 "transforms": dict(transforms), "min_tokens": min(lengths), "max_tokens": max(lengths)}
+    assert len(requests) == 96 and len(families) == 89
+    return requests, registry, families, bucket_counts
+
+
+def match_exact_user_turns(db, catalog, registry, rows):
+    """Verify each catalog hash hit against the actual source string, including follow-ups."""
+    terms = set()
+    for benchmark, raw, *_, visible, _sha in registry:
+        terms.add((benchmark, raw, "verified_original_user_text"))
+        if visible and visible != raw:
+            terms.add((benchmark, visible, "actual_first_copy_user_fragment"))
+    by_hash = {}
+    for name, body, kind in sorted(terms):
+        by_hash.setdefault(text_digest(body), []).append((name, body, kind))
+    hits = db.execute("""
+        SELECT source_row, user_ordinal, source_message_index, lower(hex(user_text_sha256))
+        FROM read_parquet(?) WHERE user_text_sha256 IN (SELECT unhex(unnest(?)))
+        ORDER BY source_row, user_ordinal
+    """, [str(catalog / "user_turns.parquet"), sorted(by_hash)]).fetchall()
+    source_rows = {n for n, *_ in hits}
+    originals = read_conversations(db, catalog, source_rows)
+    exact = set()
+    for n, ordinal, addr, sha in hits:
+        messages = originals[n][1]
+        assert messages[addr]["from"] == "human" and sum(m["from"] == "human" for m in messages[:addr]) == ordinal
+        for name, body, kind in by_hash[sha]:
+            assert messages[addr]["value"] == body
+            exact.add((n, addr, ordinal, name, kind, sha))
+        rows.add((n, "serving_exact_public_user_text"))
+    assert {r[3] for r in registry} <= source_rows
+    return exact, source_rows

@@ -1,0 +1,65 @@
+"""Independently query the sealed family/split and annotation payloads, never source collection or generation."""
+from pathlib import Path
+import argparse
+import hashlib,json
+import duckdb
+
+
+def audit(version,family_dir,history_input,sample_dir=None,review_dir=None):
+    d=duckdb.connect(config={"threads":3,"memory_limit":"2GB"})
+    for prefix,name,path in (("m","members",family_dir/"family_members.parquet"),("f","families",family_dir/"family_splits.parquet"),
+        ("x","exclusions",family_dir/"exclusions.parquet"),("e","edges",family_dir/"parent_opening_links.parquet"),("h","history",family_dir/"frozen_claims.parquet"),
+        ("s","source",version/"source_rows.parquet")):
+        assert path.is_file(),str(path);d.execute(f"CREATE TEMP TABLE {prefix} AS SELECT * FROM read_parquet(?)",[str(path)])
+    d.execute("""CREATE TEMP TABLE source_claims AS SELECT DISTINCT m.family_id,h.historical_split,h.source_row FROM read_parquet(?) h
+        JOIN m USING(source_row)""",[str(history_input)])
+    d.execute("""CREATE TEMP TABLE expected_history AS SELECT family_id,count(DISTINCT historical_split) AS n,
+        min(historical_split) AS original FROM source_claims GROUP BY family_id""")
+    d.execute("""CREATE TEMP TABLE substantive_turns AS SELECT user_text_sha256,m.family_id,f.split,f.passes_recorded_screens
+        FROM read_parquet(?) u JOIN m USING(source_row) JOIN f USING(family_id) WHERE u.user_chars>=40""",
+        [str(version/'user_turns.parquet')])
+    checks={
+        "missing_source_rows":"SELECT count(*) FROM s ANTI JOIN m USING(source_row)",
+        "extra_source_rows":"SELECT count(*) FROM m ANTI JOIN s USING(source_row)",
+        "duplicate_members":"SELECT count(*) FROM (SELECT source_row FROM m GROUP BY 1 HAVING count(*)!=1)",
+        "incoherent_family_coverage":"SELECT count(*) FROM (SELECT COALESCE(f.family_id,n.family_id) FROM f FULL OUTER JOIN (SELECT family_id,count(*) AS members,count(DISTINCT opening_sha256) AS opens FROM m GROUP BY 1)n USING(family_id) WHERE f.source_rows IS DISTINCT FROM n.members OR f.opening_count IS DISTINCT FROM n.opens)",
+        "opening_in_two_families":"SELECT count(*) FROM (SELECT opening_sha256 FROM m GROUP BY 1 HAVING count(DISTINCT family_id)>1)",
+        "path_in_two_families":"SELECT count(*) FROM (SELECT source_request_path_sha256 FROM m GROUP BY 1 HAVING count(DISTINCT family_id)>1)",
+        "confirmed_parent_in_two_families":"SELECT count(*) FROM (SELECT parent_key FROM (SELECT DISTINCT family_id,opening_sha256 FROM m)mf JOIN e USING(opening_sha256) GROUP BY 1 HAVING count(DISTINCT family_id)>1)",
+        "excluded_but_passes":"SELECT count(*) FROM x JOIN f USING(family_id) WHERE f.passes_recorded_screens",
+        "held_without_reason":"SELECT count(*) FROM f ANTI JOIN x USING(family_id) WHERE NOT passes_recorded_screens",
+        "history_evidence_lost":"SELECT count(*) FROM source_claims ANTI JOIN h USING(family_id,historical_split,source_row)",
+        "history_evidence_invented":"SELECT count(*) FROM h ANTI JOIN source_claims USING(family_id,historical_split,source_row)",
+        "previous_assignment_moved":"SELECT count(*) FROM expected_history e JOIN f USING(family_id) WHERE (e.n=1 AND (f.split IS DISTINCT FROM e.original OR f.split_origin!='historical')) OR (e.n>1 AND (f.split IS NOT NULL OR f.passes_recorded_screens OR f.split_origin!='conflict'))",
+        "historical_origin_invented":"SELECT count(*) FROM f ANTI JOIN expected_history USING(family_id) WHERE split_origin!='hash-v1'",
+        "exact_substantive_repeat_between_available_families":"SELECT count(*) FROM (SELECT user_text_sha256 FROM substantive_turns WHERE passes_recorded_screens GROUP BY 1 HAVING count(DISTINCT family_id)>1)",
+        "exact_substantive_repeat_across_available_splits":"SELECT count(*) FROM (SELECT user_text_sha256 FROM substantive_turns WHERE passes_recorded_screens GROUP BY 1 HAVING count(DISTINCT split)>1)",
+        "historical_prompt_missed":"SELECT count(*) FROM s JOIN m USING(source_row) JOIN f USING(family_id) WHERE s.pilot_opening_match AND f.passes_recorded_screens",
+        "invalid_split":"SELECT count(*) FROM f WHERE (split IS NULL AND split_origin!='conflict') OR (split IS NOT NULL AND split NOT IN ('train','val','test'))",
+        "not_one_exact_path_rep":"SELECT count(*) FROM (SELECT source_request_path_sha256 FROM m GROUP BY 1 HAVING countif(source_row=path_representative)!=1)",
+    }
+    if sample_dir:
+        d.execute("CREATE TEMP TABLE a AS SELECT * FROM read_parquet(?)",[str(sample_dir/"audit_sample.parquet")])
+        checks.update({
+            "audit_leak":"SELECT count(*) FROM a LEFT JOIN f USING(family_id) WHERE f.family_id IS NULL OR NOT f.passes_recorded_screens OR f.split!='train'",
+            "audit_overlap":"SELECT count(*) FROM (SELECT family_id FROM a GROUP BY 1 HAVING count(*)!=1)",
+            "incorrect_source_sizes":"SELECT count(*) FROM (SELECT source FROM a GROUP BY 1 HAVING count(*)!=50)",
+            "audit_wrong_address":"SELECT count(*) FROM a LEFT JOIN m USING(source_row) WHERE m.family_id IS DISTINCT FROM a.family_id OR m.source IS DISTINCT FROM a.source"
+        })
+        assert d.execute("SELECT count(*),count(DISTINCT source),count(DISTINCT case_id) FROM a").fetchone()==(400,8,400)
+    if review_dir:
+        d.execute("CREATE TEMP TABLE z AS SELECT * FROM read_parquet(?)",[str(review_dir/"turn_annotations.parquet")])
+        checks.update({"missing_annotations":"SELECT count(*) FROM a ANTI JOIN z ON (a.case_id=z.id AND a.family_id=z.family_id AND a.source_row=z.source_row AND a.user_ordinal=z.user_ordinal)",
+                       "false_eligibility":"SELECT count(*) FROM z WHERE disposition='eligible' AND (instruction!='en' OR answer NOT IN ('en','neutral') OR context!='present' OR domain='unknown')"})
+        assert d.execute("SELECT count(*),count(DISTINCT id) FROM z").fetchone()==(400,400)
+    results={k:d.execute(sql).fetchone()[0] for k,sql in checks.items()}
+    assert all(n==0 for n in results.values()),results
+    return results
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument('version',type=Path);p.add_argument('family_dir',type=Path);p.add_argument('--history-input',required=True,type=Path);p.add_argument('--sample-dir',type=Path);p.add_argument('--review-dir',type=Path);p.add_argument('--receipt',type=Path)
+    a=p.parse_args();results=audit(a.version,a.family_dir,a.history_input,a.sample_dir,a.review_dir)
+    if a.receipt:a.receipt.write_text(json.dumps({"zero_count_checks":results},indent=2,sort_keys=True)+'\n')
+    print("Readback passed:",len(results),"independent zero-violation checks.")

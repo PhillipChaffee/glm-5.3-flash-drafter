@@ -1,0 +1,31 @@
+{
+  "run_id": "arm_a_followup_20261201_export_v1",
+  "source": "/experiment/checkpoints/A",
+  "output": "/experiment/vllm_drafters/A",
+  "verified_tensors": 62,
+  "model_sha256": "143dbd113c12d32812aaff6623ff4e3675ab2baa054e1cf082c403f278c360d4",
+  "image_id": "im-fCBjQGbNaxANP6uXkwNCfE",
+  "written_bytes": 2440423185,
+  "elapsed_seconds": 26.370869392,
+  "target_layer_ids": [
+    42,
+    43,
+    44
+  ],
+  "checkpoint": {
+    "arm_name": "A",
+    "data_cursor_hash": "9ad3e4a187acb0fc463279d448db167fa76360ef644743fc2766bb8c8d1fc85e",
+    "feature_slot_ids": [
+      "M43",
+      "M44",
+      "M45"
+    ],
+    "pre_fc_slot_norm": "none",
+    "rng_state_hash": "bf10af1a23c44cfce1f09719aec70c5afdad0b0174f75ae1f67353f28c652472",
+    "step": 1956,
+    "teacher_norm_frozen": true,
+    "tokens_seen": 250001
+  },
+  "storage_gib": 2.2728212038055062,
+  "estimated_cpu_ram_usd": 0.00325522011774848
+}

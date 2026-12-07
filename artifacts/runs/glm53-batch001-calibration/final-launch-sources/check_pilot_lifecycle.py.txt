@@ -1,0 +1,127 @@
+"""Run the host's phase/stop/resume/readback sequence with real-format offline collector artifacts."""
+from contextlib import ExitStack,nullcontext
+from importlib import metadata
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+from uuid import UUID
+import pilot_controller as p
+
+fixture=Path(__file__).resolve().parent/"new-schema-fixture/capture"
+queues=Path("/tmp/opencode-scratch/combined-regen-capture/collector-69640/queues")
+accepted,=fixture.glob("shard-00/turns/5de3a*:t0/attempt-0001/accepted.json")
+intent=p.read(accepted.parent/"intent.json")
+inv=fixture/"shard-00/invocations"/intent["invocation_id"]
+first=p.read(inv/"end.json")
+phase_files=[fixture/"shard-00/owner.json",inv/"start.json",inv/"end.json",*(path for path in accepted.parent.iterdir() if path.is_file())]
+capture_id=UUID(first["capture_id"])
+recipe=first["capture_recipe_sha256"]
+def exercise(mode):
+    with tempfile.TemporaryDirectory(dir=p.HERE) as tmp,ExitStack() as stack:
+        root=Path(tmp);record=root/"work";record.mkdir();ctl=record/"control"
+        funded={"queues":{str(i):p.digest(queues/f"shard-{i:02d}.json") for i in (0,1)},"code_sha256":"offline-only"}
+        p.write_once(record/"pilot-authorization.json",funded);p.write_once(record/"staging.json",{"native_recipe_sha256":recipe})
+        remote=root/"volume";remote.mkdir()
+        tickets=[];busy=False
+        class Uploader:
+            def put_file(self,stream,name):
+                path=remote/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(stream.read())
+        class Volume:
+            object_id="vol-mock"
+            def listdir(self,folder,recursive=False):
+                node=remote/folder.strip("/")
+                paths=node.rglob("*") if recursive else node.iterdir()
+                return [NS(path=str(f.relative_to(remote)),type=NS(name="FILE"),size=f.stat().st_size) for f in paths if f.is_file()]
+            def read_file(self,n):
+                with (remote/n).open("rb") as f:
+                    while x:=f.read(2**20):yield x
+            def batch_upload(self,force=False):assert force is False;return nullcontext(Uploader())
+        vol=Volume()
+        class Img:
+            def add_local_dir(self,*a,**kw):return self
+            def add_local_file(self,*a,**kw):return self
+        class App:
+            def __init__(self,name,**kw):self.app_id="app-"+name
+            def run(self,**kw):return nullcontext()
+            def function(self,**bounds):
+                assert bounds["retries"]==0 and bounds["max_containers"]<=2
+                def wrap(fn):
+                    def spawn(t):
+                        tickets.append(t)
+                        output={"status":"complete","observed_committed_turns":2,"accepted_this_invocation":1}
+                        if t["slot"]=="shard0-prove-recovery":
+                            output=first
+                            if mode!="empty":
+                                for src in phase_files:
+                                    dest=remote/"capture"/src.relative_to(fixture);dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(src,dest)
+                        call="mock-"+t["slot"];res={k:t[k] for k in p.BINDING}
+                        res.update(call_id=call,input_id="mock-input",result=output)
+                        if mode=="stale":res["lease_id"]="another"
+                        return NS(object_id=call,get=lambda **kw:res,cancel=lambda **kw:None)
+                    return NS(spawn=spawn)
+                return wrap
+        modal=NS(App=App,Image=NS(from_id=lambda i:Img()))
+        stack.enter_context(patch.dict(sys.modules,{"modal":modal}))
+        for k,v in (("CTL",ctl),("RECORD",record),("QUEUES",queues)):
+            stack.enter_context(patch.object(p,k,v))
+        stack.enter_context(patch.object(p,"authorized",return_value=funded))
+        stack.enter_context(patch.object(p,"open_volumes",return_value=(vol,NS(read_only=lambda:None))))
+        stack.enter_context(patch.object(p,"version",return_value="1.5.3"))
+        stack.enter_context(patch.object(p.uuid,"uuid4",return_value=capture_id))
+        def fixture_oracle(path,env):
+            mark=p.read(path/"proof.json")
+            assert p.digest(path/"sample/first.safetensors")==mark["tensor_sha256"]
+            p.write_once(path/"independent-first-reader.json",{"passed":True,"turn_id":mark["turn_id"],"capture_id":mark["capture_id"],"call":mark["call"],"tensor_sha256":mark["tensor_sha256"],"fixture":True})
+        stack.enter_context(patch.object(p,"run_first_oracle",fixture_oracle))
+        def stopped():
+            if mode=="busy":raise ValueError("not all preceding pilot writers stopped")
+            return {p.read(f)["app"]:{"state":"stopped","tasks":"0"} for f in ctl.glob("*/app.json")}
+        stack.enter_context(patch.object(p,"provider_stopped",stopped))
+        if mode=="stale":
+            try:p.submit()
+            except ValueError as e:assert "identity" in str(e)
+            else:raise AssertionError("stale foreign result passed")
+            assert len(tickets)==1
+            return
+        p.submit()
+        assert len(tickets)==1
+        try:p.download()
+        except FileNotFoundError:pass
+        else:raise AssertionError("premature download passed")
+        if mode=="wrong-root":
+            (remote/"capture/calibration-run.json").write_bytes(b'{"capture_id":"bad"}')
+        if mode=="busy" or mode=="empty" or mode=="wrong-root":
+            try:p.resume()
+            except ValueError as e:assert "stopped" in str(e) or "unique acceptance" in str(e) or "UUID" in str(e)
+            else:raise AssertionError("resume passed an unverified first phase")
+            assert len(tickets)==1
+            return
+        if mode=="race":
+            before=len(tickets)
+            with p.transition():
+                for action in (p.resume,p.close_partial,p.download):
+                    try: action()
+                    except BlockingIOError:pass
+                    else:raise AssertionError("concurrent state mutation permitted")
+            p.close_partial();p.download()
+            try:p.resume()
+            except ValueError as e:assert "terminal" in str(e)
+            else:raise AssertionError("resumed a stopped and downloaded pilot")
+            assert len(tickets)==before==1
+            return
+        p.resume();assert [t["slot"] for t in tickets]==["shard0-prove-recovery","shard0-resume","shard1-collect"]
+        p.download();g=p.read(record/"volume-readback.json");m=p.read(ctl/"before-resume-list.json")
+        assert g["capture_id"]==str(capture_id) and g["objects"][m["tensor_path"]]["sha256"]==m["tensor_sha256"]
+        assert g["objects"][m["marker_path"]]["sha256"]==p.digest(accepted)
+
+for case in ("stale","busy","empty","wrong-root","race","valid"):exercise(case)
+print(json.dumps({"scope":"simulation of complete host lifecycle using original collector-format snapshot; zero cloud calls",
+                  "refused_stale_input":True,"refused_overlapping_apps":True,"refused_early_download":True,
+                  "refused_empty_recovery_checkpoint":True,"unchanged_tensor_and_marker_after_recovery":True,
+                  "refused_changed_root_before_resume":True,"resume_stop_get_mutually_exclusive":True,
+                  "actual_remote_calls":0}))

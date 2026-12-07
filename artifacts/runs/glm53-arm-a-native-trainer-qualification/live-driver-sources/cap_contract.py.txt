@@ -1,0 +1,184 @@
+"""Frozen inputs, native record invariants and limits for one qualification allocation."""
+import hashlib
+import json
+import math
+import os
+import struct
+from decimal import Decimal as D
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+BATCH = REPO / "artifacts/datasets/open-perfectblend/batch-001"
+HIST = REPO / "artifacts/runs/glm53-arm-a-combined-capture"
+FAMILY = "dc69ebcfbf9ab59df602c2fba2863742fda4c1717af2416ce3e5f0d396c5020a"
+RUN = "batch001-row1067826-qualification-v1"
+VOLUME = "glm53-batch001-native-turn-qualification"
+EXPERIMENT = "glm53-arm-a-combined-capture"
+IMAGE = "im-fCBjQGbNaxANP6uXkwNCfE"
+WEIGHTS_VOLUME = "glm-serve-weights"
+WEIGHTS_ID = "vo-Ui9FEDKtK5wwSZi6rhqj5V"
+TARGET = Path("/weights/weights/target")
+MODEL_REV = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
+SOURCE_REV = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+GEN_DIGEST = "8dc00b1713341ba0ef190802cd6952614a5249c675ec59614a873326f40f16d0"
+STAGE_DIGEST = "6d5976352e3f26b0e482d79b8e45061a108302d74c6edb7550bf6b4207b40925"
+WEIGHT_EVIDENCE = "6974f46d7d3640dcf29ea755986e15e6b67cf3abd47fc6ec7a71c7bbc9fbbc17"
+RELEASE = "349584e4184a6ce7c1cb4e05dcdfb7263678466550ff9feb7bf0a6060f210c7d"
+HISTORICAL_BILL = "110e4ea95369661c91db2718bcd2af5f253cd870a8135c6c228489739936d799"
+ASSETS = {
+    "chat_template.jinja": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+    "tokenizer.json": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+    "tokenizer_config.json": "98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc",
+    "generation_config.json": "230c30609ecbbb9e6583bedde8e7bdda0c6eb8fe5fad0eaeb3d1b293d751cb4f",
+    "config.json": "bb8f01c42cb92a52ca72e65afb4d5bd8d11aef083cd210e8de25dfb904f23e9f",
+    "processor_config.json": "aae38374c94b08cc9b0547c6e64f05b951bd9735cea571c6988f5ed552bed3ed",
+}
+INDEX_DIGEST = "3c3f40366a53c3fd7974b4eab7881a365a98c2a4329150befebab99fe7c18b05"
+MOUNT_TEMPLATE = "0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5"
+EOS = (154820, 154827, 154829)
+CONTEXT, BATCH_TOKENS, MAX_OUT = 40960, 16384, 32768
+MAX_PROMPT = CONTEXT - MAX_OUT
+MAX_JSON = 2**20
+MAX_FILE = (CONTEXT - 1) * (3 * 4096 * 2 + 8) + 4096
+MAX_TOTAL = 2 * 2**30
+LIMIT, STARTUP, TAIL = 1410, 120, 35
+WRITE_WINDOW, MIN_FIRST, MIN_NEXT = 95, 180, 450
+HARD_CAP, CUMULATIVE_CAP = D("10.75"), D("28.39")
+RATE = 4 * D(".001386") + 8 * D(".0000131") + 96 * D(".00000222")
+COMPUTE_BOUND = (LIMIT + STARTUP + TAIL) * RATE
+EXPECTED_SPENT = D("17.63555124")
+WORKER_FILES = ("cap_contract.py", "cap_history.py", "cap_worker.py")
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def ids_digest(ids):
+    return sha(struct.pack(f"<{len(ids)}I", *ids))
+
+
+def loads(data):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "duplicate JSON key")
+        return obj
+    def invalid(value):
+        raise ValueError("non-finite JSON value: " + value)
+    return json.loads(data, object_pairs_hook=unique, parse_constant=invalid)
+
+
+def json_file(path):
+    require(0 < path.stat().st_size <= MAX_JSON, f"unbounded or empty JSON: {path.name}")
+    return loads(path.read_bytes())
+
+
+def put_json(path, obj):
+    data = canonical(obj) + b"\n"
+    require(len(data) <= MAX_JSON, "JSON exceeds byte limit")
+    with path.open("xb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    return sha(data)
+
+
+def turn_stem(i):
+    require(type(i) is int and i in (0, 1), "only the opening and first follow-up are permitted")
+    return f"{FAMILY}-t{i}"
+
+
+def check_ids(ids, limit):
+    require(isinstance(ids, list) and 0 < len(ids) <= limit, "unexpected ID array length")
+    require(all(type(i) is int and 0 <= i < 154880 for i in ids), "invalid engine token ID")
+
+
+def check_stop(ids, finish, reason):
+    check_ids(ids, MAX_OUT)
+    require(finish == "stop" and ids[-1] in EOS and not set(EOS).intersection(ids[:-1]),
+            "a natural, terminal-only target stop is required")
+    require((reason is None and ids[-1] == EOS[0]) or (type(reason) is int and reason == ids[-1]),
+            "stop reason and final engine ID disagree")
+
+
+def offsets(n):
+    return sorted({0, n - 1, *(i * (n - 1) // 7 for i in range(1, 7))})
+
+
+def check_probes(probes, p, generated):
+    base = set(offsets(len(generated)))
+    observed = []
+    for entry in probes:
+        k = entry["output_offset"]
+        require(type(k) is int and 0 <= k < len(generated) and entry["row"] == p - 1 + k,
+                "teacher probe row does not precede its label")
+        observed.append(k)
+        top = entry["top"]
+        chosen = entry["chosen"]
+        require(len(top) == 2 and [x["rank"] for x in top] == [1, 2] and top[0]["id"] != top[1]["id"],
+                "two distinct ranked raw predictions required")
+        require(chosen["id"] == generated[k] and type(chosen["rank"]) is int and chosen["rank"] > 0,
+                "sampled probe label/rank differs")
+        for x in [chosen, *top]:
+            require(type(x["id"]) is int and 0 <= x["id"] < 154880 and
+                    type(x["logprob"]) in (float, int) and math.isfinite(x["logprob"]) and x["logprob"] <= 1e-5,
+                    "expected finite raw log probability")
+        require(top[0]["logprob"] >= top[1]["logprob"] and chosen["logprob"] <= top[0]["logprob"] + 1e-6,
+                "native probabilities disagree with ranks")
+        if chosen["rank"] <= 2:
+            require(top[chosen["rank"] - 1] == chosen, "sampled top-k entry differs")
+    require(observed == sorted(set(observed)) and base <= set(observed) and len(observed) <= len(base) + 1,
+            "missing, duplicate or excess native probes")
+
+
+def generation_seed(i):
+    key = ["opb-turn-seed-v1", 42, SOURCE_REV, GEN_DIGEST, FAMILY, i]
+    return int.from_bytes(hashlib.sha256(canonical(key)).digest()[:8], "big") & ((1 << 63) - 1)
+
+
+def engine_kwargs(spool, assets):
+    return dict(model=str(TARGET), tokenizer=str(assets), chat_template=str(Path(assets) / "chat_template.jinja"),
+                tensor_parallel_size=4, dtype="auto",
+                max_model_len=CONTEXT, max_num_batched_tokens=BATCH_TOKENS, max_num_seqs=16,
+                enforce_eager=True, enable_chunked_prefill=True, enable_prefix_caching=False,
+                gpu_memory_utilization=.92, logprobs_mode="raw_logprobs", max_logprobs=2,
+                kernel_config={"enable_jit_warmup": False, "enable_flashinfer_autotune": False},
+                speculative_config={"method": "extract_hidden_states", "num_speculative_tokens": 1,
+                                    "draft_model_config": {"hf_config": {"eagle_aux_hidden_state_layer_ids": [43, 44, 45]}}},
+                kv_transfer_config={"kv_connector": "ExampleHiddenStatesConnector", "kv_role": "kv_producer",
+                                    "kv_connector_extra_config": {"shared_storage_path": str(spool),
+                                    "use_synchronization_lock": True, "num_writer_threads": 4}})
+
+
+def capture_recipe(stage):
+    return {"id": RUN, "stage_sha256": sha(canonical(stage)), "generation_recipe_sha256": GEN_DIGEST,
+            "image": IMAGE, "vllm": "0.34.0", "engine": engine_kwargs("<private spool>", "<pinned assets>"),
+            "driver_sources": {f: digest(HERE / f) for f in WORKER_FILES},
+            "source_revision": SOURCE_REV, "target_revision": MODEL_REV, "weights_volume_id": WEIGHTS_ID,
+            "assets": ASSETS, "native_logprobs": 2, "include_output_tokens": True, "n": 1,
+            "stop_token_ids": list(EOS), "temperature": 1.0, "top_p": .95, "top_k": 0,
+            "max_output_tokens": MAX_OUT, "generation_seeds": [generation_seed(i) for i in (0, 1)],
+            "output_kind": "FINAL_ONLY", "detokenize": False, "one_request_at_a_time": True,
+            "boundaries": [43, 44, 45], "decoder_indices": [42, 43, 44], "teacher_slot": "M45",
+            "scope": "selected calibration member; diagnostic only; no production admission or fresh counters"}
+
+
+def frozen_stage():
+    stage = json_file(HERE / "stage.json")
+    require(sha(canonical(stage)) == STAGE_DIGEST, "stage differs from the verified two user-only inputs")
+    return stage

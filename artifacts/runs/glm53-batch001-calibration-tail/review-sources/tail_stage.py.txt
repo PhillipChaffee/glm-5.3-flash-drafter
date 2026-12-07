@@ -1,0 +1,75 @@
+"""Freeze source at a git commit and copy authenticated tail inputs into the reviewed host package."""
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tail_host as h
+from tail_limits import *
+
+POLICY={"slots":list(SLOTS),"gpu_calls":2,"gpus_per_call":4,"concurrent_workers":2,"function_seconds":FUNCTION_SECONDS,
+        "startup_seconds":STARTUP_SECONDS,"tail_seconds":TAIL_SECONDS,"retries":0,"detached":True,"max_volume_gib":32,"get_attempts":5}
+def copy_checked(src,dst):
+    h.check(src.is_file() and not src.is_symlink(),"unexpected input path")
+    if not dst.exists():
+        with src.open("rb") as inp,dst.open("xb") as out:shutil.copyfileobj(inp,out)
+    h.check(h.digest(dst)==h.digest(src),"staged file changed")
+
+def extract(commit):
+    head=subprocess.check_output(["git","rev-parse","--verify",commit+"^{commit}"],cwd=h.REPO,text=True).strip()
+    h.check(len(head)==40,"expected immutable commit")
+    data=subprocess.check_output(["git","archive",head,"gpu","glm_flash_drafter"],cwd=h.REPO)
+    h.CODE.mkdir(exist_ok=True)
+    members=set()
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        for m in tar.getmembers():
+            if not m.isfile() or not m.name.endswith(".py"):continue
+            name=Path(m.name);target=h.CODE/name;h.check(not name.is_absolute() and ".." not in name.parts,"unsafe archive member")
+            target.parent.mkdir(exist_ok=True,parents=True);content=tar.extractfile(m).read()
+            if target.exists():h.check(target.read_bytes()==content,"previous source differs; stage a distinct name before review")
+            else:target.write_bytes(content)
+            members.add(m.name)
+    h.check({p.relative_to(h.CODE).as_posix() for p in h.CODE.rglob("*.py")}==members,"foreign Python module in paid package")
+    assets=h.CODE/"reference/glm-5.3-flash";assets.mkdir(exist_ok=True,parents=True)
+    for n in h.ASSET_NAMES:copy_checked(h.ASSETS/n,assets/n)
+    return head
+
+def stage(commit,plans):
+    head=extract(commit)
+    h.check(h.digest(h.OUTPUT/"approval-scope.json")==OPERATOR_SCOPE and not h.CTL.exists(),"wrong scope or tail already active")
+    h.INPUTS.mkdir(exist_ok=True);h.RAW_QUEUES.mkdir(exist_ok=True)
+    queues=h.HERE.parent/"replacement/pilot-queues"
+    for idx,pin in QUEUES.items():
+        f=f"shard-{int(idx):02d}.json"
+        copy_checked(queues/f,h.RAW_QUEUES/f)
+        h.check(h.digest(h.RAW_QUEUES/f)==pin,"invalid frozen queue")
+    for name in PLAN_NAMES:copy_checked(plans/name,h.INPUTS/name)
+    inputs=h.reviewed_inputs()
+    source_dir=h.OUTPUT/"review-sources";source_dir.mkdir(exist_ok=True)
+    pins={}
+    # Preserve reviewable text without adding duplicate Python modules to the repository's import paths.
+    archive_file=h.OUTPUT/"tail-native-source.tar";raw=subprocess.check_output(["git","archive",head,"gpu","glm_flash_drafter"],cwd=h.REPO)
+    if not archive_file.exists():archive_file.write_bytes(raw)
+    h.check(h.digest(archive_file)==hashlib.sha256(raw).hexdigest(),"source archive changed")
+    pins[archive_file.name]=h.digest(archive_file)
+    for n in (*h.REMOTE_CODE,*h.HOST_CODE,"tail_finance.py"):
+        copy_checked(h.HERE/n,source_dir/(n+".txt"))
+        pins[f"review-sources/{n}.txt"]=h.digest(source_dir/(n+".txt"))
+    for folder in (h.INPUTS,h.RAW_QUEUES):
+        for f in folder.iterdir():
+            pins[f.relative_to(h.OUTPUT).as_posix()]=h.digest(f)
+    cur=h.read(h.PREVIOUS/"reader-report/report.json");h.check(cur["manifest_sha256"]==PRIOR_MANIFEST,"native prior not bound")
+    v={"run_id":RUN,"volume_name":VOLUME_NAME,"commit":head,"code_sha256":h.producer_identity(),"queues":QUEUES,
+       "source_files":pins,"limits":POLICY,"cost":cost_bound(),"approval_sha256":OPERATOR_SCOPE,"prior_capture_id":PRIOR_CAPTURE,
+       "prior_manifest_sha256":PRIOR_MANIFEST,"inputs":inputs,"assets":{n:h.digest(h.ASSETS/n) for n in h.ASSET_NAMES},
+       "prior_readback_sha256":h.digest(h.PREVIOUS/"volume-readback.json"),"prior_accepted":91,"prior_fresh_positions":161064,"ten_worker_authorized":False}
+    h.put(h.OUTPUT/"staging.json",v);h.preflight()
+    return v
+if __name__=="__main__":
+    p=argparse.ArgumentParser();p.add_argument("commit");p.add_argument("--plans",type=Path)
+    a=p.parse_args()
+    if a.plans:print(json.dumps(stage(a.commit,a.plans.resolve()),indent=2,sort_keys=True))
+    else:print(extract(a.commit))

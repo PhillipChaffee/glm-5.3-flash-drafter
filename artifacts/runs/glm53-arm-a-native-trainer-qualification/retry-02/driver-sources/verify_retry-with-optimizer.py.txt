@@ -1,0 +1,111 @@
+"""Verify the independently saved retry against its provider and trainer receipts."""
+import argparse
+import hashlib
+import json
+import math
+import struct
+from decimal import Decimal
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("archive", type=Path)
+parser.add_argument("--with-optimizer", action="store_true")
+args = parser.parse_args()
+base = args.archive.resolve()
+evidence = {}
+
+def read(name):
+    data = (base/name).read_bytes()
+    evidence[name] = hashlib.sha256(data).hexdigest()
+    return json.loads(data)
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def ids_digest(ids):
+    return hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
+
+state = read("live-readback/result.json")
+get = read("live-readback/volume-get.json")
+plan = read("plan.json")
+marker, = get["committed_markers"]
+assert state["turns"] == [marker] and get["result_status"] == state["status"] == "followup_held"
+assert marker["capture_recipe_sha256"] == state["recipe"] == plan["capture_recipe_sha256"]
+raw_name = "live-readback/" + marker["raw_file"]
+raw = read(raw_name)
+assert evidence[raw_name] == marker["raw_sha256"] and digest(base/"live-readback"/marker["file"]) == marker["sha256"]
+assert [raw["finish_reason"], raw["stop_reason"], raw["generated_ids"][-1]] == ["stop", 154827, 154827]
+p, g = len(raw["prompt_token_ids"]), len(raw["generated_ids"])
+assert raw["feature_rows"] == p+g-1
+runtime = read("live-readback/runtime.json")
+progress = read("decode-progress.json")
+events = progress["observations"]
+assert events[-1] == progress["durable_terminal_progress"] and events[-1]["observed_output_tokens"] == g
+assert all(not event["counts_as_training"] for event in events)
+first = next(event for event in events if event["observed_output_tokens"] > 0)
+hold = read("followup-review.json")
+follow = read("held-followup-receipt.json")
+assert follow["predecessor_tensor_sha256"] == marker["sha256"] and follow["predecessor_raw_sha256"] == marker["raw_sha256"]
+assert not follow["submitted"] and hold["first_failing_rule"] == state["detail"]
+assert hold["recheck_without_example_output_for_witness_only"]["status"] == "passed"
+next_input = json.loads((base/"held-followup-input.json").read_bytes())["prompt_token_ids"]
+assert ids_digest(next_input) == follow["witness"]["prompt_ids_sha256_le_u32"] and len(next_input) == follow["prompt_len"]
+assert len(next_input) + follow["reserved_output_tokens"] <= follow["engine_context_limit"] and follow["full_sample_output_preserved_in_prompt"]
+teaching = read("production-teacher.json")
+independent = read("live-readback/teacher-cpu.json")
+seal = read("live-readback/seal-readback.json")
+positions = read("position-readback.json")
+assert seal["scope"] == "real-volume-get" and seal["generated_labels"] == [g]
+assert seal["manifest_sha256"] == independent["manifest_sha256"] == teaching["manifest_sha256"] == positions["manifest_sha256"]
+assert independent["passed"] and teaching["passed"]
+pr, = positions["records"]
+assert pr["all_sampled_history_ids_match"] and positions["complete_native_positions"] == g and pr["last_label_position"] == p+g-1
+actual, = teaching["outcomes"]
+assert actual["top1_exact"] == len(actual["samples"]) and actual["has_sampled_non_top1_probe"] and actual["alignment_discriminating"]
+diverged = next(x for x in actual["samples"] if x["engine_top1"] != x["chosen"])
+assert actual["samples"][-1]["output_offset"] == g-1 and actual["samples"][-1]["row"] == p+g-2
+bill = read("billing-settled.json")
+assert bill["reservation_settled"] and bill["within_cap"] and bill["ledger"]["active_reservations"] == 0
+paid = sum(Decimal(row["cost"]) for row in bill["provider_rows"] if row["object_id"] == bill["app_state"]["app_id"])
+assert paid == Decimal(bill["published_app_usd"]) and paid+Decimal(bill["nominal_month_storage_usd"])+Decimal(bill["conservative_additional_get_egress_usd"]) < Decimal(plan["whole_incremental_hard_cap_usd"])
+assert bill["app_state"]["state"] == "stopped" and int(bill["app_state"]["tasks"]) == 0
+result = {"run_id": get["run_id"], "app": bill["app_state"]["app_id"], "volume_id": get["volume_id"],
+          "source_row": raw["source_row"], "request_limit_seconds": plan["timeout_s"], "engine_setup_seconds": runtime["engine_setup_seconds"],
+          "seconds_to_first_token_after_enqueue": first["elapsed_seconds"], "seconds_to_final_output_after_enqueue": events[-1]["elapsed_seconds"],
+          "worker_elapsed_seconds": state["elapsed_seconds"], "retained_reply_tokens": g, "prompt_tokens": p,
+          "native_feature_rows": raw["feature_rows"], "native_feature_sha256": marker["sha256"], "native_manifest_sha256": seal["manifest_sha256"],
+          "terminal_token_id": raw["terminal_label"], "diagnostic_only": True, "production_admissions": 0,
+          "production_teacher_checks": {"exact_top1": actual["top1_exact"], "probes": len(actual["samples"]),
+                                        "max_logprob_error": actual["max_logprob_error"], "first_sampled_non_top1": diverged},
+          "followup": {"submitted": follow["submitted"], "offline_prompt_tokens": len(next_input),
+                       "prompt_ids_sha256": ids_digest(next_input), "hold_reason": state["detail"],
+                       "sample_output_mistaken_for_second_program": True},
+          "budget": {"run_cap_usd": plan["whole_incremental_hard_cap_usd"], "published_attempt_usd": str(paid),
+                     "cumulative_published_usd": str(Decimal(str(bill["ledger"]["spent_usd"])).quantize(Decimal(".00000001"))),
+                     "monthly_volume_list_price_usd": bill["nominal_month_storage_usd"], "reservation_closed": True},
+          "evidence_sha256": evidence}
+if args.with_optimizer:
+    model = read("optimizer-all.json")
+    earlier = read("optimizer-initial.json")
+    restarted = read("optimizer-restart.json")
+    fp = read("optimizer-fingerprint.json")
+    control = read("optimizer-control.json")
+    immutable = read("optimizer-immutable.json")
+    assert model["capture_provenance"] == immutable["source"] == "live-native-vllm"
+    assert model["manifest_sha256"] == immutable["capture_manifest_semantic_sha256"] == seal["manifest_sha256"]
+    assert (earlier["tokens_seen"], restarted["tokens_seen"]) == (3, 11)
+    assert earlier["trace"] + restarted["trace"] == control["trace"] == model["trace"]
+    used = [(t["turn_id"], t["anchor"] + o + 1) for t in model["trace"] for o in t["valid_offsets"]]
+    assert used == [(raw["turn_id"],i) for i in range(p,p+11)]
+    assert all(fp[k] == control[k] for k in ("student_and_frozen_tensors_sha256","optimizer_sha256","rng_sha256","frozen_tensors"))
+    assert restarted["final_loss"] == control["final_loss"] == model["final_loss"] and math.isfinite(model["final_loss"])
+    assert len({model[k] for k in ("initial_fc_sha256","first_fc_sha256","final_fc_sha256")}) == 3
+    assert immutable["unchanged_in_both_immutable_milestones"] and immutable["official_frozen_tensor_hashes"] == fp["frozen_tensors"]
+    result["native_optimizer"] = {"stop": earlier["tokens_seen"], "resume_to": restarted["tokens_seen"], "updates": model["updates"],
+                                 "trainable_parameters": model["trainable_parameters"], "matched_reference_bitwise": True,
+                                 "frozen_tensors_unchanged": True, "final_loss": model["final_loss"],
+                                 "initial_seconds": earlier["elapsed_seconds"], "resume_seconds": restarted["elapsed_seconds"],
+                                 "in_memory_control_seconds": control["elapsed_seconds"], "full_check_seconds": model["elapsed_seconds"],
+                                 "model_sha256": fp["student_and_frozen_tensors_sha256"]}
+print(json.dumps(result, indent=2, sort_keys=True))

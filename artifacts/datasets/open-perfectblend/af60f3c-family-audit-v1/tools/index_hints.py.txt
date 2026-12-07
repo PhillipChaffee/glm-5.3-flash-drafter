@@ -1,0 +1,54 @@
+"""Materialize unreviewed prompt cues and possible alternate spellings of exact openings."""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+
+import duckdb
+
+RULES = {
+    "code": r"\b(?:programming|algorithm|sql|debug(?:ger|ging)?|source code|implement(?:ation)?|write (?:a |an |the )?(?:python|function|program|class|code)|python|javascript|c\+\+|regular expression|compiler|data structure|pseudocode)\b",
+    "math": r"\b(?:calculate|simplify|solve for|how many|how much|what (?:is|was) the (?:total|percentage|probability|sum|area)|perimeter|integral|equation|divisib(?:le|ility)|algebra|geometr(?:ic|y)|prove that|prime number|square root|fraction|ratio of)\b",
+    "stem": r"\b(?:engineering|scientific|physics|biology|thermodynamic|astronom|molecule|ecosystem|chemical|electric circuit|temperature change|mechanical|geolog|physiolog|genetic|climate change|quantum|photosynthesis|electromagnet)\w*\b",
+    "chat": r"\b(?:short story|poem|summari[sz]e|translate|rewrite|write (?:a |an )?(?:letter|essay|email|paragraph|story|poem|blog)|roleplay|song lyrics|paraphrase|brainstorm|fictional|grammar|rephrase)\b",
+    "language_request": r"\b(?:in|into|to|using) (?:french|spanish|german|italian|portuguese|russian|chinese|japanese|arabic|korean|hindi|dutch)\b",
+    "context_pointer": r"\b(?:attached|attachment|screenshot|image (?:above|below)|following link|visit the website|in the file|the previous (?:answer|message)|based on (?:your|the) (?:previous|last))\b",
+}
+
+
+def build(version, out):
+    d = duckdb.connect(config={"threads": 4, "memory_limit":"3GB"})
+    manifest=json.loads((version/"source_manifest.json").read_text())
+    d.execute("CREATE TEMP TABLE offsets(filename VARCHAR, base BIGINT)")
+    d.executemany("INSERT INTO offsets VALUES (?,?)",[(str(version/"source"/Path(f["path"]).name),f["first_source_row"]) for f in manifest["shards"]])
+    d.execute(r"""CREATE TEMP TABLE utterances AS SELECT source_row,source_message_index,user_ordinal,r.source,
+        m.value AS txt FROM (SELECT base+file_row_number AS source_row,conversations FROM read_parquet(?,filename=true,file_row_number=true)
+        JOIN offsets USING(filename)) original JOIN read_parquet(?) u USING(source_row)
+        JOIN read_parquet(?) r USING(source_row), LATERAL (SELECT conversations[u.source_message_index+1] AS m)
+        WHERE m."from"='human'""",[str(version/"source/*.parquet"),str(version/"user_turns.parquet"),str(version/"source_rows.parquet")])
+    assert d.execute("SELECT count(*) FROM utterances").fetchone()[0]==1884616
+    d.execute("""CREATE TEMP TABLE cues AS SELECT source_row, user_ordinal, %s FROM
+        (SELECT source_row,user_ordinal, lower(CASE WHEN length(txt)<=2500 THEN txt ELSE left(txt,2000)||' '||right(txt,500) END) AS snippet FROM utterances)"""
+        %", ".join(f"regexp_matches(snippet,?) AS {k}" for k in RULES), list(RULES.values()))
+    d.execute("""COPY (SELECT *,CASE WHEN code::INT+math::INT+stem::INT+chat::INT!=1 THEN 'unknown'
+        WHEN code THEN 'code' WHEN math THEN 'math' WHEN stem THEN 'stem' ELSE 'chat' END AS task_hint
+        FROM cues ORDER BY source_row,user_ordinal) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[str(out/"turn_hints.parquet")])
+    d.execute(r"""CREATE TEMP TABLE normalized AS SELECT DISTINCT opening_sha256,
+        unhex(sha256(lower(trim(regexp_replace(nfc_normalize(txt),'[\s\p{Z}]+',' ','g'))))) AS spelling_key
+        FROM utterances JOIN read_parquet(?) USING(source_row) WHERE user_ordinal=0""",[str(version/"source_rows.parquet")])
+    d.execute("""COPY (SELECT opening_sha256,spelling_key FROM normalized JOIN
+        (SELECT spelling_key FROM normalized GROUP BY spelling_key HAVING count(*)>1) USING(spelling_key)
+        ORDER BY spelling_key,opening_sha256) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[str(out/"spelling_candidates.parquet")])
+    x=d.execute("SELECT task_hint,count(*) FROM read_parquet(?) GROUP BY 1 ORDER BY 1",[str(out/"turn_hints.parquet")]).fetchall()
+    g=d.execute("SELECT count(DISTINCT spelling_key),count(*) FROM read_parquet(?)",[str(out/"spelling_candidates.parquet")]).fetchone()
+    rec={"task_hints":dict(x),"matching_window":"For text over 2500 code points use first 2000, space, last 500. Rules are retrieval hints only.",
+         "hint_semantics":"one positive domain cue => hint; zero or multiple => unknown. Language and context cues never grant or deny eligibility.",
+         "spelling_rule":"NFC, collapse whitespace, trim, lowercase. Preserve other characters, numbers and operators. Candidate for quarantine only, never evidence of a confirmed family.",
+         "spelling_groups":g[0],"openings_in_groups":g[1],"rules":RULES,"input_receipt_sha256":hashlib.file_digest((version/"receipt.json").open("rb"),"sha256").hexdigest()}
+    (out/"hint_receipt.json").write_text(json.dumps(rec,indent=2,sort_keys=True)+"\n")
+    print(json.dumps({k:rec[k] for k in ("task_hints","spelling_groups","openings_in_groups")},indent=2))
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser();p.add_argument("version",type=Path);p.add_argument("out",type=Path);a=p.parse_args()
+    build(a.version.resolve(),a.out.resolve())

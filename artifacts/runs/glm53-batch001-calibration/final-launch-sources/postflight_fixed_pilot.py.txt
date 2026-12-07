@@ -1,0 +1,30 @@
+"""Reopen the original downloaded data, settle provider costs, and print the local approval record."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from pilot_controller import CODE,QUEUES,HERE,RECORD,REPO,RUN,CTL,LEDGER,check,read
+
+def run(label,command,env,*,allow_partial=False):
+    folder=RECORD/"local-execution";folder.mkdir(exist_ok=True)
+    with (folder/(label+".log")).open("ab") as log:
+        result=subprocess.run(command,cwd=HERE,env=env,stdout=log,stderr=subprocess.STDOUT,check=False)
+    check(result.returncode==0 or allow_partial and result.returncode==2,f"{label} failed: {result.returncode}; inspect {folder}/{label}.log")
+    return result.returncode
+
+if __name__=="__main__":
+    py=HERE/"cpu-env/bin/python";deps="/tmp/opencode-scratch/combined-regen-capture/collector-69640/deps"
+    env={**os.environ,"PYTHONPATH":f"{CODE}:{deps}:{HERE}","PYTHONSAFEPATH":"1","PYTHONDONTWRITEBYTECODE":"1",
+         "OMP_NUM_THREADS":"2","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","TOKENIZERS_PARALLELISM":"false","CUDA_VISIBLE_DEVICES":""}
+    down=read(RECORD/"volume-readback.json");check(down["run"]==RUN,"foreign download")
+    run("native-reader",[py,"-B","-m","gpu.modal_workers.calibration_readback",QUEUES,RECORD/"download/capture",RECORD/"reader-report"],env)
+    run("independent-audit",[py,"-B",HERE/"pilot_observations.py",RECORD,QUEUES,"--capture-only"],env,allow_partial=True)
+    csv_path=subprocess.check_output([sys.executable,"-B",str(HERE/"export_pilot_charges.py")],text=True).strip()
+    run("settlement",[py,"-B",HERE/"pilot_settlement.py",RECORD,Path(csv_path),"--ledger",LEDGER],env,allow_partial=True)
+    rc=run("measurements",[py,"-B",HERE/"pilot_observations.py",RECORD,QUEUES,"--ledger",LEDGER,"--batch",REPO/"artifacts/datasets/open-perfectblend/batch-001"],env,allow_partial=True)
+    proof=RECORD/("step-5-projection.json" if rc==0 else "partial-observations.json")
+    check(proof.is_file(),"no honest complete/partial result")
+    print(json.dumps({"observed_capture":down["capture_id"],"reader_status":read(RECORD/"reader-report/report.json")["status"],
+                      "approval_evidence":str(proof),"ten_worker_dispatches":0}))

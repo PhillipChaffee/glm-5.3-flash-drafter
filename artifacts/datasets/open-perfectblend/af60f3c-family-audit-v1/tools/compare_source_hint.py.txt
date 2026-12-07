@@ -1,0 +1,33 @@
+"""Compare the historical source/keyword baseline against an independently annotated audit sample."""
+import argparse,json,re
+from collections import Counter
+from pathlib import Path
+import duckdb
+
+
+def main():
+    p=argparse.ArgumentParser()
+    for name in ('sample','blind','annotations','original_selector','out'):p.add_argument(name,type=Path)
+    a=p.parse_args()
+    # The old file defines a remote GPU/Modal entry point. Parse and compile only its pure classifier AST.
+    import ast
+    tree=ast.parse(a.original_selector.read_text())
+    node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='_classify_domain')
+    imports=[n for n in tree.body if isinstance(n,ast.Import) and {k.name for k in n.names}<= {'re'}]
+    constants=[n for n in tree.body if isinstance(n,ast.Assign) and all(isinstance(t,ast.Name) and t.id.isupper() for t in n.targets) and isinstance(n.value,(ast.Constant,ast.Set,ast.Tuple,ast.List))]
+    module=ast.fix_missing_locations(ast.Module(body=[*imports,*constants,node],type_ignores=[]));ns={'re':re};exec(compile(module,'<historical domain rule>','exec'),ns)
+    d=duckdb.connect()
+    rows=d.execute("SELECT s.case_id,s.source,z.domain,s.task_hint FROM read_parquet(?) s JOIN read_parquet(?) z ON s.case_id=z.id ORDER BY s.case_id",[str(a.sample),str(a.annotations)]).fetchall()
+    assert len(rows)==400
+    confusion=Counter();by_source=Counter();correct=Counter()
+    for id,src,truth,new in rows:
+        prompt=json.loads((a.blind/f'{id}.json').read_text())['prompt'];old=ns['_classify_domain'](src,prompt)
+        confusion[old,truth]+=1;by_source[src]+=1;correct[src]+=int(old==truth)
+    stats={'n':len(rows),'correct':sum(correct.values()),'accuracy_on_source_balanced_agent_audit':sum(correct.values())/len(rows),'by_source':{k:{'n':n,'correct':correct[k]} for k,n in by_source.items()},
+        'confusion':{h:{t:confusion[h,t] for t in ('chat','code','math','stem','unknown')} for h in sorted({key[0] for key in confusion})},
+        'scope':'Not human gold or an estimate weighted to production traffic. The pilot classifier always returns a category.'}
+    a.out.write_text(json.dumps(stats,sort_keys=True,indent=2)+'\n')
+    print('Historical baseline correct:',stats['correct'],'/',stats['n'])
+
+
+if __name__=='__main__':main()

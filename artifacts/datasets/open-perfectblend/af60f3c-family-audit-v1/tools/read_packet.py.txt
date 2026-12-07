@@ -1,0 +1,18 @@
+"""Review packet helper: show current prompt and prior source context, flag excerpts for full inspection."""
+import argparse,json
+from pathlib import Path
+p=argparse.ArgumentParser()
+p.add_argument("blind",type=Path)
+p.add_argument("low",type=int)
+p.add_argument("high",nargs="?",type=int)
+p.add_argument("--full",action="store_true")
+p.add_argument("--limit",type=int,default=1600)
+a=p.parse_args()
+def snippet(t,n):
+    if a.full or len(t)<=n:return t
+    return t[:n//2]+f" [excerpt: {len(t)-n} characters omitted; use --full if material] "+t[-n//2:]
+for i in range(a.low,(a.high or a.low)+1):
+    d=json.loads((a.blind/f"T{i:03d}.json").read_text())
+    c=d['context']
+    brief=[(m['role'],snippet(m['text'],600)) for m in (c if a.full else c[-2:])]
+    print(json.dumps({'id':d['id'],'preceding_messages':len(c),'prior':brief,'current':snippet(d['prompt'],a.limit)},ensure_ascii=False))

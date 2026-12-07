@@ -1,0 +1,159 @@
+import collections
+import hashlib
+import json
+import math
+import time
+import traceback
+from dataclasses import asdict
+from pathlib import Path
+
+import modal
+
+from glm_flash_drafter.budget import BudgetLedger
+from glm_flash_drafter.features import CANONICAL_ARMS, FeatureSet, FeatureSlot
+from glm_flash_drafter.paired_stream_comparison import paired_anchor_interval
+from gpu.modal_workers.common import atomic_write_json
+
+EXP="glm53-usage-weighted-exp1"
+RUN="evidence_audit_v1"
+H200_PER_SECOND=0.001386
+CPU_S=0.0000131
+MEM_S=0.00000222
+CPUS=4
+RAM=48
+RATE=H200_PER_SECOND+CPUS*CPU_S+RAM*MEM_S
+LIMIT=4200
+RESERVATION=8.
+image=modal.Image.from_id("im-fCBjQGbNaxANP6uXkwNCfE").add_local_python_source("gpu","glm_flash_drafter")
+if modal.is_local():image=image.add_local_file(Path.cwd()/"gpu/requirements-gpu.in","/root/gpu/requirements-gpu.in")
+app=modal.App(EXP+"-audit")
+prior=modal.Volume.from_name("glm53-layer-stream-exp1-cache",version=2).read_only()
+new=modal.Volume.from_name(EXP+"-cache",version=2)
+weights=modal.Volume.from_name("glm-serve-weights").read_only()
+
+def score_differences(replay,old):
+    """Check structure exactly; keep signed numerical deltas as evidence, not a post-hoc cutoff."""
+    diffs={}
+    for key,expected in old.items():
+        if key in {'family_survival_by_pos','family_eligible_counts'}:continue
+        actual=replay[key]
+        if isinstance(expected,dict):
+            assert expected.keys()==actual.keys(),key
+            diffs[key]=score_differences(actual,expected)
+        elif isinstance(expected,(list,tuple)):
+            diffs[key]=[a-b for a,b in zip(actual,expected,strict=True)]
+            assert all(math.isfinite(x) for x in diffs[key])
+        elif isinstance(expected,float):
+            diffs[key]=actual-expected; assert math.isfinite(diffs[key])
+        else: assert expected==actual,(key,actual,expected)
+    return diffs
+
+
+def verify_validation_inputs():
+    import torch
+    from glm_flash_drafter.feature_cache import FeatureCacheReader
+    from gpu.modal_workers.common import resolve_fast_read_plan,decode_sample_features
+    from gpu.modal_workers.usage_weighted_cache import DECODERS
+    src,new=Path('/prior/cache'),Path('/experiment/paired_features')
+    raw=FeatureSet('raw_union',tuple(FeatureSlot(i,'raw_mean') for i in DECODERS))
+    plan,flags=resolve_fast_read_plan(src,raw);assert all(flags)
+    original,paired=FeatureCacheReader(src,plan),FeatureCacheReader(new,raw)
+    hs=hashlib.sha256(); families=set();n=0; anchors=0;pos=0
+    try:
+        for i,line in enumerate((src/'samples_meta.jsonl').read_text().splitlines()):
+            if json.loads(line)['split']!='val':continue
+            a,b=original.read_sample(i),paired.read_sample(i); assert (a.record_id,a.family,a.split,a.token_ids,a.loss_mask,a.attention_mask,a.teacher_bytes)==(b.record_id,b.family,b.split,b.token_ids,b.loss_mask,b.attention_mask,b.teacher_bytes),a.record_id
+            decoded=decode_sample_features(a.feature_bytes,len(a.token_ids),plan,flags,4096,torch)
+            x=decoded.reshape(len(a.token_ids),len(DECODERS),4096).transpose(0,1).contiguous().view(torch.int16)
+            y=torch.frombuffer(bytearray(b.feature_bytes),dtype=torch.int16).reshape(x.shape)
+            assert torch.equal(x,y),(a.record_id,'historical read path and paired raw bytes differ')
+            assert torch.isfinite(x.view(torch.bfloat16)).all() and torch.isfinite(torch.frombuffer(bytearray(a.teacher_bytes),dtype=torch.bfloat16)).all()
+            hs.update(x.numpy().data);n+=1;pos+=len(a.token_ids);families.add(a.family)
+            anchors+=sum(a.loss_mask)//8
+        assert n==len(families)==11 and anchors==5482
+    finally: original.close();paired.close()
+    return dict(raw_bitwise_equivalent=True,teacher_and_tokens_equal=True,eligible_anchors=anchors,records=n,positions=pos,raw_sha256=hs.hexdigest())
+
+
+def checkpoint_settings(directory):
+    import torch
+    d=Path(directory); meta=json.loads((d/"resume_metadata.json").read_text())
+    payload=torch.load(d/"checkpoint.pt",map_location="cpu",weights_only=True,mmap=True)
+    cursor={k:payload[k] for k in ("sample_index","block_index","step","tokens_seen")}
+    c=f"sample={cursor['sample_index']}:block={cursor['block_index']}:step={cursor['step']}:tokens={cursor['tokens_seen']}"
+    assert hashlib.sha256(c.encode()).hexdigest()==meta["data_cursor_hash"]
+    return {**cursor,"cursor_hash":meta["data_cursor_hash"],"rng_hash":meta["rng_state_hash"],
+            "optimizer_param_groups":payload["optimizer_state_dict"]["param_groups"]}
+
+
+@app.function(image=image,gpu="H200",cpu=(CPUS,CPUS),memory=(RAM*1024,RAM*1024),
+              retries=0,timeout=LIMIT,startup_timeout=300,max_containers=1,scaledown_window=2,
+              volumes={"/prior":prior,"/experiment":new,"/weights":weights})
+def audit_models(expected,first_replays):
+    start=time.monotonic()
+    result={"pairs":{},"ok":False}
+    try:
+        import torch
+        from gpu.modal_workers import stage3_train as trainer
+        from gpu.modal_workers.stage3_specs import serialize_feature_set
+        assert "H200" in torch.cuda.get_device_name(0)
+        trainer._EXPERIMENT_VOLUME=new
+        result["raw_input_verification"]=verify_validation_inputs()
+        for arm in "AGB":
+            w=arm+"_weighted"; fs=CANONICAL_ARMS[arm]
+            raw_ckpt=checkpoint_settings(Path('/prior/checkpoints')/arm)
+            weighted_ckpt=checkpoint_settings(Path('/experiment/checkpoints')/w)
+            assert raw_ckpt==weighted_ckpt,(arm,"cursor, RNG or AdamW parameters differ")
+            wfs=FeatureSet(w,tuple(FeatureSlot(i,"usage_weighted_mean") for i in fs.decoder_indices))
+            reports=[]
+            for variant,root in ((fs,"/prior/checkpoints"),(wfs,"/experiment/checkpoints")):
+                print("Auditing scored anchors",variant.name,flush=True)
+                reports.append(trainer._execute_stage3_offline_eval_arm(arm_name=variant.name,
+                                serialized_slots=serialize_feature_set(variant),cache_dir="/experiment/paired_features",
+                                checkpoints_root=root,stage="stage_3_h200")["report"])
+            raw,weighted=reports
+            historical_delta=score_differences(raw,expected[arm])
+            raw_repeat=score_differences(raw,first_replays[arm])
+            counts=raw["family_eligible_counts"]; assert counts==weighted["family_eligible_counts"] and sum(counts.values())==5482
+            assert raw["eligible_anchor_count"]==weighted["eligible_anchor_count"]==5482
+            assert raw["censored_block_count"]==weighted["censored_block_count"]==7
+            assert raw["family_survival_by_pos"].keys()==weighted["family_survival_by_pos"].keys()==counts.keys()
+            intervals={"s_tau":asdict(paired_anchor_interval(raw["family_s_tau"],weighted["family_s_tau"],counts))}
+            assert math.isclose(intervals["s_tau"]["mean"],weighted["s_tau"]-raw["s_tau"],abs_tol=1e-10,rel_tol=0)
+            for j in range(8):
+                r={k:v[j] for k,v in raw["family_survival_by_pos"].items()}; v={k:v[j] for k,v in weighted["family_survival_by_pos"].items()}
+                ci=paired_anchor_interval(r,v,counts)
+                assert math.isclose(ci.mean,weighted["survival_by_pos"][j]-raw["survival_by_pos"][j],abs_tol=1e-10,rel_tol=0)
+                intervals["survival_"+str(j)]=asdict(ci)
+            result["pairs"][arm]={"validated":True,"checkpoint_settings":raw_ckpt,"raw":raw,"weighted":weighted,"paired_intervals":intervals,
+                                  "historical_raw_differences":historical_delta,"contemporary_raw_repeat_differences":raw_repeat}
+            atomic_write_json(Path("/experiment")/("audit_"+arm+".json"),result["pairs"][arm]);new.commit()
+        result["ok"]=True
+    except Exception: result["error"]=traceback.format_exc()
+    result["seconds"]=time.monotonic()-start
+    atomic_write_json(Path("/experiment")/(RUN+".json"),result);new.commit()
+    return result
+
+
+@app.local_entrypoint()
+def main(out_dir: str, prior_dir: str):
+    out=Path(out_dir); ledger=BudgetLedger(out/"budget.json",experiment_id=EXP)
+    s=ledger.summary()
+    if s.cap_usd!=125 or s.active_reservations or s.remaining_usd<RESERVATION+7:raise ValueError("Budget or in-flight stage not reconciled")
+    assert (LIMIT+310)*RATE<RESERVATION
+    manifest=json.loads((out/'offline_receipts.json').read_text())
+    first_replays={}
+    for arm in "AGB":
+        selected=json.loads((out/manifest[arm]).read_text())
+        assert selected["ok"]
+        first_replays[arm]=selected['control']
+    old=json.loads((Path(prior_dir)/"stage3_arm_rankings.json").read_text())["arm_reports"]
+    ledger.reserve_run(RUN,"stage_3_h200",RESERVATION,experiment_id=EXP)
+    call=audit_models.spawn({a:old[a] for a in "AGB"},first_replays)
+    atomic_write_json(out/(RUN+"_call.json"),{"app":app.app_id,"call":call.object_id,"time_limit_s":LIMIT})
+    print("Submitted finite-value, checkpoint and paired-interval audit",app.app_id,call.object_id,flush=True)
+    r=call.get();atomic_write_json(out/(RUN+".json"),r)
+    ledger.record_actual(RUN,r["seconds"],r["seconds"]*H200_PER_SECOND,r["seconds"]*(CPUS*CPU_S+RAM*MEM_S),
+                         storage_gib=0.002,experiment_id=EXP)
+    print("Audit complete:",r["ok"],r.get("error",""),flush=True)
+    if not r["ok"]:raise RuntimeError(r["error"])

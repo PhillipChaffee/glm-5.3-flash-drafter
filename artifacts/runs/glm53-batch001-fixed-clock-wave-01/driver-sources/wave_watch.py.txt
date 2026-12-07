@@ -1,0 +1,96 @@
+"""Read existing detached wave calls by ID. The observer never submits or retries an input."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor,as_completed
+from datetime import UTC,datetime
+import json
+from pathlib import Path
+import subprocess
+import time
+from modal._utils.async_utils import synchronize_api
+from modal.client import _Client
+from modal_proto import api_pb2 as pb
+from modal.types import InputStatus
+import modal
+import wave_paths as w
+
+
+@synchronize_api
+async def lifecycle(aid):
+    c=await _Client.from_env()
+    a,ts=await asyncio.wait_for(asyncio.gather(c.stub.AppGetLifecycle(pb.AppGetLifecycleRequest(app_id=aid)),
+                                              c.stub.TaskList(pb.TaskListRequest(environment_name="main",app_id=aid))),20)
+    return {"app_id":aid,"provider_state":pb.AppState.Name(a.lifecycle.app_state),"running_tasks":len(ts.tasks),"created_unix":a.lifecycle.created_at,"stopped_unix":a.lifecycle.stopped_at}
+
+
+def terminal_graph(call_id):
+    graphs=modal.FunctionCall.from_id(call_id).get_call_graph()
+    exact=[x for x in graphs if x.function_call_id==call_id]
+    return [{"input_id":x.input_id,"status":x.status.name,"call_id":x.function_call_id} for x in exact]
+
+
+def wait_call(slot,ticket):
+    path=w.CONTROL/slot;receipt=path/"outcome.json";cid=ticket["call_id"]
+    if receipt.exists():
+        existing=w.read(receipt);w.check(existing["call_id"]==cid,"foreign stored result");return existing
+    # The application lease expires before its budgeted teardown allowance.
+    end=ticket["expires"]
+    call=modal.FunctionCall.from_id(cid)
+    while True:
+        left=max(0,end-time.time())
+        try:value=call.get(timeout=min(25,left))
+        except TimeoutError:
+            if left<=0:break
+            continue
+        except Exception as exc:
+            try:graph=terminal_graph(cid)
+            except Exception:graph=[]
+            if len(graph)==1 and graph[0]["status"] in {"FAILURE","INIT_FAILURE","TERMINATED","TIMEOUT"}:
+                x={"slot":slot,"call_id":cid,"graph":graph,"state":"provider_terminal_without_return","error_type":type(exc).__name__}
+                w.publish(receipt,x);return x
+            if left<=0:break
+            time.sleep(min(5,left));continue
+        w.check(isinstance(value,dict) and value.get("input_id") and all(value[k]==ticket[k] for k in ("run_id","slot","wave_id","app_id","lease_id",
+                    "volume_id","queue_sha256","source_manifest_sha256","code_sha256","funding_sha256","approval_sha256","call_id")),"foreign worker return")
+        w.publish(path/"result.json",value);x={"slot":slot,"call_id":cid,"input_id":value["input_id"],"state":"returned",
+            "collector_status":value.get("result",{}).get("status","error"),"returned_sha256":w.digest(path/"result.json")}
+        w.publish(receipt,x);return x
+    graph=terminal_graph(cid)
+    if not (len(graph)==1 and graph[0]["status"] in {"SUCCESS","FAILURE","INIT_FAILURE","TERMINATED","TIMEOUT"}):
+        call.cancel(terminate_containers=True)
+        w.publish(path/"expired-call-cancel.json",{"call_id":cid,"run_id":ticket["run_id"],"expires":end,"utc_unix":time.time()})
+    return {"slot":slot,"call_id":cid,"state":"hard_deadline_elapsed_no_confirmed_result","graph":graph}
+
+
+def observe():
+    with w.locked(w.WAVE/".transition.lock"):
+        app=w.read(w.CONTROL/"app.json");identity=w.read(w.CONTROL/"volume.json")
+        w.check(app["run_id"]==w.RUN and app["detach"] and app["wave_id"]==identity["wave_id"],"foreign wave")
+        if (w.CONTROL/"provider-stop.json").exists():return w.read(w.CONTROL/"provider-stop.json")
+        calls={};unknown={}
+        for slot in w.SLOTS:
+            path=w.CONTROL/slot;ip=path/"intent.json";ack=path/"call.json"
+            if not ip.exists():continue
+            t=w.read(ip);w.check(t["slot"]==slot and t["app_id"]==app["app_id"] and t["wave_id"]==app["wave_id"],"foreign original intent")
+            if ack.exists():
+                row=w.read(ack);w.check(all(row[k]==v for k,v in t.items()),"foreign call acknowledgement");calls[slot]=row
+            else:unknown[slot]=t
+        w.check(len({t["call_id"] for t in calls.values()})==len(calls),"duplicate call in observer")
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            futures={pool.submit(wait_call,s,t):s for s,t in calls.items()}
+            result={futures[f]:f.result() for f in as_completed(futures)}
+        state=lifecycle(app["app_id"]);limit=max((t["expires"]+w.CLOSE+10 for t in unknown.values()),default=0)
+        while state["provider_state"]!="APP_STATE_STOPPED" and time.time()<limit:
+            time.sleep(min(20,max(0,limit-time.time())));state=lifecycle(app["app_id"])
+        for slot in w.SLOTS:
+            if slot not in result:result[slot]={"state":"unknown_submission" if slot in unknown else "not_submitted"}
+        if state["provider_state"]!="APP_STATE_STOPPED":
+            subprocess.run([w.CLI,"app","stop",app["app_id"],"--yes","--env","main"],check=True,timeout=25)
+        for _ in range(24):
+            state=lifecycle(app["app_id"])
+            if state["provider_state"]=="APP_STATE_STOPPED" and state["running_tasks"]==0:break
+            time.sleep(5)
+        w.check(state["provider_state"]=="APP_STATE_STOPPED" and state["running_tasks"]==0,"teardown not confirmed")
+        state.update(run_id=w.RUN,wave_id=app["wave_id"],volume_id=identity["id"],outcomes=result,as_of_utc=datetime.now(UTC).isoformat(),training_submitted=False)
+        w.publish(w.CONTROL/"provider-stop.json",state);print(json.dumps(state,sort_keys=True),flush=True);return state
+
+if __name__=="__main__":observe()

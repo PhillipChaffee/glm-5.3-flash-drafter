@@ -1,0 +1,41 @@
+"""Verify that invalid lineage/annotation handoffs fail even when a caller supplies plausible files."""
+import argparse, json, os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import duckdb
+from build_families import relations
+from bind_reviews import bound
+from verify_release import audit
+
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('version',type=Path);p.add_argument('work',type=Path);a=p.parse_args();v,w=a.version.resolve(),a.work.resolve()
+    d=duckdb.connect(config={'threads':2});res={}
+    with TemporaryDirectory(dir=w) as td:
+        tmp=Path(td);fake=tmp/'parent_hits.parquet'
+        d.execute('COPY (SELECT NULL::VARCHAR AS parent_key,NULL::VARCHAR AS benchmark_id,NULL::VARCHAR AS reason WHERE false) TO ? (FORMAT PARQUET)',[str(fake)])
+        try:relations(d,v,w,fake)
+        except AssertionError:res['uncertified_empty_parent_screen']='refused'
+        else:raise AssertionError('Uncertified parent scan passed')
+        fam=w/'assembly/families';fd=tmp/'families';fd.mkdir()
+        for s in fam.glob('*.parquet'):
+            if s.name!='family_splits.parquet':os.link(s,fd/s.name)
+        g=d.execute("SELECT family_id FROM read_parquet(?) WHERE split_origin='historical' AND split='test' ORDER BY family_id LIMIT 1",[str(fam/'family_splits.parquet')]).fetchone()[0]
+        d.execute("""COPY (SELECT * REPLACE(CASE WHEN family_id=? THEN 'train' ELSE split END AS split,
+            CASE WHEN family_id=? THEN 'hash-v1' ELSE split_origin END AS split_origin) FROM read_parquet(?))
+            TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[g,g,str(fam/'family_splits.parquet'),str(fd/'family_splits.parquet')])
+        try:audit(v,fd,w/'history/history_splits.parquet')
+        except AssertionError as exc:
+            assert isinstance(exc.args[0],dict) and exc.args[0].get('previous_assignment_moved')==1,exc
+            res['relabeled_historical_test_origin']='refused'
+        else:raise AssertionError('Corrupted historical assignment passed')
+        try:bound(w/'assembly/sample',w/'review/RUBRIC.md',w/'review/pass-A/s1.tsv')
+        except AssertionError:res['wrong_edition_of_blind_cases']='refused'
+        else:raise AssertionError('Blind labels from previous edition passed for current manifest')
+    excl=d.execute("""SELECT source_row FROM read_parquet(?) WHERE source_row IN (128927,1366257) AND
+        reason='repeated_user_turn_across_families' GROUP BY 1 ORDER BY 1""",[str(w/'assembly/families/exclusions.parquet')]).fetchall()
+    assert excl==[(128927,),(1366257,)];res['361_character_opening_and_followup']='both families withheld'
+    (w/'assembly/summary/adverse_controls.json').write_text(json.dumps(res,indent=2,sort_keys=True)+'\n');print(json.dumps(res,sort_keys=True))
+
+
+if __name__=='__main__':main()

@@ -1,0 +1,87 @@
+{
+  "control_arm": "H",
+  "finalists": [
+    {
+      "arm_name": "B",
+      "checkpoint_dir": "/experiment/checkpoints/B",
+      "delta_vs_control_lcb": -9.960684373094024e-05,
+      "delta_vs_control_mean": 0.0002650688687253287,
+      "delta_vs_control_ucb": 0.0006174477230181714,
+      "rank": 1,
+      "s_tau": 1.0532774005896695,
+      "slots": [
+        {
+          "decoder_index": 8,
+          "normalization": "none",
+          "stream_mode": "raw_mean"
+        },
+        {
+          "decoder_index": 17,
+          "normalization": "none",
+          "stream_mode": "raw_mean"
+        },
+        {
+          "decoder_index": 26,
+          "normalization": "none",
+          "stream_mode": "raw_mean"
+        },
+        {
+          "decoder_index": 35,
+          "normalization": "none",
+          "stream_mode": "raw_mean"
+        },
+        {
+          "decoder_index": 44,
+          "normalization": "none",
+          "stream_mode": "raw_mean"
+        }
+      ],
+      "survival_by_pos": [
+        0.05036492505481494,
+        0.002742969431122574,
+        0.00016096611400277677,
+        8.022494469225653e-06,
+        4.82951169623559e-07,
+        3.282243981325313e-08,
+        1.606205438968056e-09,
+        1.1544450331819658e-10
+      ]
+    },
+    {
+      "arm_name": "G",
+      "checkpoint_dir": "/experiment/checkpoints/G",
+      "delta_vs_control_lcb": -0.0003973559662767255,
+      "delta_vs_control_mean": 9.769690377357179e-05,
+      "delta_vs_control_ucb": 0.000501107199478378,
+      "rank": 2,
+      "s_tau": 1.0532362560541033,
+      "slots": [
+        {
+          "decoder_index": 41,
+          "normalization": "none",
+          "stream_mode": "raw_mean"
+        },
+        {
+          "decoder_index": 42,
+          "normalization": "none",
+          "stream_mode": "raw_mean"
+        },
+        {
+          "decoder_index": 43,
+          "normalization": "none",
+          "stream_mode": "raw_mean"
+        }
+      ],
+      "survival_by_pos": [
+        0.050304812914326605,
+        0.0027630321408341737,
+        0.00016011431100288712,
+        7.79538087411146e-06,
+        4.7010901496146677e-07,
+        2.9582727464994966e-08,
+        1.5091055110164057e-09,
+        1.0621781646282736e-10
+      ]
+    }
+  ]
+}

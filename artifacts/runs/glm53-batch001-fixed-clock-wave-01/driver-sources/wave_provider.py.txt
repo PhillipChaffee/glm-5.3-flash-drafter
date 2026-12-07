@@ -1,0 +1,77 @@
+"""Read-only preflight for the fixed-clock wave. Count GPU devices, not App tasks."""
+import asyncio
+from datetime import UTC,datetime,timedelta
+import html
+import json
+import re
+import subprocess
+from urllib.request import Request,urlopen
+
+from modal.client import _Client
+from modal._utils.async_utils import synchronize_api
+from modal_proto import api_pb2 as pb
+from google.protobuf.empty_pb2 import Empty
+import wave_paths as w
+
+def cli(*args):
+    return json.loads(subprocess.check_output([w.CLI,*args,"--json"],timeout=45))
+
+async def measured_capacity(environments):
+    c=await _Client.from_env();all_rows=[]
+    settings=await c.stub.EnvironmentList(Empty());main,=[i for i in settings.items if i.name=="main"]
+    w.check(set(environments)=={i.name for i in settings.items},"provider environment list changed")
+    for env in environments:
+        resp=await c.stub.TaskList(pb.TaskListRequest(environment_name=env))
+        infos=await asyncio.gather(*(c.stub.TaskGetInfo(pb.TaskGetInfoRequest(task_id=x.task_id)) for x in resp.tasks))
+        for task,info in zip(resp.tasks,infos,strict=True):
+            item=info.info;g=item.gpu_config;kind=g.gpu_type or item.gpu_type
+            w.check(info.app_id==task.app_id and bool(kind) and (kind.upper()=="CPU" or g.count>0),"provider did not identify hardware")
+            if not item.finished_at:all_rows.append({"environment":env,"app_id":info.app_id,"task_id":task.task_id,"gpu_type":kind,"gpu_count":g.count})
+    w.check(len({r["task_id"] for r in all_rows})==len(all_rows),"repeated capacity observation")
+    occupied=sum(r["gpu_count"] for r in all_rows)
+    explicit=main.HasField("max_concurrent_gpus");gpu_room=min(50-occupied,main.max_concurrent_gpus-main.current_concurrent_gpus if explicit else 50-main.current_concurrent_gpus)
+    task_room=(main.max_concurrent_tasks-main.current_concurrent_tasks if main.HasField("max_concurrent_tasks") else None)
+    return {"environments":environments,"tasks":all_rows,"user_workspace_gpu_limit":50,"already_allocated_gpu_count":occupied,
+            "main_environment_gpu_limit":main.max_concurrent_gpus if explicit else None,"main_environment_task_slots":task_room,
+            "main_environment_current_gpu_count":main.current_concurrent_gpus,"environment_spend_limit_reached":main.spend_limit_reached,
+            "unoccupied_slots_at_check":gpu_room,"required_at_peak":40,"fits_at_check":gpu_room>=40 and (task_room is None or task_room>=10) and not main.spend_limit_reached,
+            "scope":"TaskList + TaskGetInfo for all visible environments; capacity to schedule, not a hardware reservation."}
+
+async def stopped(rows):
+    c=await _Client.from_env()
+    for row in rows:
+        aid=row["app_id"]
+        a,t=await asyncio.gather(c.stub.AppGetLifecycle(pb.AppGetLifecycleRequest(app_id=aid)),c.stub.TaskList(pb.TaskListRequest(environment_name="main",app_id=aid)))
+        w.check(a.lifecycle.app_state==pb.APP_STATE_STOPPED and not t.tasks and row["state"]=="stopped" and int(row["tasks"])==0 and
+                abs(a.lifecycle.stopped_at-datetime.fromisoformat(row["stopped_at"]).timestamp())<1.01,"provider precursor stop differs")
+
+@synchronize_api
+async def run_rpc(coro):return await asyncio.wait_for(coro,30)
+
+def current_prices():
+    raw=urlopen(Request("https://modal.com/pricing",headers={"User-Agent":"fixed-clock-capture-pricing"}),timeout=18).read().decode()
+    text=" ".join(html.unescape(re.sub(r"<[^>]+>"," ",re.sub(r"(?is)<(script|style)\b.*?</\1>"," ",raw))).split())
+    rates=["H200 SXM $ 0.001386","CPU $ 0.0000131","Memory $ 0.00000222","Volumes $ 0.09","Network Egress $ 0.04"]
+    w.check(all(term in text for term in rates),"new list pricing differs from Step 5")
+    return rates
+
+def export():
+    w.evidence()
+    previous=w.read(w.TAIL/"provider-exports/20261205T012001691081Z.json");ids=set(previous["queried_object_ids"])
+    apps=cli("app","list","--env","main");names=[a for a in apps if a["description"] in (w.RUN,w.NAME)]
+    w.check(not names,"another production wave App exists; do not submit")
+    envs=[x["name"] for x in cli("environment","list")]
+    w.check("main" in envs and len(set(envs))==len(envs),"incomplete environment evidence")
+    capacity=run_rpc(measured_capacity(envs))
+    run_rpc(stopped(previous["apps"]))
+    start=datetime(2026,12,2,tzinfo=UTC);end=(datetime.now(UTC)+timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
+    data=cli("billing","report","--start",start.date().isoformat(),"--end",end.date().isoformat(),"-r","h","--show-resources")
+    w.check(not any(x["description"] in (w.RUN,w.NAME) for x in data),"unexpected prior charge for this wave")
+    prices=current_prices();now=datetime.now(UTC)
+    v={"source":"modal-billing-report","period_start_utc":start.isoformat(),"period_end_utc":end.isoformat(),"as_of_utc":now.isoformat(),
+       "apps":previous["apps"],"billing_rows":[x for x in data if x["object_id"] in ids],"queried_object_ids":sorted(ids),
+       "pricing_url":"https://modal.com/pricing","rate_evidence":prices,"capacity":capacity,"wave_apps":names,"approval_sha256":w.APPROVAL}
+    target=w.WAVE/"provider-exports"/(now.strftime("%Y%m%dT%H%M%S%fZ")+".json");w.publish(target,v)
+    print(target,flush=True);return target
+
+if __name__=="__main__":export()

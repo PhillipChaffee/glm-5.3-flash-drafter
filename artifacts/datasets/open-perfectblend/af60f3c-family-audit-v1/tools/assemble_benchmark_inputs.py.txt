@@ -1,0 +1,42 @@
+"""Unify the historical serving and public benchmark evidence in the two input shapes used to freeze families."""
+import argparse,json
+from pathlib import Path
+from hashlib import file_digest
+import duckdb
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    p.add_argument('work',type=Path);p.add_argument('public_parent_hits',type=Path);a=p.parse_args()
+    w=a.work.resolve();public=a.public_parent_hits.resolve();h=w/'serving-screen/serving_similarity_hits.parquet';ph=w/'serving-screen/serving_similarity_parent_hits.parquet'
+    target=w/'assembly/extra-screens';target.mkdir(exist_ok=True)
+    def sh(path):
+        with path.open('rb') as inp:return file_digest(inp,'sha256').hexdigest()
+    b=w/'benchmark';cov=json.loads(public.with_suffix('.coverage.json').read_text());pc=json.loads((b/'benchmark_coverage.json').read_text())
+    reg=json.loads((b/'registry_coverage.json').read_text());hr=json.loads((w/'serving-screen/serving_similarity_receipt.json').read_text())
+    d=duckdb.connect(config={'threads':2});a1=target/'historical_serving.parquet';allout=w/'assembly/parent_hits.parquet'
+    parent_inputs=w/'assembly/all_verified_parent_texts.parquet'
+    parents=d.execute("SELECT count(*),count(DISTINCT parent_key),count(DISTINCT parent_text) FROM read_parquet(?)",[str(parent_inputs)]).fetchone()
+    assert parents[0]==parents[1]==109630
+    assert (cov['input_rows'],cov['distinct_parent_keys'],cov['distinct_exact_parent_texts'])==parents
+    assert cov['input_occurrences_covered']==parents[0] and cov['distinct_texts_scanned']==parents[2] and cov['independent_exact_symmetric_difference']==0
+    assert cov['source_sha256']==sh(parent_inputs) and cov['output_sha256']==sh(public) and cov['evidence_sha256']==sh(public.with_suffix('.evidence.parquet'))
+    assert sh(b/'benchmark_registry.parquet')==cov['registry_sha256']==pc['benchmark_registry_sha256']==reg['benchmark_registry_sha256']
+    assert reg['revision']=='2ae86affa2cb97a972b7fc681dd51c04fbff083e' and reg['distinct_exact_prompts']==841 and reg['source_records']==924
+    assert pc['benchmark_hits_sha256']==sh(b/'benchmark_hits.parquet') and pc['input_occurrences_covered']==1884616
+    assert pc['shingle_frequencies_sha256']==cov['shingles_sha256']==sh(b/'shingle_frequencies.json.gz')
+    assert pc['structural_receipt_sha256']=='177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad'
+    assert hr['input_turns']==1884616 and hr['known_parent_or_aliased_body_texts_scanned']==parents[0] and hr['registry_sha256']==sh(w/'history/serving_prompt_registry.parquet')
+    assert d.execute("SELECT count(*),count(DISTINCT source_row) FROM read_parquet(?)",[str(h)]).fetchone()==(hr['hit_rows'],hr['distinct_source_rows_hit'])
+    assert d.execute("SELECT count(*) FROM read_parquet(?)",[str(ph)]).fetchone()[0]==hr['parent_evidence_pairs']
+    d.execute("""COPY (SELECT DISTINCT source_row,reason,benchmark_id FROM read_parquet(?) ORDER BY source_row,reason,benchmark_id)
+                 TO ?(FORMAT PARQUET,COMPRESSION ZSTD)""",[str(h),str(a1)])
+    d.execute("""COPY (SELECT parent_key,reason,benchmark_id FROM read_parquet(?) UNION
+                 SELECT parent_key,reason,benchmark_id FROM read_parquet(?) ORDER BY parent_key,reason,benchmark_id)
+                 TO ?(FORMAT PARQUET,COMPRESSION ZSTD)""",[str(ph),str(public),str(allout)])
+    rec={'inputs':{f.name:sh(f) for f in (h,ph,public)},'outputs':{a1.name:sh(a1),allout.name:sh(allout)},
+         'evidence_sha256':{f.name:sh(f) for f in (public.with_suffix('.coverage.json'),b/'benchmark_coverage.json',b/'registry_coverage.json',w/'serving-screen/serving_similarity_receipt.json')},
+         'public_parent_input_sha256':sh(parent_inputs),'public_registry_sha256':sh(b/'benchmark_registry.parquet'),
+         'public_turn_hits_sha256':sh(b/'benchmark_hits.parquet'),'public_turn_occurrences':pc['input_occurrences_covered'],'public_parent_keys':parents[1],
+         'parent_hits':d.execute('SELECT count(*),count(DISTINCT parent_key) FROM read_parquet(?)',[str(allout)]).fetchone(),
+         'historical_source_rows':d.execute('SELECT count(DISTINCT source_row) FROM read_parquet(?)',[str(a1)]).fetchone()[0]}
+    (w/'assembly/benchmark_input_union.json').write_text(json.dumps(rec,sort_keys=True,indent=2)+'\n');print(json.dumps(rec,sort_keys=True))

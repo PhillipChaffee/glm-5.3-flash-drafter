@@ -1,0 +1,264 @@
+"""Small synthetic controls outside any capture Volume or accepted dataset."""
+import copy
+from datetime import datetime, timezone
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import cap_contract as c
+
+PROGRAM = """```fortran
+program example
+  implicit none
+  integer, parameter :: n = 50
+  real :: values(n)
+  call random_number(values)
+  print *, values
+end program example
+```"""
+
+
+def probe(k, p, tok):
+    top = {"id": 11 if tok != 11 else 12, "rank": 1, "logprob": -.2}
+    return {"row": p - 1 + k, "output_offset": k, "chosen": {"id": tok, "rank": 3, "logprob": -2.5},
+            "top": [top, {"id": 10 if tok != 10 else 9, "rank": 2, "logprob": -2.0}]}
+
+
+def fake_raw(i, stage, p, ids, history):
+    turn = stage["turns"][i]
+    raw = {k: turn[k] for k in ("turn_id", "user_ordinal", "source_message_index", "domain", "split",
+                                "generation_seed", "user_text_sha256")}
+    return {**raw, "family_id": c.FAMILY, "source_revision": c.SOURCE_REV, "source_row": 1067826,
+            "admission_order": 16, "generation_recipe_sha256": c.GEN_DIGEST, "stage_sha256": c.STAGE_DIGEST,
+            "capture_recipe_sha256": c.sha(c.canonical(c.capture_recipe(stage))), "request_id": "synthetic-control",
+            "prompt_token_ids": p, "generated_ids": ids, "finish_reason": "stop", "stop_reason": ids[-1],
+            "terminal_label": ids[-1], "boundaries": [43, 44, 45], "decoder_indices": [42, 43, 44],
+            "history_proof": history, "native_logprobs_mode": "raw_logprobs",
+            "native_logprobs": [probe(k, len(p), ids[k]) for k in c.offsets(len(ids))]}
+
+
+def fixture(stage, renderer):
+    # Deliberately noncanonical BPE: generated IDs are preserved; only the later template is re-encoded.
+    ids = sum((renderer.encode(ch) for ch in "logic Ω"), []) + [154842] + renderer.encode("\n\n" + PROGRAM + "\n") + [154827]
+    return fake_raw(0, stage, renderer.opening(stage), ids, None)
+
+
+def refused(fn, *errors):
+    try:
+        fn()
+    except errors:
+        return
+    raise AssertionError("negative control unexpectedly passed")
+
+
+def exercise(stage, renderer):
+    from cap_history import Hold
+    from cap_launch import admit, plan, RATES
+    from cap_worker import probes_for
+    raw = fixture(stage, renderer)
+    ids = raw["generated_ids"]
+    follow, witness = renderer.successor(stage, raw)
+    c.require(renderer.encode(renderer.decode(ids)) != ids and witness["semantic_witness"]["array"] == "values" and
+              stage["turns"][1]["user_content"] in renderer.decode(follow), "noncanonical generated history test")
+    cases = {"no_closing_think": renderer.encode(PROGRAM) + [154827],
+             "duplicate_think": [154842] + ids, "missing_program": renderer.encode("No.") + [154842, 13, 154827],
+             "old_detail_absent": [154842] + renderer.encode(PROGRAM.replace("n = 50", "n = 5")) + [154827],
+             "only_one_element_printed": [154842] + renderer.encode(PROGRAM.replace("print *, values", "print *, values(1)")) + [154827],
+             "observation": ids[:-1] + [154829], "nested_control": [154828] + ids,
+             "invalid_utf8": [renderer.tokenizer.token_to_id("ÿ")] + ids,
+             "spelled_role_marker": sum((renderer.encode(ch) for ch in "<|user|>"), []) + ids,
+             "previous_average_present": [154842] + renderer.encode(PROGRAM + "\nThe average is already computed.") + [154827],
+             "over_context": renderer.encode(" note" * 8300) + ids}
+    for candidate in cases.values():
+        refused(lambda: renderer.successor(stage, {**raw, "generated_ids": candidate, "stop_reason": candidate[-1]}), Hold)
+    for finish, reason, output in [("length", 154827, ids), ("stop", 154829, ids), ("abort", None, ids),
+                                   ("stop", None, ids), ("stop", 154827, [154827] + ids), ("stop", "eos", ids)]:
+        refused(lambda: c.check_stop(output, finish, reason), ValueError)
+    c.check_stop([154820], "stop", None)
+    refused(lambda: c.check_ids([True], c.MAX_PROMPT), ValueError)
+    # Write no approval or reservation. The positive gate below is pure in-memory arithmetic.
+    now = time.time()
+    stamp = lambda delta: datetime.fromtimestamp(now + delta, timezone.utc).isoformat()
+    approval = {"decision": "authorize-one-native-qualification", "authorized_by": "synthetic test",
+                "authorization_ref": "TEST", "billing_evidence_ref": "TEST", "retention_owner": "TEST",
+                "run_id": c.RUN, "experiment_id": c.EXPERIMENT, "plan_sha256": c.sha(c.canonical(plan())),
+                "ledger_sha256": "test-only", "volume": c.VOLUME, "incremental_hard_cap_usd": str(c.HARD_CAP),
+                "cumulative_cap_usd": str(c.CUMULATIVE_CAP), "retention_max_days": 30,
+                "provider_billing_and_idle_capacity_checked": True, "authoritative_reservation_exclusive": True,
+                "one_readback_only": True, "training_authorized": False, "turn_limit": 2,
+                "issued_utc": stamp(-1), "expires_utc": stamp(3700), "rates_checked_utc": stamp(-2), "rate_usd": RATES}
+    historical = c.HERE / "historical-budget.json"
+    c.require(c.digest(historical) == "d251980357ff8569ada67a0d4c10b1ff2ca08e057147a0631106781d0194bdce",
+              "historical control ledger changed")
+    old = c.json_file(historical)
+    ledger = {**old, "spent_usd": float(c.EXPECTED_SPENT), "storage_gib": .00003, "cap_usd": str(c.CUMULATIVE_CAP),
+              "cap_approvals": [{"new_cap_usd": str(c.CUMULATIVE_CAP), "reason": "synthetic"}],
+              "reservations": {c.RUN: {"stage": "stage_4", "estimated_usd": str(c.HARD_CAP), "reserved_at": stamp(-2)}}}
+    gate = lambda a, b: admit(a, b, "test-only", now, starting=True)
+    gate(approval, ledger)
+    failures = [({}, ledger), (approval, old), (approval, {**ledger, "spent_usd": float(c.EXPECTED_SPENT + 1)}),
+                (approval, {**ledger, "reservations": {}}), ({**approval, "expires_utc": stamp(120)}, ledger),
+                ({**approval, "turn_limit": 200}, ledger), ({**approval, "issued_utc": stamp(-601)}, ledger),
+                ({**approval, "rate_usd": {**RATES, "egress_gib": ".2"}}, ledger),
+                ({**approval, "plan_sha256": "changed"}, ledger)]
+    for a, b in failures:
+        refused(lambda: gate(a, b), ValueError, KeyError)
+    log = {22: SimpleNamespace(rank=1, logprob=-.2), 33: SimpleNamespace(rank=2, logprob=-2.),
+           44: SimpleNamespace(rank=3, logprob=-2.5)}
+    lp = probes_for(SimpleNamespace(logprobs=[log] * 12), 97, [22] * 4 + [44] + [22] * 7)
+    c.require(any(e["chosen"]["id"] != e["top"][0]["id"] for e in lp) and lp[0]["row"] == 96 and
+              lp[-1]["row"] == 107, "native chosen and top alignment control")
+    broken = copy.deepcopy(lp)
+    broken[0]["chosen"]["logprob"] = float("nan")
+    refused(lambda: c.check_probes(broken, 97, [22] * 4 + [44] + [22] * 7), ValueError)
+    return {"history_holds": list(cases), "stop_negative_controls": 6, "budget_negative_controls": len(failures),
+            "strict_utf8_and_noncanonical_generated_BPE": "pass", "sampled_non_top1_and_terminal_probe": "pass",
+            "native_nonfinite_probability_rejected": True}
+
+
+def get_control(producer, receipts):
+    """Exercise the actual get path with a read-only local stand-in; no SDK or network."""
+    import io
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+    import cap_launch as launch
+    import cap_readback as readback
+    recipe = receipts[0]["capture_recipe_sha256"]
+    fixture_approval = producer / "test-approval.dat"
+    fixture_approval.write_bytes(b"THIS IS AN OFFLINE TEST")
+    mock_id = "synthetic-volume"
+    call = {"run_id": c.RUN, "recipe": recipe, "approval_sha256": c.digest(fixture_approval), "volume_id": mock_id,
+            "turn_limit": 2, "app": "TEST", "call": "TEST"}
+    c.put_json(producer / "allocation.json", {**call, "image": c.IMAGE})
+    c.put_json(producer / "runtime.json", {"runtime_template_sha256": c.ASSETS["chat_template.jinja"],
+               "tokenizer_sha256": c.ASSETS["tokenizer.json"], "vllm": "0.34.0", "boundaries": [43, 44, 45],
+               "weights_volume_id": c.WEIGHTS_ID, "weight_metadata_matches": 62})
+    result = {"run_id": c.RUN, "volume_id": mock_id, "recipe": recipe, "status": "stopped_pair", "turns": receipts}
+    result_sha = c.put_json(producer / "result.json", result)
+    class Volume:
+        object_id = mock_id
+        def hydrate(self):
+            pass
+        def listdir(self, key):
+            return [SimpleNamespace(path=key + "/" + f.name, size=f.stat().st_size, type=SimpleNamespace(name="FILE"))
+                    for f in producer.iterdir() if f.is_file()]
+        def read_file(self, key):
+            with (producer / key.removeprefix(c.RUN + "/")).open("rb") as f:
+                while chunk := f.read(2**16):
+                    yield chunk
+    def lookup(name, **kwargs):
+        c.require(name == c.VOLUME and kwargs == {"version": 2, "environment_name": "main", "create_if_missing": False},
+                  "get requested a mutable or different volume")
+        return Volume()
+    modal = SimpleNamespace(Volume=SimpleNamespace(from_name=lookup))
+    for suffix in ("good", "bad"):
+        control = producer / ("independent-" + suffix)
+        control.mkdir()
+        c.put_json(control / "call.json", call)
+        c.put_json(control / "closed.json", {"call": "TEST", "worker_returned": True})
+        c.put_json(control / "worker-result.json", {"result_sha256": result_sha})
+        args = ({"expires_utc": datetime.fromtimestamp(time.time() + 700, timezone.utc).isoformat()},
+                {"capture_recipe_sha256": recipe}, c.digest(fixture_approval))
+        with patch.object(launch, "authorized", return_value=args), patch.object(launch, "modal_client", return_value=modal), \
+             patch.object(launch, "CONTROL", control), patch.object(readback, "ROOT", control / "readback"):
+            if suffix == "bad":
+                victim = producer / receipts[1]["file"]
+                with victim.open("r+b") as f:
+                    f.seek(-1, 2)
+                    byte = f.read(1)[0]
+                    f.seek(-1, 2)
+                    f.write(bytes([byte ^ 1]))
+                refused(lambda: readback.fetch(fixture_approval), ValueError)
+                c.require(not (control / "readback/volume-get.json").exists(), "corrupt get published a receipt")
+            else:
+                with redirect_stdout(io.StringIO()):
+                    readback.fetch(fixture_approval)
+                c.require(readback.markers(control / "readback") == receipts, "mock volume get changed records")
+    return producer / "independent-good/readback"
+
+
+def tiny_teacher(root, torch, save_file):
+    """Chosen != top-1, with an independent four-class log-softmax and an intentionally shifted capture."""
+    import math
+    from safetensors import safe_open
+    from cap_teacher import compare
+    h = torch.zeros(12, 3, 4, dtype=torch.bfloat16)
+    values = [2., 1.5, 1., .5]
+    ids, probes = [], []
+    for k in range(12):
+        row = [1 if j == k % 4 else -1 for j in range(4)]
+        h[k, 2] = torch.tensor(row)
+        logits = [v * x for v, x in zip(values, row, strict=True)]
+        log_z = math.log(sum(math.exp(v) for v in logits))
+        ranked = sorted(range(4), key=lambda j: -logits[j])
+        options = [{"rank": rank, "id": tok, "logprob": logits[tok] - log_z} for rank, tok in enumerate(ranked, 1)]
+        chosen = options[2 if k == 4 else 0]
+        ids.append(chosen["id"])
+        probes.append({"output_offset": k, "row": k, "chosen": chosen, "top": options[:2]})
+    f = root / "mini.safetensors"
+    save_file({"head": torch.diag(torch.tensor(values, dtype=torch.bfloat16))}, str(f))
+    with safe_open(str(f), framework="pt", device="cpu") as tensors:
+        args = (tensors.get_slice("head"), torch.ones(4, dtype=torch.bfloat16), 1e-5, "cpu")
+        raw = {"turn_id": "tiny-control", "native_logprobs": probes, "generated_ids": ids}
+        ok = compare(raw, h, *args)
+        shifted = compare(raw, torch.roll(h, 1, dims=0), *args)
+    c.require(ok["passed"] and ok["has_sampled_non_top1_probe"] and ok["top1_exact"] == 12 and not shifted["passed"],
+              "independent tiny teacher oracle or shifted-row rejection failed")
+    return {"classes": 4, "positions": 12, "max_error": ok["max_logprob_error"], "shifted_rows_rejected": True}
+
+
+def smoke():
+    from cap_history import Renderer
+    from cap_readback import seal
+    from cap_worker import persist_turn
+    import torch
+    from safetensors.torch import save_file
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    stage = c.frozen_stage()
+    renderer = Renderer(c.HERE / "assets")
+    with tempfile.TemporaryDirectory(prefix="SYNTHETIC-not-calibration-", dir=c.HERE / "tmp") as tmp:
+        root = Path(tmp).resolve()
+        c.put_json(root / "recipe.json", c.capture_recipe(stage))
+        events = []
+        first = fixture(stage, renderer)
+        digest, receipts = None, []
+        for i in (0, 1):
+            if i == 0:
+                r = first
+            else:
+                prompt, hist = renderer.successor(stage, c.json_file(root / (c.turn_stem(0) + ".json")))
+                hist["predecessor_raw_sha256"] = digest
+                r = fake_raw(1, stage, prompt, [154820], hist)
+                r["stop_reason"] = None
+            seq = r["prompt_token_ids"] + r["generated_ids"][:-1]
+            src = root / "source.safetensors"
+            save_file({"token_ids": torch.tensor(seq, dtype=torch.int64),
+                       "hidden_states": torch.zeros((len(seq), 3, 4096), dtype=torch.bfloat16)}, str(src))
+            def commit():
+                events.append(("commit", i))
+            def cleanup(path):
+                c.require((root / (c.turn_stem(i) + ".committed.json")).is_file(), "cleanup before durable marker")
+                events.append(("cleanup", i))
+                Path(path).unlink()
+            if i == 0:
+                reject = root / "simulated-failure"
+                reject.mkdir()
+                refused(lambda: persist_turn(reject, src, r.copy(), 0, lambda: (_ for _ in ()).throw(IOError("commit")),
+                                             cleanup, time.monotonic() + 15), IOError)
+                c.require(src.exists() and not events and not (reject / (c.turn_stem(0) + ".committed.json")).exists(),
+                          "failed commit lost spool or published marker")
+            m = persist_turn(root, src, r, i, commit, cleanup, time.monotonic() + 15)
+            digest = m["raw_sha256"]
+            receipts.append(m)
+        downloaded = get_control(root, receipts)
+        manifest = seal(downloaded, expect_get=False)
+        refused(lambda: seal(downloaded, expect_get=False), FileExistsError)
+        c.require(events == [(e, i) for i in (0, 1) for e in ("commit", "commit", "cleanup")], "commit order")
+        return {"status": "synthetic_native_seal_pass", "real_volume_get": False, "actual_engine_records": 0,
+                "actual_training": False, "native_reader": "c1b6c149", "synthetic_turns_read": 2,
+                "terminal_only_second_completion": True, "manifest_sha256": manifest,
+                "original_commit_failure_preserves_spool": True, "immutable_reseal_rejected": True,
+                "local_volume_get_standin": "separate destination passed; modified byte rejected",
+                "tiny_teacher_control": tiny_teacher(root, torch, save_file),
+                "events": events}

@@ -1,0 +1,88 @@
+"""Read a single reviewed family from the published user-only files, never raw source conversations."""
+from pathlib import Path
+import shutil
+import cap_contract as c
+
+
+def extract():
+    import duckdb
+    from importlib.metadata import version
+    c.require(version("duckdb") == "2.0.1", "use the frozen CPU render environment")
+    release = c.BATCH / "release.json"
+    c.require(c.digest(release) == c.RELEASE, "batch release changed")
+    files = c.json_file(release)["payloads"]
+    paths = ("queues/receipt.json", "queues/admission/policy.json", "queues/admission/training_order.parquet",
+             "queues/calibration/first-200.parquet", "data/calibration/first-200.parquet")
+    pins = {}
+    for rel in paths:
+        path = c.BATCH / rel
+        pins[rel] = c.digest(path)
+        c.require(files[rel] == {"sha256": pins[rel], "bytes": path.stat().st_size}, "changed input: " + rel)
+    queue = c.json_file(c.BATCH / paths[0])
+    c.require(c.sha(c.canonical(queue["recipe"])) == queue["recipe_sha256"] == c.GEN_DIGEST and
+              queue["source_revision"] == c.SOURCE_REV and queue["root_seed"] == 42, "queue recipe or seed changed")
+    policy = c.json_file(c.BATCH / paths[1])
+    c.require(policy["table_sha256"] == pins[paths[2]] and policy["checkpoints"]["200"]["planned_turns"] == 246,
+              "admission projection changed")
+    with duckdb.connect(":memory:", config={"threads": 1, "autoinstall_known_extensions": False,
+                                           "autoload_known_extensions": False, "max_temp_directory_size": "0B"}) as db:
+        def data(rel, cols, extra=""):
+            return db.execute(f"SELECT {cols} FROM read_parquet(?) WHERE family_id=? AND source_row=1067826 {extra}",
+                              [str(c.BATCH / rel), c.FAMILY]).fetchall()
+        c.require(data(paths[2], "admission_order,train_order,logical_shard,queue_order,calibration") ==
+                  [(16, 16, 1, 6, True)], "wrong admission entry")
+        c.require(data(paths[3], "train_order,source,split,prefix_turns,prompt_len,dispatch_authorized") ==
+                  [(16, "mlabonne/ultrachat_200k_sft", "train", 3, 97, False)], "wrong calibration entry")
+        fields = ("user_ordinal,source_message_index,logical_turn_id,user_content,user_text_sha256,"
+                  "generation_seed,offline_opening_ids,offline_opening_length,domain,split,logical_shard,"
+                  "queue_order,train_order,admission_order,dispatch_authorized,requires_accepted_predecessor,"
+                  "parent_user_ordinal,recheck_after_regeneration")
+        rows = data(paths[4], fields, "AND user_ordinal IN (0,1) ORDER BY user_ordinal")
+    c.require(len(rows) == 2, "missing source turns")
+    turns = []
+    for i, row in enumerate(rows):
+        ordinal, msg, turn, text, text_sum, seed, ids, length, *flags = row
+        c.require((ordinal, msg, turn) == (i, 2 * i, f"{c.FAMILY}:t{i}") and
+                  seed == c.generation_seed(i) and c.sha(text.encode()) == text_sum.hex(), "turn provenance differs")
+        c.require(flags == ["code", "train", 1, 6, 16, 16, False, bool(i), 0 if i else None, bool(i)],
+                  "wrong split, order or dependency")
+        c.require((i == 0 and length == len(ids) == 97 and c.ids_digest(ids) ==
+                   "5f657756f3e291c7cb60828de64eead993de1dfe5b7b0aca3eb7c2f9aac55c48")
+                  or (i == 1 and ids is None and length is None), "unexpected source opening IDs")
+        turns.append(dict(turn_id=turn, user_ordinal=i, source_message_index=msg, user_content=text,
+                          user_text_sha256=text_sum.hex(), generation_seed=seed, offline_opening_ids=ids,
+                          requires_accepted_predecessor=bool(i), domain="code", split="train"))
+    weights = c.HERE.parent / "evidence/target-weight-metadata.json"
+    c.require(c.digest(weights) == c.WEIGHT_EVIDENCE, "weight identity receipt changed")
+    evidence = c.json_file(weights)
+    c.require(evidence["matches"] == 62 and evidence["volume_id"] == c.WEIGHTS_ID and
+              evidence["model_pin"] == c.MODEL_REV, "weight identity incomplete")
+    return dict(schema="batch001-qualified-input-v1", release_sha256=c.RELEASE, pinned_inputs=pins,
+                family_id=c.FAMILY, source_row=1067826, logical_shard=1, admission_order=16, train_order=16,
+                queue_order=6, source_revision=c.SOURCE_REV, selection_kind="calibration-member-diagnostic",
+                dispatch_authorized=False, generation_recipe=queue["recipe"], turns=turns,
+                weight_evidence_sha256=c.WEIGHT_EVIDENCE,
+                weights=[[Path(r["weight_key"]).name, r["declared_weight_bytes"], r["download_sidecar_sha256"],
+                          r["pin_lfs_sha256"]] for r in evidence["shards"]])
+
+
+def freeze():
+    stage = extract()
+    path = c.HERE / "stage.json"
+    if not path.exists():
+        c.put_json(path, stage)
+    c.require(path.read_bytes() == c.canonical(stage) + b"\n", "frozen stage differs from release")
+    assets = c.HERE / "assets"
+    assets.mkdir(exist_ok=True)
+    for name, wanted in c.ASSETS.items():
+        source = c.REPO / "reference/glm-5.3-flash" / name
+        c.require(c.digest(source) == wanted, "reference asset changed: " + name)
+        if not (assets / name).exists():
+            with source.open("rb") as src, (assets / name).open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+        c.require(c.digest(assets / name) == wanted, "stage asset changed: " + name)
+    return stage
+
+
+if __name__ == "__main__":
+    print("frozen stage", c.sha(c.canonical(freeze())))

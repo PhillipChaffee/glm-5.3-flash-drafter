@@ -1,0 +1,213 @@
+{
+  "agent_agreement_by_field": {
+    "answer": 398,
+    "context": 398,
+    "disposition": 398,
+    "domain": 398,
+    "instruction": 400
+  },
+  "audit_metric_scope": "These unweighted figures describe 50 sample cases per source, not deployment frequency or a population-weighted error rate. Reviewers are agents, not audited humans.",
+  "eligible_by_domain": {
+    "chat": 118,
+    "code": 102,
+    "math": 132,
+    "stem": 23
+  },
+  "full_disagreements": 6,
+  "hint_coverage": {
+    "correct_non_abstain": 124,
+    "non_abstain": 142,
+    "non_abstain_accuracy": 0.8732394366197183,
+    "total": 400,
+    "wilson_95pct_if_iid": [
+      0.8085,
+      0.9183
+    ]
+  },
+  "per_source": {
+    "HuggingFaceH4/orca-math-word-problems-200k": {
+      "eligible": 49,
+      "review": 1
+    },
+    "HuggingFaceH4/ultrafeedback_binarized": {
+      "eligible": 41,
+      "exclude": 6,
+      "review": 3
+    },
+    "Post-training-Data-Flywheel/AutoIF-instruct-61k": {
+      "eligible": 44,
+      "exclude": 5,
+      "review": 1
+    },
+    "meta-math/MetaMathQA": {
+      "eligible": 50
+    },
+    "mlabonne/lmsys-arena-human-preference-55k-sharegpt": {
+      "eligible": 46,
+      "exclude": 4
+    },
+    "mlabonne/ultrachat_200k_sft": {
+      "eligible": 46,
+      "exclude": 4
+    },
+    "openbmb/UltraInteract_sft": {
+      "eligible": 49,
+      "exclude": 1
+    },
+    "theblackcat102/evol-codealpaca-v1": {
+      "eligible": 50
+    }
+  },
+  "release": "No automatic eligibility, training selection or GPU dispatch. Follow-ups must be evaluated again on regenerated history.",
+  "reviewed_dispositions": {
+    "eligible": 375,
+    "exclude": 20,
+    "review": 5
+  },
+  "reviewed_domains": {
+    "chat": 135,
+    "code": 105,
+    "math": 134,
+    "stem": 23,
+    "unknown": 3
+  },
+  "reviewed_field_totals": {
+    "answer": {
+      "en": 200,
+      "neutral": 193,
+      "non_en": 2,
+      "unknown": 5
+    },
+    "context": {
+      "external": 10,
+      "missing": 8,
+      "present": 381,
+      "unknown": 1
+    },
+    "disposition": {
+      "eligible": 375,
+      "exclude": 20,
+      "review": 5
+    },
+    "domain": {
+      "chat": 135,
+      "code": 105,
+      "math": 134,
+      "stem": 23,
+      "unknown": 3
+    },
+    "instruction": {
+      "en": 399,
+      "unknown": 1
+    }
+  },
+  "sample_manifest_sha256": "f6d45eb531430a643b1557690afba000570575d2f3d0380159efa7cf47b43664",
+  "sample_size": 400,
+  "source_balanced": true,
+  "task_confusion": {
+    "chat": {
+      "chat": 6,
+      "code": 1,
+      "math": 0,
+      "stem": 1,
+      "unknown": 0
+    },
+    "code": {
+      "chat": 2,
+      "code": 50,
+      "math": 5,
+      "stem": 1,
+      "unknown": 0
+    },
+    "math": {
+      "chat": 5,
+      "code": 2,
+      "math": 66,
+      "stem": 0,
+      "unknown": 0
+    },
+    "stem": {
+      "chat": 1,
+      "code": 0,
+      "math": 0,
+      "stem": 2,
+      "unknown": 0
+    },
+    "unknown": {
+      "chat": 121,
+      "code": 52,
+      "math": 63,
+      "stem": 19,
+      "unknown": 3
+    }
+  },
+  "task_metrics": {
+    "chat": {
+      "precision": 0.75,
+      "precision_95pct_wilson": [
+        0.4093,
+        0.9285
+      ],
+      "predicted": 8,
+      "recall": 0.044444444444444446,
+      "recall_95pct_wilson": [
+        0.0205,
+        0.0936
+      ],
+      "reviewed_as": 135,
+      "true_positive": 6
+    },
+    "code": {
+      "precision": 0.8620689655172413,
+      "precision_95pct_wilson": [
+        0.7507,
+        0.9284
+      ],
+      "predicted": 58,
+      "recall": 0.47619047619047616,
+      "recall_95pct_wilson": [
+        0.3832,
+        0.5709
+      ],
+      "reviewed_as": 105,
+      "true_positive": 50
+    },
+    "math": {
+      "precision": 0.9041095890410958,
+      "precision_95pct_wilson": [
+        0.815,
+        0.9528
+      ],
+      "predicted": 73,
+      "recall": 0.4925373134328358,
+      "recall_95pct_wilson": [
+        0.4093,
+        0.5762
+      ],
+      "reviewed_as": 134,
+      "true_positive": 66
+    },
+    "stem": {
+      "precision": 0.6666666666666666,
+      "precision_95pct_wilson": [
+        0.2077,
+        0.9385
+      ],
+      "predicted": 3,
+      "recall": 0.08695652173913043,
+      "recall_95pct_wilson": [
+        0.0242,
+        0.268
+      ],
+      "reviewed_as": 23,
+      "true_positive": 2
+    }
+  },
+  "unweighted_cohen_kappa_by_field": {
+    "answer": 0.9903302228883626,
+    "context": 0.9481361426256077,
+    "disposition": 0.958525584530043,
+    "domain": 0.9928663783494581,
+    "instruction": 1.0
+  }
+}

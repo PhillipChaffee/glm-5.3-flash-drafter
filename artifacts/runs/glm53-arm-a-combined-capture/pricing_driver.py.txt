@@ -1,0 +1,139 @@
+"""Price only successfully verified, durably written generated examples."""
+
+import datetime
+import hashlib
+import json
+import math
+import sys
+from pathlib import Path
+
+ALL_NODE_RATE_S = 4 * 0.001386 + 8 * 0.0000131 + 96 * 0.00000222
+STORAGE_RATE = 0.09
+CASES = ((5, 5), (10, 10), (50, 50), (100, 100), (10, 50))
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def plan(run, previous):
+    q = run.get("qualification", {})
+    if run.get("status") != "verified" or q.get("passed") is not True:
+        raise ValueError("No qualifying measured combined-capture price.")
+    batches = run["batches"]
+    if not batches:
+        raise ValueError("No durable batch.")
+    accepted=attempted=train=total=bytes_total=accepted_all=cancelled=0
+    times=[]
+    for b in batches:
+        rows = b["records"]
+        if len(rows) != b["responses"] or not rows: raise ValueError("Incomplete batch.")
+        batch_train=0
+        for r in rows:
+            if r["feature_rows"] != r["prompt_len"]+r["output_len"]-1: raise ValueError("Feature/label alignment mismatch.")
+            expected = r["output_len"] if r["split"]=="train" and r["finish_reason"]=="stop" else 0
+            if expected!=r["usable_training_labels"]: raise ValueError("Train yield mismatch.")
+            if r["finish_reason"]=="stop":
+                accepted+=1
+                bytes_total+=r["stored_bytes"]
+                accepted_all+=r["output_len"]
+            total+=r["output_len"]
+            batch_train+=expected
+        if batch_train!=b["usable_train_tokens"] or not math.isfinite(b["elapsed_seconds"]) or b["elapsed_seconds"]<=0:
+            raise ValueError("Invalid batch accounting.")
+        n_cancelled=len(b.get("cancelled_at_deadline",[]))
+        if b.get("attempts",len(rows))!=len(rows)+n_cancelled:raise ValueError("Unaccounted request in batch.")
+        train+=batch_train; attempted+=len(rows)+n_cancelled;cancelled+=n_cancelled
+        times.append((b["elapsed_seconds"],batch_train))
+    if train<=0: raise ValueError("No usable training tokens.")
+    seconds=sum(t for t,_ in times)
+    gen_cost=1e6*seconds*ALL_NODE_RATE_S/train
+    per_batch=[1e6*t*ALL_NODE_RATE_S/n for t,n in times if n>0]
+    previous_rates=previous["per_million_usd"]
+    trainer=previous_rates["train_exposures"]
+    old_prep=previous_rates["generate_fresh_usable_train_tokens_gpu"]+previous_rates["capture_fresh_usable_train_tokens_gpu"]
+    gb_per_m=bytes_total/2**30/train*1e6
+    rows=[]
+    for unique,exposure in CASES:
+        rows.append({"fresh_millions":unique,"exposure_millions":exposure,"prep":unique*gen_cost,
+                     "training":exposure*trainer,"total":unique*gen_cost+exposure*trainer,
+                     "previous_two_pass":unique*old_prep+exposure*trainer,
+                     "cache_gib":unique*gb_per_m,"cache_cost_one_month":unique*gb_per_m*STORAGE_RATE})
+    return dict(usable_targets=train,attempted_turns=attempted,accepted_turns=accepted,cancelled_turns=cancelled,all_generated=total,
+                accepted_tokens_all_splits=accepted_all,byte_count=bytes_total,wall_seconds=seconds,
+                per_second=train/seconds,usd_per_m_fresh=gen_cost,usd_per_m_exposure=trainer,
+                old_prep_usd_per_m=old_prep,batch_usd_per_m=per_batch,
+                batch_facts=[{"seconds":t,"train_tokens":n} for t,n in times],
+                run_list_compute_usd=run["elapsed_seconds"]*ALL_NODE_RATE_S,
+                setup_usd=run["engine_setup_seconds"]*ALL_NODE_RATE_S,
+                training_assumption=previous["measured_training_proxy"],rows=rows)
+
+
+def render(measured, run, submission):
+    m=measured; q=run["qualification"]; hs=q["hf_reference_by_decoder"]; rp=q["decode_vs_replay_by_decoder"]
+    yieldpct=100*m["usable_targets"]/m["all_generated"]
+    message=[
+        "# Arm A cost with one-pass generation and feature capture", "",
+        f"GLM-5.3-Flash generated responses and saved the raw features for Arm A in the same vLLM {run['vllm']} run on four H200s. "
+        f"Collection cost ${m['usd_per_m_fresh']:.2f} per million usable training tokens in this sample. "
+        f"One drafter training pass adds an estimated ${m['usd_per_m_exposure']:.2f} per million exposures.", "",
+        "## Projected compute at the pilot rate", "",
+        "| Fresh supervised tokens | Training exposures | Generate and capture | Train | Combined total | Previous two-pass estimate |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in m["rows"]:
+        message.append(f"| {r['fresh_millions']}M | {r['exposure_millions']}M | ${r['prep']:,.0f} | ${r['training']:,.0f} | ${r['total']:,.0f} | ${r['previous_two_pass']:,.0f} |")
+    message+=["","Reusing 10M supervised tokens for five passes gives 50M training exposures. The response tokens and their features are created once.",
+              "", "## What the run actually verified", "",
+              f"- Selected completed decoder outputs `42, 43, 44` via auxiliary boundaries `43, 44, 45`. The last vector also supplies the teacher before final RMSNorm.",
+              f"- For the diagnostic request, the file had {q['feature_shape'][0]} rows, three BF16 vectors per row, and the exact input IDs, including generated inputs. "
+              f"The trainer's anchor code identified all {q['training_labels_including_last']} generated labels, including the final token from the preceding row.",
+              f"- Compared all three layers against independent Transformers prompt features. Minimum same-position cosine: {min(s['min_cos'] for s in hs.values()):.5f}. "
+              f"On teacher-forced replay of the generated sequence the minimum decode-row cosine was {min(s['min_cos'] for s in rp.values()):.5f}.",
+              f"- Reconstructed next-token probabilities with the real target norm and output head. Top-1 matched {q['teacher_top1_match']}/{q['generated_tokens']} native greedy tokens. "
+              f"The worst absolute chosen-token log-probability difference was {q['teacher_chosen_logp_max_error']:.4f}.",
+              "", "## What the cost includes", "",
+              f"- {m['attempted_turns']} previously unused prompt families entered the timed run. "
+              f"Finished requests returned {m['all_generated']:,} output tokens; {m['cancelled_turns']} requests were cancelled at the time limit. "
+              f"{m['accepted_turns']} responses finished normally. Only {m['usable_targets']:,} tokens were from completed responses in the training split ({yieldpct:.1f}% of finished-request output). Time spent on cancelled requests is included.",
+              f"- The {m['wall_seconds']:.2f} timed seconds include prompt processing, sampling, extraction, validation, file transfer, and Modal Volume commit. "
+              f"That is {m['per_second']:.2f} usable supervised tokens/s. The qualification replay did not enter this timer.",
+              f"- Used [Modal list rates](https://modal.com/pricing) for four H200s, eight CPU cores, and 96 GiB RAM (${ALL_NODE_RATE_S*3600:.2f}/node-hour). "
+              f"Cold engine initialization added ${m['setup_usd']:.2f} once in this run. Including failed attempts, "
+              f"the verification ledger recorded ${m['total_pilot_compute_usd']:.2f} of compute at the time this report was written.",
+              f"- Training is still a projection from 250,001 supervised tokens on one H200 with the same-width A drafter. No new drafter training or large data collection is included in this verification.",
+              "", "## Limits", "",
+              "- This is a small sample of max-effort responses. Long answers, rejected attempts, batch size, I/O contention, and the train/validation split affect the realized price.",
+              "- The old data-preparation projection used GPU time for generation plus a broad, 52-vector replay and included startup in those timings. The new preparation rate includes CPU and RAM, but separates startup. The old estimate is a planning reference, not a paired speed benchmark.",
+              f"- Storage is separate. At the pilot's byte/token ratio, keeping the entire 10M dataset for a full month would be about ${m['rows'][1]['cache_cost_one_month']:.2f} before free allowances. "
+              "Incremental serving tests, retries, and training validation are also separate.",
+              "", f"[Verification run](https://modal.com/apps/sela/main/{submission['app']}). "
+              "Source receipts, the submitted driver and per-batch token counts are in `artifacts/runs/glm53-arm-a-combined-capture/` in this worktree."]
+    if len(m["batch_usd_per_m"])>1:
+        message.insert(message.index("## Limits")+2, "Individual batch preparation estimates: "+", ".join(f"${c:,.2f}/M" for c in m["batch_usd_per_m"])+". The table pools seconds and usable tokens rather than averaging these rates.\n")
+    if "native_reference" in q:
+        same=q["native_reference"]["per_layer_bitwise_equal"]
+        message.insert(message.index("## What the cost includes")-1,
+                       f"- Independently read completed S0–S3 streams during the same native vLLM forward. "
+                       f"The connector's saved raw means matched bit-for-bit at {sum(same.values())}/{len(same)} layers for all {q['native_reference']['captured_positions_checked']} positions. "
+                       f"The historical Transformers/cache-and-replay compatibility gate was **{'passed' if q['historical_and_replay_gate_passed'] else 'not passed'}**. "
+                       "Treat this as a native-vLLM dataset, not as interchangeable rows to append to the old capture.")
+    if run.get("engine_kwargs",{}).get("enforce_eager"):
+        message.insert(message.index("## Limits")+2,
+                       "Timing used eager execution on four H200s so the independent worker tap could observe the actual forward pass. Compiled production throughput was not measured.\n")
+    return "\n".join(message)+"\n"
+
+
+if __name__=="__main__":
+    out,old,report=map(Path,sys.argv[1:4]);rid=sys.argv[4] if len(sys.argv)>4 else "raw-a-v1"
+    result=read_json(out/(rid+".json"));sub=read_json(out/(rid+"-call.json"))
+    estimate=plan(result,read_json(old))
+    estimate.update(as_of_utc=datetime.datetime.now(datetime.UTC).isoformat(),
+                    total_pilot_compute_usd=read_json(out/"budget.json")["spent_usd"],
+                    run_sha256=hashlib.sha256((out/(rid+".json")).read_bytes()).hexdigest(),
+                    prior_estimate_sha256=hashlib.sha256(old.read_bytes()).hexdigest())
+    (out/"combined_cost_estimate.json").write_text(json.dumps(estimate,indent=2,allow_nan=False)+"\n")
+    report.parent.mkdir(parents=True,exist_ok=True); report.write_text(render(estimate,result,sub))
+    print(f"Qualified; {estimate['usable_targets']:,} usable training targets, ${estimate['usd_per_m_fresh']:.2f}/M fresh.")
+    for row in estimate["rows"]: print(f"{row['fresh_millions']}M fresh, {row['exposure_millions']}M exposures: ${row['total']:,.0f}")
+    print("Report:",report.resolve())

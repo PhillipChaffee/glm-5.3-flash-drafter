@@ -1,0 +1,53 @@
+"""Read the funded replacement's independent evidence, settle the isolated view, and reconcile parent charges."""
+import argparse
+from datetime import UTC,datetime,timedelta
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from pilot_controller import CODE,QUEUES,CTL,HERE,RECORD,REPO,RUN,LEDGER,CLI,check,read,write_once
+from past_app import check_saved_stop
+
+def invoke(label,argv,env,allow_partial=False):
+    d=RECORD/"local-execution";d.mkdir(exist_ok=True)
+    with (d/(label+".log")).open("ab") as f:
+        proc=subprocess.run(argv,env=env,cwd=HERE,stdout=f,stderr=subprocess.STDOUT,check=False)
+    check(proc.returncode==0 or allow_partial and proc.returncode==2, f"{label} failed, exit={proc.returncode}; inspect {d/((label)+'.log')}")
+    return proc.returncode
+
+def export():
+    vol=read(CTL/"volume.json"); apps={read(f)["app"] for f in CTL.glob("*/app.json")}
+    start=datetime(2026,12,2,tzinfo=UTC);end=(datetime.now(UTC)+timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
+    states=json.loads(subprocess.check_output([CLI,"app","list","--json"],timeout=30))
+    current={a["app_id"]:a for a in states if a["app_id"] in apps or a["description"] in (RUN+"-interrupt",RUN+"-collect")}
+    stopped=read(CTL/"readback.intent.json")["stopped_apps"]
+    for app in apps:
+        if app not in current:check_saved_stop(stopped[app]);current[app]=stopped[app]
+    rows=json.loads(subprocess.check_output([CLI,"billing","report","--start",start.date().isoformat(),"--end",end.date().isoformat(),"-r","h","--show-resources","--json"],timeout=30))
+    chosen=[v for v in rows if v["object_id"] in apps|{vol["id"]} or v["description"] in (RUN+"-interrupt",RUN+"-collect")]
+    now=datetime.now(UTC);obj={"source":"modal-billing-report","run_id":RUN,"capture_id":vol["capture_id"],"volume_id":vol["id"],
+         "as_of_utc":now.isoformat(),"period_start_utc":start.isoformat(),"period_end_utc":end.isoformat(),"apps":list(current.values()),"billing_rows":chosen}
+    d=RECORD/"provider-exports";d.mkdir(exist_ok=True)
+    f=d/(now.strftime("%Y%m%dT%H%M%S%fZ")+".json");write_once(f,obj);return f
+
+def main():
+    base=HERE.parent
+    code=RECORD/"accounting/codec";view=RECORD/"accounting/view.json";py=HERE/"cpu-env/bin/python"
+    deps="/tmp/opencode-scratch/combined-regen-capture/collector-69640/deps"
+    env={**os.environ,"CUDA_VISIBLE_DEVICES":"","PYTHONDONTWRITEBYTECODE":"1","PYTHONSAFEPATH":"1","OMP_NUM_THREADS":"2","TOKENIZERS_PARALLELISM":"false","TRANSFORMERS_OFFLINE":"1","HF_HUB_OFFLINE":"1","PYTHONPATH":f"{code}:{CODE}:{deps}"}
+    down=read(RECORD/"volume-readback.json");check(down["run"]==RUN,"foreign get")
+    invoke("reader",[py,"-B","-m","gpu.modal_workers.calibration_readback",QUEUES,RECORD/"download/capture",RECORD/"reader-report"],env)
+    invoke("clock",[py,"-B",code/"pilot_observations.py",RECORD,QUEUES,"--capture-only"],env,True)
+    provider=export()
+    invoke("post-finances",[py,"-B",code/"pilot_settlement.py",RECORD,provider,"--ledger",view],env,True)
+    rc=invoke("observations",[py,"-B",code/"pilot_observations.py",RECORD,QUEUES,"--ledger",view,"--batch",REPO/"artifacts/datasets/open-perfectblend/batch-001"],env,True)
+    all_rows=Path(subprocess.check_output([sys.executable,"-B",str(HERE/"refresh_preceding_bills.py")],text=True).strip())
+    parent_env=env|{"PYTHONPATH":f"{base}:{CODE}:{deps}"}
+    invoke("combined-finances",[py,"-B",base/"pilot_replacement_transaction.py","reconcile","--v2-record",RECORD,"--ledger",LEDGER,
+                               "--host",HERE,"--provider",all_rows,"--apply"],parent_env,True)
+    name="step-5-combined.json" if rc==0 else "partial-observations.json"
+    p=RECORD/name;check(p.is_file(),f"expected {name}")
+    print(json.dumps({"capture_id":down["capture_id"],"evidence":str(p),"status":read(RECORD/"reader-report/report.json")["status"],
+                      "ten_worker_app_created":False}),flush=True)
+if __name__=="__main__":main()

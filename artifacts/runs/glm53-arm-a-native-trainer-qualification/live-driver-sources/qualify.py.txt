@@ -1,0 +1,84 @@
+"""CLI. The default mode has no Modal import or network path."""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+import cap_contract as c
+
+
+def offline(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto", "socket.bind", "subprocess.Popen"):
+        raise PermissionError("offline qualification mode blocks " + event)
+
+
+def dry_run():
+    from cap_history import Renderer
+    from cap_launch import plan
+    from cap_controls import exercise
+    from freeze_stage import extract
+    stage = c.frozen_stage()
+    c.require(extract() == stage, "packaged input is no longer identical to authenticated source")
+    renderer = Renderer(c.HERE / "assets")
+    ids = renderer.opening(stage)
+    p = plan()
+    bill = c.HIST / "billing_closeout.json"
+    c.require(c.digest(bill) == c.HISTORICAL_BILL, "historical expense evidence differs")
+    accounting = c.json_file(bill)["ledger"]
+    checks = exercise(stage, renderer)
+    c.require("modal" not in sys.modules and "vllm" not in sys.modules and "torch" not in sys.modules,
+              "lightweight dry-run imported a compute or Modal runtime")
+    return {"status": "offline_pass", "source": f"batch-001/train calibration row {stage['source_row']}, order 16",
+            "turns": [t["turn_id"] for t in stage["turns"]], "seeds": [t["generation_seed"] for t in stage["turns"]],
+            "opening_tokens": len(ids), "opening_ids_sha256_le_u32": c.ids_digest(ids), "stage_sha256": c.STAGE_DIGEST,
+            "plan_sha256": c.sha(c.canonical(p)), "capture_recipe_sha256": p["capture_recipe_sha256"],
+            "historical_spent_usd": accounting["spent_usd"], "historical_headroom_usd": accounting["remaining_usd"],
+            "incremental_cap_usd": str(c.HARD_CAP), "cumulative_cap_usd": str(c.CUMULATIVE_CAP),
+            "checks": checks, "modal_imported": False, "gpu_calls": 0, "actual_records": 0, "spend_usd": 0}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode")
+    for mode in ("dry-run", "plan", "smoke-seal", "seal"):
+        sub.add_parser(mode)
+    for mode in ("submit", "get"):
+        sub.add_parser(mode).add_argument("--approval", type=Path, required=True)
+    t = sub.add_parser("teacher")
+    t.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    t.add_argument("--resources-idle", action="store_true")
+    args = parser.parse_args()
+    mode = args.mode or "dry-run"
+    if mode not in ("submit", "get"):
+        sys.addaudithook(offline)
+    if os.environ.get("QUAL_RENDER_SITE"):
+        sys.path.append(os.environ["QUAL_RENDER_SITE"])
+    if mode == "dry-run":
+        value = dry_run()
+    elif mode == "plan":
+        from cap_launch import plan
+        value = plan()
+        value = {**value, "plan_sha256": c.sha(c.canonical(value))}
+    elif mode == "submit":
+        from cap_launch import submit
+        return submit(args.approval)
+    elif mode == "get":
+        from cap_readback import fetch
+        return fetch(args.approval)
+    elif mode == "seal":
+        from cap_readback import seal
+        value = {"sealed_native_manifest_sha256": seal()}
+    elif mode == "smoke-seal":
+        from cap_controls import smoke
+        value = smoke()
+    elif mode == "teacher":
+        from cap_teacher import run
+        value = run(args.device, args.resources_idle)
+    print(json.dumps(value, indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, TimeoutError) as exc:
+        sys.exit("HOLD: " + str(exc))

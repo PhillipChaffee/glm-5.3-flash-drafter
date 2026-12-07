@@ -1,0 +1,73 @@
+"""Usage: python scan_parents.py lineage_parent_texts.parquet parent_hits.parquet."""
+
+import argparse
+from pathlib import Path
+
+from io_util import HERE, db, dump, require, sha_file, store_parquet
+from matcher import PRIORITY
+from scan_common import rows_to_dict, scan_texts
+
+
+def run(source, dest):
+    source, dest = source.resolve(), dest.resolve()
+    evidence_path = dest.with_suffix(".evidence.parquet")
+    coverage_path = dest.with_suffix(".coverage.json")
+    require(len({source, dest, evidence_path, coverage_path}) == 4, "input/output paths must be distinct")
+    conn = db()
+    schema = {r[0]: r[1] for r in conn.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(source)]).fetchall()}
+    require(schema.get("parent_key") == schema.get("parent_text") == "VARCHAR", "expected parent_key VARCHAR, parent_text VARCHAR")
+    input_sha256 = sha_file(source)
+    conn.execute("""
+        CREATE TEMP TABLE parental AS SELECT parent_key, parent_text, unhex(sha256(parent_text)) AS user_text_sha256
+        FROM read_parquet(?)""", [str(source)])
+    require(sha_file(source) == input_sha256, "parent input changed while being read")
+    n, keys, nulls, blanks = conn.execute("SELECT count(*),count(DISTINCT parent_key),count(*) FILTER(WHERE parent_key IS NULL OR parent_text IS NULL),count(*) FILTER(WHERE regexp_full_match(parent_text,'[\\s\\p{Z}]*')) FROM parental").fetchone()
+    require(nulls == 0, f"{nulls} null parent keys/texts; cannot certify coverage")
+    conn.execute("CREATE TEMP TABLE distinct_parents AS SELECT user_text_sha256,parent_text,count(*) AS occurrences FROM parental GROUP BY ALL")
+    hashes, distinct_texts = conn.execute("SELECT count(DISTINCT user_text_sha256),count(*) FROM distinct_parents").fetchone()
+    require(hashes == distinct_texts, "parent text digest collision")
+    reader = db()
+    out = scan_texts(conn, reader.execute("""
+        SELECT unhex(sha256(parent_text)),parent_text,count(*) AS occurrences
+        FROM read_parquet(?) GROUP BY parent_text""", [str(source)]))
+    reader.close()
+    require(sha_file(source) == input_sha256, "parent input changed during scoring")
+    require(out["distinct_texts_scanned"] == hashes and out["input_occurrences_covered"] == n, "incomplete parent scan")
+    conn.execute("""
+        CREATE TEMP TABLE evidence AS SELECT DISTINCT p.parent_key,s.reason,s.benchmark_id,s.disposition,s.user_text_sha256 AS parent_text_sha256,
+               s.* EXCLUDE(reason,benchmark_id,disposition,user_text_sha256)
+        FROM parental p JOIN scores s USING(user_text_sha256)
+    """)
+    priority = "CASE reason " + " ".join(f"WHEN '{r}' THEN {i}" for i, r in enumerate(PRIORITY)) + " END"
+    conn.execute(f"""CREATE TEMP TABLE holds AS SELECT parent_key,reason,benchmark_id FROM evidence
+                     QUALIFY row_number() OVER (PARTITION BY parent_key,benchmark_id ORDER BY {priority},parent_text_sha256)=1""")
+    found, mismatch = conn.execute("""
+        WITH expected AS (SELECT t.user_text_sha256,r.benchmark_id FROM distinct_parents t
+                          JOIN read_parquet(?) r ON r.prompt_text=t.parent_text),
+        actual AS (SELECT user_text_sha256,benchmark_id FROM scores WHERE reason='confirmed_exact_whole')
+        SELECT count(*),count(*) FILTER(WHERE expected.benchmark_id IS NULL OR actual.benchmark_id IS NULL)
+        FROM expected FULL JOIN actual USING(user_text_sha256,benchmark_id)
+    """, [str(HERE / "benchmark_registry.parquet")]).fetchone()
+    require(mismatch == 0, "parent raw exact join mismatch")
+    store_parquet(conn, "evidence", evidence_path, "parent_key,benchmark_id,parent_text_sha256")
+    store_parquet(conn, "holds", dest, "parent_key,benchmark_id")
+    out.update({"source_sha256": input_sha256, "source": str(source), "input_rows": n, "distinct_parent_keys": keys,
+                "blank_text_rows": blanks, "distinct_exact_parent_texts": hashes, "output": str(dest),
+                "output_sha256": sha_file(dest), "evidence_sha256": sha_file(evidence_path),
+                "registry_sha256": sha_file(HERE / "benchmark_registry.parquet"), "shingles_sha256": sha_file(HERE / "shingle_frequencies.json.gz"),
+                "independent_distinct_exact_join": found, "independent_exact_symmetric_difference": mismatch,
+                "held_parent_keys": conn.execute("SELECT count(DISTINCT parent_key) FROM holds").fetchone()[0],
+                "held_parent_benchmark_pairs": conn.execute("SELECT count(*) FROM holds").fetchone()[0],
+                "reasons": rows_to_dict(conn.execute("SELECT reason,count(*) AS parent_benchmark_pairs FROM holds GROUP BY 1 ORDER BY 1"))})
+    conn.close()
+    dump(coverage_path, out)
+    print(f"{n} parent input rows; {out['held_parent_keys']} held parent keys; {out['held_parent_benchmark_pairs']} held key/benchmark pairs.", flush=True)
+    return out
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input_parquet", type=Path)
+    parser.add_argument("output_parquet", type=Path)
+    args = parser.parse_args()
+    run(args.input_parquet, args.output_parquet)

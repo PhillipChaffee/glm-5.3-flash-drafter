@@ -1,0 +1,266 @@
+{
+  "dispatch_authorized": false,
+  "estimated_families": 3700,
+  "expected": {
+    "additional_output_gib": 235.4226,
+    "compute_usd": "1612.46",
+    "longest_shard_hours_at_observed_rate": 8.054,
+    "one_get_usd": "9.42",
+    "paid_four_h200_worker_hours": 76.4094,
+    "positions_at_rounded_family_counts": "9492405.500",
+    "retention_30d_usd": "21.19",
+    "total_incremental_usd": "1643.07",
+    "total_output_gib_including_pilot": 248.1481,
+    "unrounded_per_position_compute_crosscheck_usd": "1611.53"
+  },
+  "measured": {
+    "as_of_utc": "2026-12-05T01:20:01.691081+00:00",
+    "budget_cutoffs_at_zero": 22,
+    "by_retained_reply_count": {
+      "chat": 19,
+      "code": 63,
+      "math": 58,
+      "stem": 44
+    },
+    "by_token_count": {
+      "chat": 34496,
+      "code": 264853,
+      "math": 53477,
+      "stem": 160277
+    },
+    "complete_unique_replies": 184,
+    "compute_usd_per_attempted_family": "0.4358002128",
+    "compute_usd_per_million_positions": "169.87",
+    "cutoffs_by_domain": {
+      "chat": 1,
+      "code": 17,
+      "math": 2,
+      "stem": 2
+    },
+    "dependent_turns_unattempted": 8,
+    "families_in_denominator": 200,
+    "logical_download_bytes": 13663951036,
+    "native_audit_status": "partial",
+    "positions_per_attempted_family": "2565.515",
+    "positions_per_billed_four_h200_worker_second": 34.511853447605844,
+    "positions_per_full_verified_wall_second": 4.920649762825435,
+    "sampled_peak_bytes": 13663952970,
+    "target_replies_per_100": {
+      "chat": 10,
+      "code": 40,
+      "math": 30,
+      "stem": 20
+    },
+    "unique_positions": 513103,
+    "whole_pilot_compute_usd": "87.16004256",
+    "whole_pilot_posted_usd": "87.16004607"
+  },
+  "operator_decision": {
+    "answer": "yes",
+    "natural_completion_qualified": false,
+    "production_capture_authorized": false,
+    "production_training_authorized": false,
+    "question": "May I use the time-limited result to prepare the Step 5 estimate?",
+    "scope": "estimate only"
+  },
+  "price_basis_sha256": {
+    "admission_order": "56e304368e0ca7299bcd929577eab8bbc79affa535ae367ea187560d9fa60959",
+    "finance": "91bc0bdcfdb097bfe9c9b972a3a1bef17b17afafa576d24a26092e7703f17c39",
+    "generator": "3f40a31c03508aa29c3c6bc448f7d70cf13d4797eda3a0983782256742224c33",
+    "measurements": "72f9a87e95b8468bc3fb7401c68593fbd11eac4aa02fc2862a9072376b8f63f5",
+    "native_manifest_file": "28a4c25221f269b0a50e3dd4849decd2e2aa2e21883a5aea1649c72beb4953f6",
+    "pilot_result": "50efb1bc3628e417e912c43ab2c929e27341b1b49fbd848caeee1bafd4f02238",
+    "provider_rates_and_bill": "73edcc61e6b0cc0335a79c7b72c719b820d39cc3103252f0cf106f7769da0802",
+    "release": "349584e4184a6ce7c1cb4e05dcdfb7263678466550ff9feb7bf0a6060f210c7d"
+  },
+  "proposed_hard_limits": {
+    "additional_usd_to_approve": 2522,
+    "compute_usd": "2418.70",
+    "current_experiment_cap_usd": "148.59",
+    "egress_usd": "70.63",
+    "latest_prior_cumulative_liabilities_usd": "135.9057511278736506330970337",
+    "margin_multiplier": "1.50",
+    "max_download_attempts": 5,
+    "new_volume_gib": 353.134,
+    "proposed_cumulative_cap_usd_at_settlement": 2658,
+    "retention_30d_usd": "31.79"
+  },
+  "proposed_scope": {
+    "automatic_provider_input_retries": 0,
+    "capture_stop": "Whole family near target, or sooner if time, spend, source or volume cap is reached",
+    "implementation_gate": "Before any paid dispatch, validate window rollover, cutoff accounting and per-shard stop limits on the approved estimator's inputs. These pricing indices are not execution grants.",
+    "include_retries_of_22_cutoffs": false,
+    "inside_each_call": "Successive collection windows of no more than 80 minutes on the same warm worker. An acknowledged turn aborted at a recorded window cutoff earns zero. Do not retry it or its dependent turns. Preserve every complete prefix. Stop for reconciliation on an ambiguous submission.",
+    "logical_shards": 10,
+    "max_new_gpu_calls": 10,
+    "max_simultaneous_four_h200_workers": 10,
+    "shard_target": 1000000,
+    "total_h200_at_peak": 40,
+    "trainer_stop_if_later_approved": 10000000
+  },
+  "rates": {
+    "cpu_usd_per_physical_core_second": ".0000131",
+    "egress_usd_per_gib": "0.04",
+    "four_h200_worker_usd_per_second": "0.00586192",
+    "gib_bytes": 1073741824,
+    "h200_usd_per_second": ".001386",
+    "memory_usd_per_gib_second": ".00000222",
+    "physical_cpu_cores_per_worker": 8,
+    "ram_gib_per_worker": 96,
+    "ten_busy_workers_usd_per_hour": "211.02912000",
+    "volume_usd_per_gib_month": "0.09"
+  },
+  "remaining_families": 4600,
+  "remaining_positions": 9486897,
+  "schema": "fixed-clock-first-10m-step-5-v1",
+  "shards": {
+    "shard-00": {
+      "budgeted_volume_bytes_including_in_progress_writes": 30231495946,
+      "budgeted_worker_seconds_including_startup_and_teardown": 32897,
+      "credit": 244258,
+      "expected_worker_hours": 6.0921,
+      "families_at_pilot_mean": 295,
+      "families_remaining": 380,
+      "maximum_function_seconds": 32742,
+      "positions_needed": 755742,
+      "price_index_sha256": "eac91ce79b9f12766f744d03b75c4bc8424142e2f4329b59a28dbae2721062d0",
+      "remaining_candidate_turns": 473,
+      "unused_families_at_mean": 85
+    },
+    "shard-01": {
+      "budgeted_volume_bytes_including_in_progress_writes": 29206699473,
+      "budgeted_worker_seconds_including_startup_and_teardown": 31782,
+      "credit": 268845,
+      "expected_worker_hours": 5.8856,
+      "families_at_pilot_mean": 285,
+      "families_remaining": 380,
+      "maximum_function_seconds": 31627,
+      "positions_needed": 731155,
+      "price_index_sha256": "865d271b6620b6a315f57a2d544f24bbc87dedffad5bffd47b58f7561594cc21",
+      "remaining_candidate_turns": 465,
+      "unused_families_at_mean": 95
+    },
+    "shard-02": {
+      "budgeted_volume_bytes_including_in_progress_writes": 39967062437,
+      "budgeted_worker_seconds_including_startup_and_teardown": 43491,
+      "credit": 0,
+      "expected_worker_hours": 8.054,
+      "families_at_pilot_mean": 390,
+      "families_remaining": 480,
+      "maximum_function_seconds": 43336,
+      "positions_needed": 1000000,
+      "price_index_sha256": "763cf8068bd9f3a00762ded8d4714748e8a72e6a5dd72b686a9af425a4846f37",
+      "remaining_candidate_turns": 587,
+      "unused_families_at_mean": 90
+    },
+    "shard-03": {
+      "budgeted_volume_bytes_including_in_progress_writes": 39967062437,
+      "budgeted_worker_seconds_including_startup_and_teardown": 43491,
+      "credit": 0,
+      "expected_worker_hours": 8.054,
+      "families_at_pilot_mean": 390,
+      "families_remaining": 480,
+      "maximum_function_seconds": 43336,
+      "positions_needed": 1000000,
+      "price_index_sha256": "bcb6f2ea2b1f8d7eef64e405de9314ff746a3aef362db4fa33f5b7b5bf4c98de",
+      "remaining_candidate_turns": 582,
+      "unused_families_at_mean": 90
+    },
+    "shard-04": {
+      "budgeted_volume_bytes_including_in_progress_writes": 39967062437,
+      "budgeted_worker_seconds_including_startup_and_teardown": 43491,
+      "credit": 0,
+      "expected_worker_hours": 8.054,
+      "families_at_pilot_mean": 390,
+      "families_remaining": 480,
+      "maximum_function_seconds": 43336,
+      "positions_needed": 1000000,
+      "price_index_sha256": "7f8c139df222a03ffd2d77f3003ecd58f422b8e3183d5ec1018b0a144706528a",
+      "remaining_candidate_turns": 588,
+      "unused_families_at_mean": 90
+    },
+    "shard-05": {
+      "budgeted_volume_bytes_including_in_progress_writes": 39967062437,
+      "budgeted_worker_seconds_including_startup_and_teardown": 43491,
+      "credit": 0,
+      "expected_worker_hours": 8.054,
+      "families_at_pilot_mean": 390,
+      "families_remaining": 480,
+      "maximum_function_seconds": 43336,
+      "positions_needed": 1000000,
+      "price_index_sha256": "20bd1318ddd8995b317d37c114fad162aabfbb4e6875ef2d36be96fd730c7490",
+      "remaining_candidate_turns": 585,
+      "unused_families_at_mean": 90
+    },
+    "shard-06": {
+      "budgeted_volume_bytes_including_in_progress_writes": 39967062437,
+      "budgeted_worker_seconds_including_startup_and_teardown": 43491,
+      "credit": 0,
+      "expected_worker_hours": 8.054,
+      "families_at_pilot_mean": 390,
+      "families_remaining": 480,
+      "maximum_function_seconds": 43336,
+      "positions_needed": 1000000,
+      "price_index_sha256": "d9cf1bc5f005e44170812f6b971e99a799427e09c3a89f1c474342a75191d98e",
+      "remaining_candidate_turns": 588,
+      "unused_families_at_mean": 90
+    },
+    "shard-07": {
+      "budgeted_volume_bytes_including_in_progress_writes": 39967062437,
+      "budgeted_worker_seconds_including_startup_and_teardown": 43491,
+      "credit": 0,
+      "expected_worker_hours": 8.054,
+      "families_at_pilot_mean": 390,
+      "families_remaining": 480,
+      "maximum_function_seconds": 43336,
+      "positions_needed": 1000000,
+      "price_index_sha256": "a360e2fa22a5d20364437e9c75d9db45464b49d1108344ee507bc8621cf8bc9e",
+      "remaining_candidate_turns": 597,
+      "unused_families_at_mean": 90
+    },
+    "shard-08": {
+      "budgeted_volume_bytes_including_in_progress_writes": 39967062437,
+      "budgeted_worker_seconds_including_startup_and_teardown": 43491,
+      "credit": 0,
+      "expected_worker_hours": 8.054,
+      "families_at_pilot_mean": 390,
+      "families_remaining": 480,
+      "maximum_function_seconds": 43336,
+      "positions_needed": 1000000,
+      "price_index_sha256": "29cba7221dcc4a09ffb4fce926d4f62b3649d8132798a739f1db898839f80483",
+      "remaining_candidate_turns": 582,
+      "unused_families_at_mean": 90
+    },
+    "shard-09": {
+      "budgeted_volume_bytes_including_in_progress_writes": 39967062437,
+      "budgeted_worker_seconds_including_startup_and_teardown": 43491,
+      "credit": 0,
+      "expected_worker_hours": 8.054,
+      "families_at_pilot_mean": 390,
+      "families_remaining": 480,
+      "maximum_function_seconds": 43336,
+      "positions_needed": 1000000,
+      "price_index_sha256": "5ad163096706f44564857febb0a0a3a7c288bce6167c3691aefd4a3ed078e7a1",
+      "remaining_candidate_turns": 598,
+      "unused_families_at_mean": 90
+    }
+  },
+  "status": "stop_for_separate_ten_worker_approval",
+  "strict_audit_quote": null,
+  "yield_sensitivity_not_confidence_bounds": [
+    {
+      "expected_incremental_usd": "1727.44",
+      "families_needed": 3890,
+      "positions_per_family": 2442.58,
+      "supply_shortfall_families": 0,
+      "yield_source": "shard-00"
+    },
+    {
+      "expected_incremental_usd": "1567.57",
+      "families_needed": 3530,
+      "positions_per_family": 2688.45,
+      "supply_shortfall_families": 0,
+      "yield_source": "shard-01"
+    }
+  ]
+}

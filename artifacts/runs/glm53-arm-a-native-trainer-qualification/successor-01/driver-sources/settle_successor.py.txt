@@ -1,0 +1,72 @@
+"""Read provider usage for the stopped run; settle only this reservation."""
+import datetime as dt
+import fcntl
+import json
+import subprocess
+import sys
+from collections import Counter
+from decimal import Decimal as D
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+sys.path.insert(0, str(root / "live-driver"))
+import cap_contract as c
+import cap_launch as launch
+sys.path.insert(0, str(c.REPO))
+from glm_flash_drafter.budget import BudgetLedger
+
+out = c.REPO / "artifacts/runs/glm53-arm-a-native-trainer-qualification/successor-01"
+ctrl = launch.CONTROL
+call = c.json_file(ctrl/"call.json")
+get = c.json_file(ctrl/"readback/volume-get.json")
+closed = c.json_file(ctrl/"closed.json") if (ctrl/"closed.json").exists() else c.json_file(ctrl/"confirmed-terminated.json")
+assert closed["call"] == get["call"] == call["call"] and (closed.get("worker_returned") or closed.get("confirmed_terminated"))
+assert get["volume_id"] == call["volume_id"] and call["run_id"] == c.RUN
+cli = "/Users/phillipchaffee/.local/bin/modal"
+def modal(*args):
+    return json.loads(subprocess.check_output([cli, *args, "--json"], timeout=25))
+
+apps = [a for a in modal("app", "list") if a["app_id"] == call["app"]]
+assert len(apps) == 1 and apps[0]["state"] == "stopped" and int(apps[0]["tasks"]) == 0, apps
+utc = dt.datetime.now(dt.UTC)
+day0 = dt.datetime.fromtimestamp(call["launched_at"], dt.UTC) - dt.timedelta(days=1)
+rows = [r for r in modal("billing", "report", "--start", day0.date().isoformat(), "--end", (utc+dt.timedelta(days=1)).date().isoformat(),
+                         "--resolution", "h", "--show-resources") if r.get("object_id") in {call["app"], call["volume_id"]}]
+app = Counter()
+for row in rows:
+    if row["object_id"] == call["app"]:
+        app[row["resource"]] += D(row["cost"])
+sdk = "/Users/phillipchaffee/.local/share/uv/tools/modal/bin/python"
+listing = json.loads(subprocess.check_output([sdk, "-c", """
+import modal,json,sys
+v=modal.Volume.from_name(sys.argv[1],version=2,environment_name="main",create_if_missing=False); v.hydrate(); assert v.object_id==sys.argv[2]
+print(json.dumps([{"name":f.path,"bytes":f.size} for f in v.listdir(sys.argv[3]) if f.type.name=="FILE"]))
+""", c.VOLUME, call["volume_id"], c.RUN], timeout=25))
+volume_bytes = sum(i["bytes"] for i in listing)
+assert 0 <= volume_bytes <= c.MAX_TOTAL
+elapsed = D(str(c.json_file(ctrl/"worker-result.json")["elapsed_seconds"])) if (ctrl/"worker-result.json").exists() else None
+compute = sum(app.values(), D(0))
+volume_cost = D(volume_bytes) / D(2**30) * D(".09")
+download_bound = D(get["bytes_downloaded"]) / D(2**30) * 5 * D(".04")
+complete = elapsed is not None and {"H200", "CPU", "Memory"} <= app.keys() and app["H200"] + D(".05") >= elapsed * 4 * D(".001386")
+lock = (c.HIST/".qualification-budget.lock").open("a")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+ledger = BudgetLedger(launch.LEDGER, experiment_id=c.EXPERIMENT)
+snap = c.json_file(launch.LEDGER)
+within = compute + volume_cost + download_bound <= c.HARD_CAP
+if complete and within and c.RUN in snap["reservations"]:
+    ledger.record_actual(c.RUN, float(elapsed), float(app["H200"]), float(compute-app["H200"]), float(D(volume_bytes)/D(2**30)), experiment_id=c.EXPERIMENT)
+    snap = c.json_file(launch.LEDGER)
+settled = c.RUN not in snap["reservations"] and any(v["run_id"] == c.RUN for v in snap["completed_runs"])
+receipt = {"as_of_utc": utc.isoformat(), "run_id": c.RUN, "app_state": apps[0], "volume_id": call["volume_id"],
+           "provider_rows": rows, "published_app_usd": str(compute), "provider_compute_appears_complete": complete,
+           "downloaded_bytes": get["bytes_downloaded"], "volume_logical_bytes": volume_bytes, "volume_listing": listing,
+           "nominal_month_storage_usd": str(volume_cost), "conservative_additional_get_egress_usd": str(download_bound),
+           "one_run_cap_usd": str(c.HARD_CAP), "within_cap": within, "reservation_settled": settled, "ledger": ledger.summary().to_dict()}
+target = out/("billing-settled.json" if settled else "billing-pending.json")
+if not settled or not target.exists():
+    tmp = target.with_suffix(".tmp")
+    tmp.write_bytes(c.canonical(receipt)+b"\n")
+    tmp.replace(target)
+print(json.dumps({k:receipt[k] for k in ("published_app_usd","within_cap","reservation_settled","ledger")},indent=2))
+assert within

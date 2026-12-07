@@ -1,0 +1,85 @@
+"""Fetch or verify the nine pinned files. Only the input `prompt` enters the registry."""
+
+import argparse
+import hashlib
+import json
+import subprocess
+from collections import Counter, defaultdict
+
+from io_util import BENCH_REPO, BENCH_REV, HERE, db, dump, require, sha_file, store_parquet
+
+# Independent of local downloads: Git blob IDs in the Hub tree at BENCH_REV.
+# The SHA-256s also pin the resolved UTF-8 byte streams used on this run.
+FILES = {
+    "HumanEval.jsonl": ("d453631d786a92af7f44ca30918c7fcdcd1fb932", "1d49078ba3e2b196b9344535bef34a43021f038fad9561d6ee7c53450609a6a2"),
+    "math_reasoning.jsonl": ("7167eeeb928341fbe3f1e841453eaa2c4dccdff5", "b73b686f1c585eef7db1306564688da8668ef633ff8e58d55949aac04db8c9b0"),
+    "qa.jsonl": ("2b9bb3615664b81cb7bfdd87e024557fe4b41551", "17c7c2fb9f36abd16e3e2a8ab5487ae678e9762d96cb9736eec442cbaba9f506"),
+    "question.jsonl": ("e493606516e7562a1279a22c7aec5de2c4f38845", "9db8ea4678e058c26f21a9cc0bf79f95a9750e370cafb4f90a8e3b058c2a2aa4"),
+    "rag.jsonl": ("887a208354737ab0163d49b9c7f39bc4aaa76a10", "d1644a209c444e1dd7ff65bf3ce9e8a4daa5d609ac93cbf4f6bebc10400d8d91"),
+    "summarization.jsonl": ("b2b50caa76768d14ec9d1912a402a34e96d46c32", "e7d2945062f77aae25553f7f7531deefc358f5d0b87b9c623e6ba8ba555ff1be"),
+    "tool_call.jsonl": ("774ba85ae8843df81dd838810be800836e1c0b1a", "0f9ae4d22a55fee9f33c80cf223c37974826a2997b515d0a55cfa778852979eb"),
+    "translation.jsonl": ("3d4be733fc6f5ef3c02786be71ccb8daf7021717", "bd27352726c318b72a263158672b0ff0c15feb459ae735f723b27623a0ba595d"),
+    "writing.jsonl": ("e493606516e7562a1279a22c7aec5de2c4f38845", "9db8ea4678e058c26f21a9cc0bf79f95a9750e370cafb4f90a8e3b058c2a2aa4"),
+}
+
+
+def fetch(url, dest):
+    subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3", url, "--output", str(dest)], check=True)
+
+
+def build_registry(download):
+    tree_file = HERE / "pinned_tree.json"
+    source = HERE / "source"
+    source.mkdir(exist_ok=True)
+    if download:
+        fetch(f"https://huggingface.co/api/datasets/{BENCH_REPO}/tree/{BENCH_REV}?recursive=true&expand=true", tree_file)
+    tree = {r["path"]: r for r in json.loads(tree_file.read_text())}
+    require(set(FILES) == {k for k in tree if k.endswith(".jsonl")}, "unexpected benchmark filename set")
+    readme = source / "README.md"
+    if download:
+        fetch(f"https://huggingface.co/datasets/{BENCH_REPO}/resolve/{BENCH_REV}/README.md", readme)
+    require(sha_file(readme) == "0385df4c009a95e1f43203dcf4af6f4fa36fce418e230e5fdeeee244b9f172cf", "benchmark README mismatch")
+    rows = defaultdict(list)
+    files = {}
+    for name, (blob, sha) in sorted(FILES.items()):
+        file = source / name
+        if download:
+            fetch(f"https://huggingface.co/datasets/{BENCH_REPO}/resolve/{BENCH_REV}/{name}", file)
+        data = file.read_bytes()
+        git_oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        require((len(data), git_oid, git_oid, sha_file(file)) == (tree[name]["size"], tree[name]["oid"], blob, sha), name)
+        categories = Counter()
+        for line, raw in enumerate(data.splitlines(), 1):
+            row = json.loads(raw)
+            prompt = row["prompt"]
+            require(isinstance(prompt, str) and prompt.strip(), f"{name}:{line}: not a comparable prompt")
+            upstream_id = row["task_id"] if name == "HumanEval.jsonl" else str(row["question_id"])
+            category = row.get("category", "HumanEval")
+            aliases = {"file": name, "line": line, "upstream_id": upstream_id, "category": category}
+            if "original_id" in row:
+                aliases["original_id"] = row["original_id"]
+            rows[prompt].append(aliases)
+            categories[category] += 1
+        files[name] = {"bytes": len(data), "git_blob_sha1": blob, "sha256": sha, "records": sum(categories.values()), "categories": categories}
+    conn = db()
+    conn.execute("CREATE TABLE registry(benchmark_id VARCHAR PRIMARY KEY, prompt_text VARCHAR UNIQUE, dataset_names VARCHAR[], source_locations JSON, alias_count INTEGER)")
+    records = []
+    for text, aliases in rows.items():
+        bid = "specbench:" + hashlib.sha256(text.encode()).hexdigest()
+        records.append((bid, text, sorted({a["file"][:-6] for a in aliases}), json.dumps(aliases, ensure_ascii=False, sort_keys=True), len(aliases)))
+    conn.executemany("INSERT INTO registry VALUES (?, ?, ?, ?, ?)", records)
+    store_parquet(conn, "registry", HERE / "benchmark_registry.parquet", "benchmark_id")
+    conn.close()
+    result = {"repository": BENCH_REPO, "revision": BENCH_REV, "files": files, "input_field": "prompt",
+              "id": "specbench: + SHA-256 of the original UTF-8 prompt. Grouped by exact text, not by hash alone.",
+              "source_records": sum(len(v) for v in rows.values()), "distinct_exact_prompts": len(rows),
+              "alias_multiplicities": dict(Counter(len(v) for v in rows.values())),
+              "benchmark_registry_sha256": sha_file(HERE / "benchmark_registry.parquet")}
+    dump(HERE / "registry_coverage.json", result)
+    print("Records / distinct exact prompts:", result["source_records"], result["distinct_exact_prompts"], flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--download", action="store_true", help="fetch all pinned benchmark inputs before verifying them")
+    build_registry(parser.parse_args().download)

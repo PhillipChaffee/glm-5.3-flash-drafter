@@ -1,0 +1,22 @@
+{
+  "admitted_generation_families": 0,
+  "calibration": {
+    "family_count": 200,
+    "gpus_each": 4,
+    "live_attempts": 0,
+    "membership": "queues/calibration/first-200.parquet",
+    "physical_workers_for_future_qualification": 2,
+    "subset_of_train": true,
+    "user_only_inputs": "data/calibration/first-200.parquet"
+  },
+  "committed_fresh_training_tokens": 0,
+  "committed_training_exposures": 0,
+  "generated_responses": 0,
+  "next_gate": "Confirm natural stop and coherent follow-up, committed native features readable by trainer, correct sampled-vs-teacher supervision, an exact checkpoint stop and restart without duplicated data. Review live usable-token yield before scaling.",
+  "next_tranche_authorized": false,
+  "prior_fresh_tranche_releases": [],
+  "reserved_families": 6000,
+  "stage": "reserve_prepared_not_dispatched",
+  "training_checkpoint_ceiling": 10000000,
+  "tranche": "batch-001"
+}

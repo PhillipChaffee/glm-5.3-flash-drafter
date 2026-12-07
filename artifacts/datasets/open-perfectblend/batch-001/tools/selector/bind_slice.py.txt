@@ -1,0 +1,20 @@
+"""Record the exact TSV returned by each isolated reviewer and its immutable case range."""
+import argparse,csv,json
+from pathlib import Path
+from hashlib import file_digest
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    p.add_argument('work',type=Path);p.add_argument('kind');p.add_argument('slice',type=int);p.add_argument('first',type=int);p.add_argument('last',type=int);p.add_argument('session');p.add_argument('digest')
+    a=p.parse_args();w=a.work.resolve();name='openers' if a.kind=='opening' else 'followups'
+    rel=f'review/{name}/{a.slice:02d}.tsv';path=w/rel
+    assert file_digest(path.open('rb'),'sha256').hexdigest()==a.digest,path
+    with path.open() as fi:rows=list(csv.DictReader(fi,delimiter='\t'))
+    assert len(rows)==a.last-a.first+1 and {int(r['id']) for r in rows}==set(range(a.first,a.last+1))
+    assert all(r['label'] in set('CMSGHLIEU') and r['topic'].strip() and None not in r for r in rows)
+    rp=w/'review/returned.json';values=json.loads(rp.read_text()) if rp.exists() else []
+    record={'kind':a.kind,'path':rel,'first':a.first,'last':a.last,'sha256':a.digest,'session':a.session};matching=[x for x in values if x['path']==rel]
+    if matching:assert matching==[record]
+    else:
+        values.append(record);rp.write_text(json.dumps(sorted(values,key=lambda x:(x['kind'],x['first'])),indent=2)+'\n')
+    print('Verified returned',a.kind, a.first, a.last,'review range.')

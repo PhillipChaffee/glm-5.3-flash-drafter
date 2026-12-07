@@ -1,0 +1,104 @@
+"""Independent, resumable, bounded GET of the stopped tail Volume. This file has no submit operation."""
+import asyncio
+import hashlib
+import importlib.util
+import json
+from pathlib import Path,PurePosixPath
+import shutil
+import sys
+import time
+import aiohttp
+from modal.client import _Client
+import modal
+import tail_host as h
+from tail_limits import RUN,SLOTS,VOLUME_NAME,SHARD_BYTES
+from tail_watch import named_inputs,lifecycle,close_downloaded_inputs
+
+def safe_entry(name,kind):
+    info=PurePosixPath(name)
+    h.check(info.as_posix()==name and not info.is_absolute() and bool(info.parts) and ".." not in info.parts and "\\" not in name,"invalid volume path")
+    parts=info.parts
+    under_shard=len(parts)>=2 and parts[0]=="capture" and parts[1] in ("shard-00","shard-01")
+    root_info=name in ("capture/calibration-run.json","capture/tail-run.json")
+    lease=len(parts)>=2 and parts[0]=="leases" and parts[1] in SLOTS
+    if kind=="DIRECTORY":
+        h.check(name in ("capture","leases") or under_shard or (lease and len(parts)==2),"unexpected volume directory")
+    else:
+        h.check(kind=="FILE" and (root_info or (under_shard and len(parts)>=3) or
+                (lease and len(parts)==3 and parts[2] in ("started.json","returned.json"))),"unexpected volume file")
+
+def block_transport():
+    # Reuse the block journal that recovered the stopped V2 volume. Its network interface is read-only.
+    source=h.HERE/"volume_blocks.py"
+    spec=importlib.util.spec_from_file_location("tail_read_only_blocks",source)
+    module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
+    return module
+
+def inventory(vol):
+    from grpclib.exceptions import StreamTerminatedError
+    for attempt in range(3):
+        try:
+            items=vol.listdir("/",recursive=True)
+            return sorted(({"path":e.path.removeprefix("/"),"kind":e.type.name,"bytes":int(e.size)} for e in items),key=lambda r:r["path"])
+        except (StreamTerminatedError,ConnectionError,TimeoutError):
+            if attempt==2:raise
+            time.sleep(attempt+1)
+
+async def retrieve(rows,identity):
+    files={e["path"]:e["bytes"] for e in rows if e["kind"]=="FILE"}
+    client=await _Client.from_env();store=h.OUTPUT/"readback-journal";dest=h.OUTPUT/"download"
+    dest.mkdir(exist_ok=True)
+    for row in rows:
+        safe_entry(row["path"],row["kind"])
+        if row["kind"]=="DIRECTORY":(dest/row["path"]).mkdir(exist_ok=True,parents=True)
+    total=sum(files.values())
+    h.check(0<total<=2*SHARD_BYTES and len(rows)<32_000 and len(files)==sum(e["kind"]=="FILE" for e in rows),"unbounded snapshot")
+    h.check(shutil.disk_usage(dest).free >= total*2+2**30,"local capacity insufficient")
+    for name,size in files.items():h.check(0<=size<=1006940152,"individual file outside size bounds")
+    lib=block_transport();lib.work=store;lib.dest=dest
+    db=lib.local_metadata(identity["id"])
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180,connect=25,sock_read=75),
+                connector=aiohttp.TCPConnector(limit=10),auto_decompress=False) as http:
+            transport=lib.Downloader(db,client,http,identity["id"])
+            await asyncio.gather(*(transport.file(k,files[k]) for k in sorted(files,key=lambda n:(n.endswith(".safetensors"),n))))
+        counts,charged=db.execute("SELECT count(*),COALESCE(sum(max_bytes),0) FROM transfer").fetchone()
+        h.check(charged<=5*total and set(transport.objects)==set(files),"transfer budget or file set changed")
+        h.check(transport.objects["capture/calibration-run.json"]["sha256"]==identity["root_sha256"] and
+                h.read(dest/"capture/calibration-run.json")=={"capture_id":identity["capture_id"]},"downloaded root moved")
+        return transport.objects,counts,charged
+    finally:db.close()
+
+def get():
+    with h.exclusive():
+        app,inputs=named_inputs();identity=h.read(h.CTL/"volume.json");stopped=h.read(h.CTL/"provider-stop.json")
+        h.check(stopped["app_id"]==app["app_id"] and stopped["provider_state"]=="APP_STATE_STOPPED" and stopped["running_tasks"]==0 and
+                stopped["capture_id"]==identity["capture_id"] and not stopped["ten_worker_calls"],"tail provider not fully stopped")
+        if (h.OUTPUT/"volume-readback.json").exists():
+            prior=h.read(h.OUTPUT/"volume-readback.json")
+            h.check(prior["capture_id"]==identity["capture_id"] and prior["volume_id"]==identity["id"],"foreign existing receipt")
+            return close_downloaded_inputs(prior)
+        auth,fund=h.authorized(readback=True)
+        direct=asyncio.run(lifecycle(app["app_id"]))
+        h.check(direct["provider_state"]=="APP_STATE_STOPPED" and direct["running_tasks"]==0,"provider recheck failed")
+        vol=modal.Volume.from_name(VOLUME_NAME,environment_name="main",version=2,create_if_missing=False);vol.hydrate()
+        h.check(vol.object_id==identity["id"],"wrong remote volume")
+        journal=h.OUTPUT/"readback-journal";journal.mkdir(exist_ok=True);original=h.CTL/"get.intent.json"
+        if not original.exists():
+            h.check(not (h.OUTPUT/"download").exists(),"local transfer is not bound to an intent")
+            h.put(original,{"volume_id":vol.object_id,"capture_id":identity["capture_id"],"funding_sha256":h.digest(h.OUTPUT/"funding-handoff.json"),
+                  "allowed_bytes":2*SHARD_BYTES,"block_attempts_max":5,"started":time.time()})
+        get_intent=h.read(original)
+        h.check(get_intent["funding_sha256"]==h.digest(h.OUTPUT/"funding-handoff.json") and get_intent["volume_id"]==vol.object_id,"foreign prior GET intent")
+        rows=inventory(vol)
+        h.put(journal/"inventory.json",{"volume_id":vol.object_id,"entries":rows,"capture_id":identity["capture_id"]})
+        objects,block_count,charged=asyncio.run(retrieve(rows,identity))
+        receipt={"run_id":RUN,"capture_id":identity["capture_id"],"volume_id":vol.object_id,"objects":objects,"bytes":sum(e["bytes"] for e in objects.values()),
+                 "block_attempts":block_count,"largest_chargeable_byte_total":charged,"from_unix":get_intent["started"],"to_unix":time.time(),
+                 "provider_stopped":direct,"get_intent_sha256":h.digest(original),"inventory_sha256":h.digest(journal/"inventory.json"),
+                 "source_commit":auth["commit"],"code_sha256":auth["code_sha256"],"prior_manifest_sha256":auth["prior_manifest_sha256"],"ten_worker_approval":False}
+        h.put(h.OUTPUT/"volume-readback.json",receipt)
+        closed=close_downloaded_inputs(receipt)
+        print(json.dumps({k:receipt[k] for k in ("run_id","bytes","block_attempts","capture_id","ten_worker_approval")}),flush=True)
+        return closed
+if __name__=="__main__":get()

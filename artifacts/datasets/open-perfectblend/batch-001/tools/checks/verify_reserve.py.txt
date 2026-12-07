@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Verify a completed CPU reserve against immutable source files. Usage: verify_reserve.py <opb_root> <batch_root>."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+from collections import Counter, defaultdict
+from importlib.metadata import version
+from pathlib import Path
+from importlib.util import find_spec
+
+sys.dont_write_bytecode = True
+if __name__ == "__main__" and os.environ.get("OPB_CPU_REEXEC") != "1":
+    if not os.environ.get("OPB_PYTHON") and all(find_spec(m) for m in ("duckdb","jinja2","tokenizers")):
+        os.environ["OPB_PYTHON"] = sys.executable
+    wrapper = Path(__file__).resolve().with_name("cpu-python.sh")
+    os.execv("/bin/sh",["sh",str(wrapper),str(Path(__file__).resolve()),*sys.argv[1:]])
+
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+from tokenizers import Tokenizer
+
+from batch_policy import (
+    DOMAINS, LEN_BAND, SPLITS, TRAIN_SHARD, audit_decisions, check_authorization, check_manifest, first,
+    held_owner, hex_digest, public_recipe, train_shard, verify_public_claims, verify_ranks, verify_shard_map,
+)
+from frozen_inputs import (
+    HERE, RELEASE_SHA, REV, STRUCT_SHA, TARGET_SHA, VerificationError, connect, file_sha, message_hash,
+    pinned_inputs, query_dicts, read_json, read_lines, require, sha, source_records, split_v1,
+    target_dir, tokens_sha, write_json,
+)
+from preflight import admission_artifacts, blocked_views, historical_membership
+from queue_readback import read_queues
+from final_dispositions import final_dispositions
+from handoff_readback import read_handoff
+from choice_readback import replay_choice
+
+
+TABLE_FIELDS = {
+    "selection": ("family_id", "source_row", "split", "opener_domain", "selection_rank", "source"),
+    "turns": ("family_id", "source_row", "user_ordinal", "domain"),
+    "opening_tokens": ("source_row", "opening_ids", "prompt_len"),
+}
+EXPECTED = {"train": 4800, "val": 600, "test": 600}
+RAW_IDX = """
+    SELECT source_row,source_shard,row_in_shard,source,lower(hex(conversation_sha256)) AS conv_hash,
+           lower(hex(opening_sha256)) AS opening_hash,lower(hex(source_request_path_sha256)) AS path_hash,
+           n_messages,user_turns,old_replies,unexpected_role_sequence,pilot_opening_match
+    FROM rowidx WHERE source_row IN (SELECT unnest(?::BIGINT[]))
+"""
+TURN_IDX = """
+    SELECT source_row,source_message_index,user_ordinal,lower(hex(user_text_sha256)) AS text_hash,
+           user_chars,user_utf8_bytes,blank_user_text
+    FROM uidx WHERE source_row IN (SELECT unnest(?::BIGINT[]))
+"""
+
+
+def unique_map(rows, keys, name):
+    values = {}
+    for row in rows:
+        require(all(k in row and row[k] is not None for k in keys), "missing or null identity: " + name)
+        ident = tuple(row[k] for k in keys) if len(keys) > 1 else row[keys[0]]
+        require(ident not in values, "duplicate " + name)
+        values[ident] = row
+    return values
+
+
+def read_table(d, path, required):
+    require(path.is_file(), f"missing {path.name}")
+    schema = d.from_parquet(str(path)).columns
+    require(required <= set(schema), f"{path.name}: missing columns {sorted(required-set(schema))}")
+    require(len(schema) == len(set(schema)), f"{path.name}: duplicate column names")
+    return query_dicts(d, "SELECT * FROM read_parquet(?)", [str(path)])
+
+
+def normalize_core(selection_rows, turn_rows, opening_rows):
+    require(selection_rows and turn_rows and opening_rows, "missing reserve rows, turns or openings")
+    selected = unique_map(selection_rows, ("source_row",), "selected source row")
+    unique_map(selection_rows, ("family_id",), "selected family (one canonical path per family)")
+    split_count = Counter()
+    for n, r in selected.items():
+        require(type(n) is int and n >= 0 and r["split"] in SPLITS and r["opener_domain"] in DOMAINS and
+                isinstance(r["source"], str) and r["source"], "invalid selection identity, split, source or opener domain")
+        hex_digest(r["family_id"], "invalid frozen family identifier")
+        require(isinstance(r["family_id"], str), "family_id must be the ledger's string ID")
+        check_authorization(r, r["split"])
+        split_count[r["split"]] += 1
+    require(dict(split_count) == EXPECTED, f"expected {EXPECTED} distinct families; got {dict(split_count)}")
+    for split, n in EXPECTED.items():
+        actual = Counter(r["opener_domain"] for r in selection_rows if r["split"] == split)
+        require(actual == {k: n * w // 10 for k,w in (("code",4),("math",3),("stem",2),("chat",1))},
+                "reserve-001 opening-domain quotas differ: " + split)
+    opened = unique_map(opening_rows, ("source_row",), "opening token row")
+    require(all(type(n) is int for n in opened) and set(opened) == set(selected),
+            "opening token rows do not cover exactly the selected source rows")
+    grouped = defaultdict(list)
+    unique_map(turn_rows, ("source_row", "user_ordinal"), "selected turn address")
+    for r in turn_rows:
+        n, ordinal = r["source_row"], r["user_ordinal"]
+        require(type(n) is int and n in selected and type(ordinal) is int and ordinal >= 0,
+                "invalid source row or user ordinal in turns")
+        s = selected[n]
+        require(r["family_id"] == s["family_id"] and r["domain"] in DOMAINS and
+                r.get("split", s["split"]) == s["split"], "turn has wrong family, split or domain")
+        require(r.get("source", s["source"]) == s["source"], "turn has wrong source label")
+        require(ordinal != 0 or s["opener_domain"] == r["domain"], "opener/first turn domains differ")
+        check_authorization(r, s["split"])
+        grouped[n].append(r)
+    require(set(grouped) == set(selected), "at least one family lacks its opening turn")
+    for rows in grouped.values():
+        rows.sort(key=lambda r: r["user_ordinal"])
+        require(all(r["user_ordinal"] == i for i, r in enumerate(rows)),
+                "selected user ordinals are not a contiguous prefix starting at zero")
+    return selected, grouped, opened
+
+
+def check_membership(d, selected):
+    d.execute("CREATE TEMP TABLE chosen(source_row BIGINT, family_id VARCHAR, split VARCHAR, source VARCHAR)")
+    d.executemany("INSERT INTO chosen VALUES (?,?,?,?)", [(n, r["family_id"], r["split"], r["source"])
+                                                          for n, r in selected.items()])
+    blocked_views(d)
+    n = d.execute("""SELECT count(*) FROM chosen JOIN direct_blocked USING(family_id)""").fetchone()[0]
+    require(n == 0, f"known held, pilot, historical or benchmark family in reserve: {n}")
+    invalid = d.execute("""
+        SELECT count(*) FROM chosen c LEFT JOIN members m USING(source_row)
+        LEFT JOIN splits s ON c.family_id=s.family_id
+        WHERE m.family_id IS DISTINCT FROM c.family_id OR m.source IS DISTINCT FROM c.source
+        OR m.path_representative IS DISTINCT FROM c.source_row OR s.split IS DISTINCT FROM c.split
+        OR s.split_origin IS DISTINCT FROM 'hash-v1' OR s.hold_reasons IS DISTINCT FROM 0
+        OR s.passes_recorded_screens IS DISTINCT FROM TRUE
+    """).fetchone()[0]
+    require(invalid == 0, f"wrong source/family, noncanonical path, changed split or failed screen: {invalid}")
+    path_counts = d.execute("""SELECT count(DISTINCT source_request_path_sha256),count(DISTINCT opening_sha256)
+        FROM chosen JOIN members USING(source_row)""").fetchone()
+    require(path_counts == (len(selected), len(selected)), "family/path or family/opening aliases in selection")
+    actual = d.execute("""
+        SELECT m.source_request_path_sha256,min(m.source_row) FROM members m
+        SEMI JOIN (SELECT m.source_request_path_sha256 FROM members m JOIN chosen USING(source_row)) s
+            USING(source_request_path_sha256)
+        GROUP BY m.source_request_path_sha256
+    """).fetchall()
+    require({n for _, n in actual} == set(selected), "selected source row is not the lowest row of its exact request path")
+    by_family = defaultdict(list)
+    for fid, row, path in d.execute("""SELECT family_id,source_row,source_request_path_sha256 FROM members
+        SEMI JOIN chosen USING(family_id) WHERE path_representative=source_row""").fetchall():
+        by_family[fid].append((sha(f"batch-001-path:42:{fid}:{bytes(path).hex()}".encode()), row))
+    require(all(min(by_family[s["family_id"]])[1] == n for n, s in selected.items()),
+            "chosen canonical path does not replay seed-42 branch choice among family paths")
+    require(all(split_v1(r["family_id"])[1] == r["split"] for r in selected.values()), "selected split hash recipe mismatch")
+
+
+def expected_if_present(row, options, expected, kind=None):
+    for key in options:
+        if key not in row:
+            continue
+        value = row[key]
+        if kind == "hash":
+            value = hex_digest(value, "invalid " + key)
+        if kind == "int":
+            require(type(value) is int, key + " is not a source integer")
+        require(value == expected, (kind or "source") + " binding differs: " + key)
+
+
+def verify_raw_record(s, turns, opening, location, raw, raw_index, turn_index, render, encode):
+    """Never execute, echo, normalize, or trim source messages."""
+    n = s["source_row"]
+    shard, local = location
+    source, messages = raw
+    require(messages and source == s["source"] == raw_index["source"] and
+            (shard, local) == (raw_index["source_shard"], raw_index["row_in_shard"]) and
+            not raw_index["pilot_opening_match"] and not raw_index["unexpected_role_sequence"], "raw row source or provenance mismatch")
+    require(all(m["from"] == ("gpt" if i % 2 else "human") for i, m in enumerate(messages)), "invalid raw role order")
+    users = [(i, m) for i, m in enumerate(messages) if m["from"] == "human"]
+    conv_hash = message_hash(messages)
+    open_hash = message_hash(messages[:users[0][0]+1])
+    path_hash = message_hash([m for _, m in users])
+    require((conv_hash, open_hash, path_hash, len(messages), len(users), len(messages)-len(users)) ==
+            tuple(raw_index[k] for k in ("conv_hash", "opening_hash", "path_hash", "n_messages", "user_turns", "old_replies")),
+            "raw conversation/opening/request-path hashes or counts differ from structural row")
+    require(0 < len(turns) <= len(users), "selected turn prefix extends beyond raw path")
+    expected_if_present(s, ("original_user_turns",), len(users), "int")
+    expected_if_present(s, ("selected_prefix_turns",), len(turns), "int")
+    if "first_held_ordinal" in s:
+        expected_if_present(s, ("first_held_ordinal",), None if len(turns) == len(users) else len(turns))
+    expected_if_present(s, ("source_shard",), shard, "int")
+    expected_if_present(s, ("row_in_shard",), local, "int")
+    expected_if_present(s, ("opening_sha256", "opening_hash"), open_hash, "hash")
+    expected_if_present(s, ("source_request_path_sha256", "request_path_sha256"), path_hash, "hash")
+    expected_if_present(s, ("conversation_sha256",), conv_hash, "hash")
+    expected_if_present(s, ("path_representative",), n, "int")
+    for i, r in enumerate(turns):
+        idx, m = users[i]
+        info = turn_index.get((n, i))
+        require(isinstance(m["value"], str) and m["value"].strip() and m["from"] == "human",
+                "empty or non-human current request")
+        text = m["value"].encode()
+        digest = sha(text)
+        require(info and (idx, i, digest, len(m["value"]), len(text), False) ==
+                tuple(info[k] for k in ("source_message_index","user_ordinal","text_hash","user_chars","user_utf8_bytes","blank_user_text")),
+                "source role, message index, user ordinal, raw UTF-8 length or text digest differs")
+        expected_if_present(r, ("source_message_index", "message_index"), idx, "int")
+        expected_if_present(r, ("user_text_sha256", "source_text_sha256"), digest, "hash")
+        expected_if_present(r, ("source_role",), m["from"])
+        if "role" in r:
+            require(r["role"] in {"user", "human"}, "selected role is not user")
+        expected_if_present(r, ("user_text", "source_user_text", "request_text"), m["value"])
+        expected_if_present(r, ("source_shard",), shard, "int")
+        expected_if_present(r, ("row_in_shard",), local, "int")
+        for recheck in ("requires_regenerated_history_check", "recheck_after_regeneration"):
+            if recheck in r:
+                require(r[recheck] is (i > 0), "follow-up regeneration gate differs from source order")
+        if "turn_id" in r:
+            require(r["turn_id"] == f"{s['family_id']}:t{i}", "wrong canonical family turn ID")
+        if "case_sha256" in r:
+            kind = "followup" if i else "opening"
+            require(r.get("kind") == kind and type(r.get("review_id")) is int and r["review_id"] > 0,
+                    "invalid review case kind/ID")
+            if not i and "review_id" in s:
+                require(r["review_id"] == s["review_id"], "opener review identity mismatch")
+            case = {"id": r["review_id"], "request": m["value"]}
+            if i:
+                case["history"] = [{"role": "user" if j["from"] == "human" else "historical_assistant",
+                                    "text": j["value"]} for j in messages[:idx]]
+            expected = sha((json.dumps(case, ensure_ascii=False, separators=(",", ":"))+"\n").encode())
+            expected_if_present(r, ("case_sha256",), expected, "hash")
+    ids = opening["opening_ids"]
+    require(isinstance(ids, list) and ids and all(type(x) is int and 0 <= x < 154880 for x in ids),
+            "opening IDs must be a nonempty list of exact integer vocabulary IDs")
+    rendered = render(users[0][1]["value"])
+    require(encode(rendered) == ids, "opening token IDs differ from pinned rendering of unmodified raw user input")
+    require(type(opening["prompt_len"]) is int and opening["prompt_len"] == len(ids),
+            "prompt_len differs from independently reproduced opening token array")
+    require(len(ids) <= 8192, "opening exceeds current CPU reserve's declared qualified prompt limit")
+    expected_if_present(opening, ("family_id",), s["family_id"])
+    expected_if_present(opening, ("split",), s["split"])
+    expected_if_present(opening, ("source",), source)
+    expected_if_present(opening, ("source_shard",), shard, "int")
+    expected_if_present(opening, ("row_in_shard",), local, "int")
+    expected_if_present(opening, ("opening_sha256",), open_hash, "hash")
+    expected_if_present(opening, ("rendered_sha256", "rendered_prompt_sha256"), sha(rendered.encode()), "hash")
+    expected_if_present(opening, ("opening_ids_u32le_sha256", "opening_ids_sha256"), tokens_sha(ids), "hash")
+    expected_if_present(s, ("opening_prompt_len", "prompt_len", "opening_token_count", "opening_prompt_tokens"), len(ids), "int")
+    return "short" if len(ids) <= 2048 else "medium"
+
+
+def physical_shards(batch, d, selected):
+    """Read only public family membership, never review packets or prompt contents."""
+    paths = set()
+    for dirname in ("train_shards", "training_shards", "shards", "train"):
+        base = batch / dirname
+        if base.is_dir():
+            paths |= {p for p in base.rglob("*") if p.is_file() and p.suffix in {".jsonl", ".parquet"}}
+    used, owners = [], {}
+    for p in sorted(paths):
+        rel = str(p.relative_to(batch)).lower()
+        if re.search(r"(?:val(?:idation)?|test|review|annotation|turns|openings?|tokens)", rel):
+            continue
+        hits = re.findall(r"(?:train(?:ing)?[-_/ ](?:shard[-_/ ]?)?|shard[-_/ ]?)(\d+)(?!\d)", rel)
+        if not hits:
+            hits = re.findall(r"(?:/)(\d{1,3})(?=/|\.parquet|\.jsonl)", rel)
+        if not hits:
+            continue
+        require(len(set(hits)) == 1, "ambiguous physical training shard name")
+        shard = int(hits[0])
+        rows = read_table(d, p, {"family_id"}) if p.suffix == ".parquet" else read_lines(p)
+        by_id = {s["family_id"]: n for n, s in selected.items()}
+        for row in rows:
+            require(isinstance(row, dict) and row.get("family_id") in by_id, "unselected family in physical train shard")
+            n = by_id[row["family_id"]]
+            require(n not in owners and row.get("source_row", n) == n and selected[n]["split"] == row.get("split", "train") == "train",
+                    "held-out, duplicated or mismatched family in physical train shard")
+            owners[n] = shard
+        used.append(p)
+    return owners, used
+
+
+def check_turn_owners(groups, selection, owners):
+    for n, rows in groups.items():
+        for row in rows:
+            for k in TRAIN_SHARD:
+                if k not in row:
+                    continue
+                if selection[n]["split"] == "train":
+                    require(n in owners and train_shard(row[k]) == owners[n], "turn moved to another train shard")
+                else:
+                    require(held_owner(row[k], selection[n]["split"]), "held-out turn on train shard")
+
+
+def identity_stream(selection, groups):
+    """A useful reproducibility commitment: typed identity tuples, UTF-8 compact JSON Lines, sorted by family."""
+    parts = (json.dumps([r["family_id"], n, r["split"], str(r["selection_rank"]), r["opener_domain"],
+                         [[x["user_ordinal"], x["domain"]] for x in groups[n]]],
+                        ensure_ascii=False, separators=(",", ":")) + "\n"
+             for n, r in sorted(selection.items(), key=lambda it: it[1]["family_id"]))
+    return sha("".join(parts).encode())
+
+
+def verify(opb, batch, result):
+    inputs = pinned_inputs(opb)
+    preflight = HERE / "cpu_preflight.json"
+    prior = read_json(preflight)
+    require(prior["status"] == "pass" and prior["files_rehashed"] == inputs,
+            "preflight did not pass on these exact frozen payloads")
+    result["release_binding"] = {"family_release": RELEASE_SHA, "structural_receipt": STRUCT_SHA,
+                                 "files_rehashed": len(inputs), "actual_bytes": sum(f["bytes"] for f in inputs.values()),
+                                 "preflight_sha256": file_sha(preflight)}
+    result["cpu_packages"] = {k:version(k) for k in ("duckdb","tokenizers","jinja2")}
+    unclassified = admission_artifacts(opb, batch)
+    named_root = Path(prior["opb_root"])
+    if named_root != opb and named_root.is_dir():
+        unclassified += admission_artifacts(named_root,batch)
+    unreachable = [p for p in prior["prior_runs"] if not Path(p).is_dir()]
+    result["historical_source_visibility"] = {"named_run_directories":prior["prior_runs"],"unreachable":unreachable}
+    require(not unclassified, "new prior membership evidence requires reconciliation: " + "; ".join(unclassified))
+    required_paths = {name: batch / (name + ".parquet") for name in TABLE_FIELDS}
+    for p in required_paths.values():
+        require(p.is_file(), "missing "+p.name)
+    first_read = {p.name:file_sha(p) for p in required_paths.values()}
+    for receipt_name in ("release.json","selection_receipt.json"):
+        if (p:=batch/receipt_name).is_file():
+            first_read[receipt_name]=file_sha(p)
+    used = list(required_paths.values())
+    path, recipe = public_recipe(batch)
+    if path:
+        used.append(path)
+    verify_public_claims(recipe)
+    with connect(opb) as d:
+        raw_tables = {name: read_table(d, required_paths[name], set(fields)) for name, fields in TABLE_FIELDS.items()}
+        selected, grouped, openings = normalize_core(raw_tables["selection"], raw_tables["turns"], raw_tables["opening_tokens"])
+        historical_membership(opb, d)
+        check_membership(d, selected)
+        records = list(selected)
+        row_index = unique_map(query_dicts(d, RAW_IDX, [records]), ("source_row",), "structural source row")
+        turn_index = unique_map(query_dicts(d, TURN_IDX, [records]), ("source_row", "user_ordinal"), "structural turn")
+        decisions, decision_files = final_dispositions(d, batch, selected, grouped, row_index)
+        used.extend(decision_files)
+        target = target_dir(opb)
+        tokenizer = Tokenizer.from_file(str(target / "tokenizer.json"))
+        template = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+                                                 ).from_string((target / "chat_template.jinja").read_text())
+
+        def render(user):
+            return template.render(messages=[{"role": "user", "content": user}], tools=[], reasoning_effort="max",
+                                   clear_thinking=False, add_generation_prompt=True)
+
+        def encode(text):
+            return tokenizer.encode(text, add_special_tokens=False).ids
+
+        bands, sources, split_turns, aliases = Counter(), Counter(), Counter(), defaultdict(set)
+        turn_ids = {}
+        source_shards = Counter()
+        for n, shard, local, source, messages in source_records(opb, d, records):
+            s = selected[n]
+            band = verify_raw_record(s, grouped[n], openings[n], (shard, local), (source,messages),
+                                     row_index[n], turn_index, render, encode)
+            if key := first(s, LEN_BAND):
+                require(isinstance(s[key], (int, str)) and s[key] != "", "empty length-band metadata")
+                aliases[s[key]].add(band)
+                if key == "opening_length_band":
+                    require(s[key] == band, "declared short/medium band contradicts exact prompt length")
+            s["band"] = band
+            bands[band] += 1
+            sources[source] += 1
+            source_shards[shard] += 1
+            split_turns[s["split"]] += len(grouped[n])
+            for r in grouped[n]:
+                for name in ("turn_id", "source_turn_id"):
+                    if name in r:
+                        ident = r[name]
+                        require(isinstance(ident, str) and ident and (name, ident) not in turn_ids,
+                                f"duplicate or absent stable {name}")
+                        turn_ids[name, ident] = (n, r["user_ordinal"])
+        require(all(len(v) == 1 for v in aliases.values()) and len({next(iter(v)) for v in aliases.values()}) == len(aliases),
+                "declared prompt length bands differ from exact opening lengths")
+        phys, shard_paths, queue_report = read_queues(batch, d, selected, grouped, openings, turn_index)
+        if not phys:
+            phys, shard_paths = physical_shards(batch, d, selected)
+        used.extend(shard_paths)
+        owners, shards = verify_shard_map(selected, phys)
+        check_turn_owners(grouped, selected, owners)
+        handoff_files,handoff = read_handoff(batch, d, selected, grouped, openings, owners, turn_index)
+        used.extend(handoff_files)
+        physical_order = {k: Counter() for k in SPLITS}
+        for s in selected.values():
+            physical_order[s["split"]][s["opener_domain"]] += 1
+        ranks = verify_ranks(selected, recipe)
+        choice = replay_choice(d, batch, selected, decisions)
+        eligibility = audit_decisions(raw_tables["turns"])
+        files, published = check_manifest(batch, used)
+        require(all(files.get(name,{}).get("sha256")==digest for name,digest in first_read.items()),
+                "batch input or receipt changed during independent readback")
+    result.update({
+        "family_counts": dict(Counter(r["split"] for r in selected.values())), "known_excluded_families_selected": 0,
+        "families_with_multiple_paths": 0, "family_intersections_between_splits": 0,
+        "all_selected_source_rows_are_canonical_exact_path_representatives": True,
+        "source_revision": REV, "sources_by_family": dict(sources), "raw_source_shard_coverage": dict(source_shards),
+        "opening_domains_by_split": physical_order, "raw_user_turns_by_split": dict(split_turns),
+        "families_with_selected_followups": sum(len(g) > 1 for g in grouped.values()),
+        "source_order_checked_for_all_turns": True, "stable_source_turn_address": "(source_row, zero-based user_ordinal)",
+        "extra_stable_turn_id_fields_checked_for_uniqueness": sorted({name for name, _ in turn_ids}),
+        "exact_opening_token_arrays_reproduced": len(openings), "opening_length_bands": dict(bands),
+        "target_tokenizer": TARGET_SHA, "training_shards": shards, "physical_queue_readback":queue_report,
+        "ranking": ranks, "family_choice":choice, "final_eligibility": eligibility, "independent_final_decision_join":decisions,
+        "source_handoff_readback":handoff,
+        "batch_payload_hashes": files, "published_hashes_rechecked": published,
+        "publication": "named sealed release manifest present, consumed hashes checked" if "release.json" in first_read else "staging files; no release manifest checked",
+        "ordered_source_identity_sha256": identity_stream(selected, grouped),
+    })
+    missing = []
+    if shards["status"] != "verified":
+        missing.append("ten train shard assignments and held-out isolation")
+    if queue_report["status"] != "verified":
+        missing.append("physical training/held-out family and turn queues, seeds and dispatch gates")
+    if handoff["status"] != "verified":
+        missing.append("published user-only source payloads in ten train and two separate held-out partitions")
+    if ranks["recipe_status"] != "verified_selected_hash_order":
+        missing.append("selection hash/order recipe replay")
+    if eligibility["status"] == "unproven":
+        missing.append("source-bound final eligibility dispositions")
+    if decisions["status"] != "verified_final_dispositions":
+        missing.append("independent matching final disposition table and first-held prefix")
+    if choice["status"] != "verified_choice_from_published_candidate_bank":
+        missing.append("replay of the chosen families from eligible candidate alternatives")
+    if unreachable:
+        missing.append("current local visibility of prior run directories (pinned historical snapshots still verified)")
+    result["unproven"] = missing
+    result["status"] = "incomplete_evidence" if missing else "verified_cpu_reserve"
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("opb_root", type=Path)
+    cli.add_argument("batch_root", type=Path)
+    args = cli.parse_args()
+    opb, batch = args.opb_root.resolve(), args.batch_root.resolve()
+    label = sha(str(batch).encode())[:12]
+    receipt = HERE / f"reserve_readback_{label}.json"
+    result = {"type": "Independent CPU reserve readback", "batch_root": str(batch), "started_utc": dt.datetime.now(dt.UTC).isoformat(),
+              "status": "failed", "training_authorized": False, "generation_authorized": False, "new_admissions_by_this_verifier": 0,
+              "limits": ["No target responses, output lengths, engine prompt IDs, retained or trained tokens were measured.",
+                         "Follow-up selection is conditional on regenerated history; a confirmed source prefix is not permission to train.",
+                         "Frozen screens and the named historical records do not establish universal decontamination.",
+                         "Source-linked final decisions are evidence of declared eligibility, not independent semantic ground truth.",
+                         "A published selection is not a generation authorization. Final test is reserved for the chosen checkpoint."]}
+    try:
+        verify(opb, batch, result)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as exc:
+        if isinstance(exc, (VerificationError, OSError)):
+            result["error"] = str(exc)
+        else:
+            result["error"] = f"{type(exc).__name__}: malformed/unreadable evidence"
+    except Exception as exc:
+        # Database/parquet errors are not semantic judgments. Never include a message containing dataset text.
+        result["error"] = f"{type(exc).__name__}: unreadable input or verifier error"
+    result["finished_utc"] = dt.datetime.now(dt.UTC).isoformat()
+    write_json(receipt, result)
+    print(f"{result['status']}: {receipt}" + (f" ({result['error']})" if "error" in result else ""))
+    return {"failed": 1, "incomplete_evidence": 2, "verified_cpu_reserve": 0}[result["status"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

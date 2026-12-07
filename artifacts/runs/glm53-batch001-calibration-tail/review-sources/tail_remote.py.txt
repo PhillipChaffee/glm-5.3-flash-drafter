@@ -1,0 +1,64 @@
+"""The only remote input: one shard, one local deadline, one model engine, and no successor allocation."""
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from tail_limits import FUNCTION_SECONDS,STARTUP_SECONDS,PLAN_SHA,PRIOR_CAPTURE,PRIOR_VOLUME_ID,WEIGHTS_ID,WEIGHT_METADATA,QUEUES,RUN,SLOTS,SHARD_BYTES,VOLUME_NAME,OPERATOR_SCOPE
+
+ROOT=Path("/tail")
+OLD=Path("/prior")
+INPUTS=Path("/root/tail-inputs")
+RAW_QUEUES=Path("/root/queues")
+ASSETS=Path("/root/target-assets")
+WEIGHTS=Path("/weights/weights/target")
+def digest(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+def read(path):return json.loads(path.read_bytes())
+def write_once(path,data):
+    part=path.with_suffix(".new")
+    if path.exists():raise FileExistsError(path)
+    with part.open("x") as f:json.dump(data,f,sort_keys=True,allow_nan=False);f.flush();os.fsync(f.fileno())
+    part.rename(path)
+def require(ok,msg):
+    if not ok:raise ValueError(msg)
+
+def execute_tail(ticket):
+    import modal
+    from gpu.modal_workers.calibration_tail import run_tail_shard
+    start=time.time();clock=time.monotonic()
+    require(ticket["slot"] in SLOTS and ticket["run_id"]==RUN and ticket["source_volume_id"]==PRIOR_VOLUME_ID
+            and ticket["target_weights_id"]==WEIGHTS_ID and ticket["output_volume_name"]==VOLUME_NAME, "foreign tail call")
+    shard=SLOTS[ticket["slot"]]
+    require(0<=start-ticket["issued"]<=STARTUP_SECONDS and ticket["expires"]==ticket["issued"]+STARTUP_SECONDS+FUNCTION_SECONDS, "stale tail execution lease")
+    q=RAW_QUEUES/f"shard-{shard:02d}.json";plan=INPUTS/"wave-inputs.json";ap=INPUTS/"authority.json"
+    require(digest(q)==ticket["queue_sha256"]==QUEUES[str(shard)] and digest(plan)==ticket["plan_sha256"]==PLAN_SHA,"wrong frozen worker slice")
+    require(digest(ap)==os.environ.get("PILOT_TAIL_AUTHORITY_SHA256")==ticket["authority_sha256"],"authority not bound to this function")
+    auth=read(ap)
+    require(auth["capture_id"]==ticket["capture_id"] and auth["output_volume_id"]==ticket["output_volume_id"] and
+            auth["source_volume_id"]==PRIOR_VOLUME_ID and auth["approval_ref"]==OPERATOR_SCOPE and auth["ten_worker_authorized"] is False and
+            auth["issued_unix"]<=start<auth["expires_unix"] and auth["expires_unix"]-auth["issued_unix"]==STARTUP_SECONDS+FUNCTION_SECONDS,"foreign or expired common lease")
+    deadline=clock+min(float(FUNCTION_SECONDS),ticket["expires"]-start,auth["expires_unix"]-start)
+    require(digest(ASSETS/"target-weight-metadata.json")==WEIGHT_METADATA,"wrong mounted target provenance")
+    require(read(OLD/"capture/calibration-run.json")=={"capture_id":PRIOR_CAPTURE},"wrong predecessor capture")
+    output=modal.Volume.from_name(VOLUME_NAME,version=2,environment_name="main",create_if_missing=False);output.hydrate()
+    require(output.object_id==ticket["output_volume_id"],"foreign tail output volume")
+    output.reload()
+    require(read(ROOT/"capture/calibration-run.json")=={"capture_id":ticket["capture_id"]},"foreign writable capture identity")
+    leases=ROOT/"leases";leases.mkdir(exist_ok=True);own=leases/ticket["slot"];own.mkdir(exist_ok=False)
+    link={k:ticket[k] for k in ("slot","run_id","source_volume_id","output_volume_id","capture_id","queue_sha256","plan_sha256","authority_sha256","code_sha256","lease_id","app_id")}
+    link.update(call_id=modal.current_function_call_id(),input_id=modal.current_input_id())
+    require(link["input_id"] and link["call_id"],"missing provider call identity")
+    write_once(own/"started.json",{**link,"started":start,"previous_capture_id":PRIOR_CAPTURE,"expires":ticket["expires"]});output.commit()
+    try:
+        result=run_tail_shard(queue_path=str(q),plan_path=str(plan),prior_capture_root=str(OLD/"capture"),
+                   output_root=str(ROOT/"capture"),weights_path=str(WEIGHTS),assets_path=str(ASSETS),
+                   commit=output.commit,deadline=deadline-95)
+        answer={**link,"started":start,"finished":time.time(),"result":result}
+    except Exception as error:
+        answer={**link,"started":start,"finished":time.time(),"error_type":type(error).__name__,"error":str(error)[:1400]}
+    size=sum(f.stat().st_size for f in (ROOT/"capture"/f"shard-{shard:02d}").rglob("*") if f.is_file())
+    require(size < SHARD_BYTES-2**20, "tail shard exceeded the write limit")
+    answer["peak_committed_shard_bytes"]=max(size,answer.get("result",{}).get("observed_peak_shard_bytes",0))
+    write_once(own/"returned.json",answer);output.commit()
+    return answer

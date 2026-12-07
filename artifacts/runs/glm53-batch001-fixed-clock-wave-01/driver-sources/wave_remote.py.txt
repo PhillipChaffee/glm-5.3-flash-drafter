@@ -1,0 +1,56 @@
+"""Serve one frozen shard from a single-use detached Modal function."""
+import json
+import io
+import hashlib
+import os
+from pathlib import Path
+import time
+import wave_paths as w
+
+DEST=Path("/wave");INPUT=Path("/root/wave-inputs");ASSETS=Path("/root/target-assets");WEIGHTS=Path("/weights/weights/target")
+
+def immutable_lease(path,data):
+    blob=w.canonical(data)+b"\n";w.check(len(blob)<512*1024,"host receipt exceeded its reserved space")
+    with path.open("xb") as f:f.write(blob);f.flush();os.fsync(f.fileno())
+
+def execute_wave(ticket):
+    import modal
+    now=time.time();clock=time.monotonic();slot=os.environ["GLM_WAVE_SHARD"]
+    w.check(slot in w.SLOTS and ticket["slot"]==slot and ticket["run_id"]==w.RUN and ticket["approval_sha256"]==w.APPROVAL and
+            ticket["volume_name"]==w.NAME and ticket["weights_id"]==w.WEIGHTS_ID and ticket["training_authorized"] is False,"wrong paid slot")
+    w.check(w.digest(INPUT/"estimate.json")==w.ESTIMATE and w.digest(INPUT/"operator-approval.json")==w.APPROVAL and
+            w.digest(INPUT/"source-manifest.json")==ticket["source_manifest_sha256"],"wrong production scope")
+    scope=w.read(INPUT/"estimate.json")["shards"][slot];pin=w.read(INPUT/"source-manifest.json")["shards"][slot]
+    secs=scope["maximum_function_seconds"]
+    w.check(int(os.environ["GLM_MAX_SECONDS"])==ticket["function_seconds"]==secs and scope["budgeted_worker_seconds_including_startup_and_teardown"]==secs+w.STARTUP+w.CLOSE
+            and ticket["expires"]==ticket["issued"]+w.STARTUP+secs and 0<=now-ticket["issued"]<=w.STARTUP,"expired or different execution authority")
+    w.check(os.environ["GLM_CODE_SHA256"]==ticket["code_sha256"] and os.environ["GLM_FUNDING_SHA256"]==ticket["funding_sha256"] and
+            w.digest(ASSETS/"target-weight-metadata.json")==w.META_SHA,"unbound producer")
+    q=INPUT/(slot+".json");w.check(w.digest(q)==pin["queue_sha256"]==ticket["queue_sha256"] and
+        w.digest(INPUT/("index-"+slot+".json"))==pin["source_index_sha256"]==scope["price_index_sha256"],"changed source queue")
+    out=modal.Volume.from_name(w.NAME,environment_name="main",version=2,create_if_missing=False);out.hydrate()
+    w.check(out.object_id==ticket["volume_id"],"wrong output volume");out.reload()
+    w.check(w.read(DEST/"capture/calibration-run.json")=={"capture_id":ticket["wave_id"]},"wrong output wave identity")
+    keys=("run_id","slot","wave_id","app_id","function_id","lease_id","volume_id","queue_sha256","source_manifest_sha256","code_sha256","funding_sha256","approval_sha256")
+    base={k:ticket[k] for k in keys};base.update(call_id=modal.current_function_call_id(),input_id=modal.current_input_id(),started=now)
+    w.check(base["call_id"] and base["input_id"],"missing live input identity")
+    # VolumeFS's no-overwrite upload is server-side; a replay on a second container cannot enter the model.
+    claim=f"leases/{slot}/owner.json"
+    with out.batch_upload(force=False) as tx:tx.put_file(io.BytesIO(w.canonical(base)+b"\n"),claim)
+    out.reload();w.check(w.read(DEST/claim)==base,"different remote slot owns this queue")
+    lease=DEST/"leases"/slot
+    immutable_lease(lease/"started.json",{**base,"function_seconds":secs,"expires":ticket["expires"],"requested_h200":4})
+    out.commit()
+    try:
+        from gpu.modal_workers.fixed_clock_wave import run_fixed_clock_shard
+        limit=clock+min(secs,ticket["expires"]-now)-95
+        value=run_fixed_clock_shard(queue_path=str(q),queue_sha256=pin["queue_sha256"],wave_id=ticket["wave_id"],output_root=str(DEST/"capture"),
+             weights_path=str(WEIGHTS),assets_path=str(ASSETS),commit=out.commit,deadline=limit)
+        w.check(isinstance(value,dict) and isinstance(value["status"],str),"missing shard disposition")
+        # The shard owns full per-window evidence. The host slot keeps one bounded pointer.
+        summary={k:v for k,v in value.items() if isinstance(v,(str,int,float,bool)) and (not isinstance(v,str) or len(v)<600)}
+        reply={**base,"finished":time.time(),"result":summary,"result_sha256":hashlib.sha256(w.canonical(value)).hexdigest()}
+    except Exception as exc:
+        reply={**base,"finished":time.time(),"error_type":type(exc).__name__,"error":str(exc)[:1200]}
+    immutable_lease(lease/"returned.json",reply);out.commit()
+    return reply

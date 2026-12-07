@@ -1,0 +1,363 @@
+"""Local fixed-200 tail budget. Preview by default; never contacts the provider or launches work."""
+
+import argparse
+import copy
+import fcntl
+import json
+import re
+import sys
+from contextlib import nullcontext
+from datetime import UTC, datetime
+from decimal import Decimal as D
+from pathlib import Path
+from uuid import UUID
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pilot_budget_rollover import OLD_CAPTURE, OLD_VOLUME, V1, V1_ROOT, V2, V2_ROOT, cumulative_rows, sha256_hex
+from pilot_limits import EGRESS_RATE, RATE, STARTUP_SECONDS, TAIL_SECONDS, VOLUME_RATE
+from pilot_replacement_transaction import CPU, CPU_HOLD, approval as predecessor_approval
+from pilot_settlement import (CAP, CATEGORIES, CUMULATIVE, FROZEN, GIB, GPU_RATE, charge_category,
+                              decimal, digest, fingerprint, publish, read, require, utc)
+
+RUN = "batch001-first200-native-tail-v1"
+VOLUME = "glm53-batch001-first200-native-tail-v1"
+DIR = "glm53-batch001-calibration-tail"
+SLOTS = ["tail-shard-00", "tail-shard-01"]
+QA = "eda60eab8ee803d9126062bef335d8057d00194093d7b93fe53141c80008cdee"
+V2_UUID = "14e29974-14f0-4815-94e6-314ed29bdeaf"
+STATE = "fixed_200_tail"
+HOLD1, HOLD2, HOLD = (n+"-unposted-charges" for n in (V1,V2,RUN))
+LIMIT = D(69)
+COMPUTE = 2*(4800+STARTUP_SECONDS+TAIL_SECONDS)*RATE
+MONTH, FINAL_GET = 32*VOLUME_RATE, 32*5*EGRESS_RATE
+POLICY = {"slots":SLOTS,"gpu_calls":2,"gpus_per_call":4,"concurrent_workers":2,"function_seconds":4800,
+          "startup_seconds":120,"tail_seconds":35,"retries":0,"detached":True,"max_volume_gib":32,"get_attempts":5}
+
+
+def read_stage(folder):
+    p,r=folder/"staging.json",folder/"independent-dry-review.json"
+    stage,review=read(p),read(r)
+    require(stage["run_id"]==RUN and stage["volume_name"]==VOLUME and stage["queues"]==FROZEN
+            and re.fullmatch("[0-9a-f]{40}",stage["commit"]) and sha256_hex(stage["code_sha256"])
+            and stage["limits"]==POLICY and review["passed"] is True and review["ten_worker_authorized"] is False
+            and review["staging_sha256"]==digest(p) and review["approval_sha256"]==QA
+            and review["code_sha256"]==stage["code_sha256"], "wrong tail staging, review or function limits")
+    pins=stage["source_files"]
+    require(isinstance(pins,dict) and len(pins)>0,"missing covered source files")
+    for name,h in pins.items():
+        f=folder/name
+        require(not Path(name).is_absolute() and ".." not in Path(name).parts and f.resolve()==f and f.is_file()
+                and f.stat().st_nlink==1 and digest(f)==h,"reviewed tail source changed: "+name)
+    return {"worker_commit":stage["commit"],"code_sha256":stage["code_sha256"],"source_manifest_sha256":fingerprint(pins),
+            "staging_sha256":digest(p),"review_sha256":digest(r)}
+
+
+def prior_evidence(root,ledger):
+    a,b,t=root/V1_ROOT,root/V2_ROOT,root/DIR
+    predecessor_approval(a,b,ledger)
+    require(digest(t/"approval-scope.json")==QA,"not the exact six-call Q&A")
+    q=read(t/"approval-scope.json")
+    links={"prior_census_sha256":"readback-recovery/independent-census.json","prior_finance_sha256":"accounting/combined-finance.json",
+           "prior_partial_observations_sha256":"partial-observations.json","prior_volume_readback_sha256":"volume-readback.json",
+           "price_plan_sha256":"readback-recovery/continuation-price-proposal.json"}
+    require(all(digest(b/n)==q[k] for k,n in links.items()) and q["prior_capture_id"]==V2_UUID,"predecessor evidence changed")
+    obs,prior=read(b/"partial-observations.json"),read(b/"accounting/combined-finance.json")
+    v1,v2=read(a/"pilot-billing-settled.json"),read(b/"pilot-billing-latest.json")
+    prior_state=ledger["fixed_200_replacement"]
+    require(prior==prior_state["combined_finance"] and fingerprint(v2)==prior["v2_as_of_statement_sha256"]
+            and v1["capture_id"]==OLD_CAPTURE and v1["volume_id"]==OLD_VOLUME and len(v1["leases"])==1
+            and obs["billing_sha256"]==digest(b/"pilot-billing-latest.json") and v2["capture_id"]==V2_UUID
+            and v2["run_id"]==V2 and obs["independent_native"]["native_manifest_sha256"]==q["prior_native_manifest_sha256"]
+            and (obs["independent_native"]["retained_replies"],obs["independent_native"]["retained_positions"])==(91,161064)
+            and obs["source_accounting"]["counts"]["attempted_families"]==121,"prior finance, native credit or UUID differs")
+    pair=read(b/"readback-recovery/provider-terminal-inputs.json")["events"]
+    require({e["slot"] for e in pair}=={"shard0-resume","shard1-collect"} and len(pair)==2 and len(v2["leases"])==3,
+            "unexpected four-call ancestry")
+    for e in pair:
+        lease=v2["leases"][e["slot"]]; graph,=e["graph"]
+        require(e["capture_id"]==V2_UUID and e["run_id"]==V2 and e["call"]==lease["call_id"]==graph["function_call_id"]
+                and e["uuid"]==lease["ticket"]["lease_id"] and e["app"]==lease["ticket"]["app_id"]
+                and graph["status"]=="TERMINATED" and e["expected_input_from_volume"]==lease["started"]["input_id"]
+                and graph["input_id"]==e["expected_input_from_volume"].split(":")[0],"unresolved terminated predecessor input")
+    require(len({x["call_id"] for x in [*v1["leases"].values(),*v2["leases"].values()]})==4,"duplicate prior call id")
+    for folder,bill in ((a,v1),(b,v2)):
+        for l in bill["leases"].values():
+            slot=l["ticket"]["slot"];phase="interrupt" if slot=="shard0-prove-recovery" else "collect"
+            ack=read(folder/"control"/phase/(slot+".call.json"))
+            require(ack["call"]==l["call_id"] and all(ack[k]==l["ticket"][k] for k in ("run_id","app_id","capture_id","volume_id","lease_id")),
+                    "on-disk prior call differs from billed predecessor")
+    return v1,v2,prior_state,obs
+
+
+def stopped_limit(app,n,paid):
+    require(app["state"]=="stopped" and int(app["tasks"])==0,"provider has not stopped the App")
+    duration=decimal((utc(app["stopped_at"])-utc(app["created_at"])).total_seconds())
+    require(duration>0 and n in (1,2),"unknown App duration or allocation count")
+    return max(D(0),(duration+2+TAIL_SECONDS)*n*RATE-paid)
+
+
+def one_value(row,*names):
+    values={row[k] for k in names if k in row}
+    require(len(values)==1,"missing or conflicting "+"/".join(names))
+    return values.pop()
+
+
+def classify(rows,volumes):
+    ret=dict.fromkeys(CATEGORIES,D(0))
+    for r in rows:
+        ret[charge_category(r["resource"],r["object_id"] in volumes)] += decimal(r["cost"])
+    return ret
+
+
+def apply_buckets(ledger,key,old,rows,volumes,stamp):
+    """Add only positive changes in an object/hour/resource bucket; the summary alone cannot prove a delta."""
+    prev,now=cumulative_rows(old),cumulative_rows(rows)
+    require(all(k in now and now[k]>=v for k,v in prev.items()),f"missing, reduced or reclassified {key} billing bucket")
+    delta=[{**r,"cost":str(decimal(r["cost"])-prev.get((r["object_id"],utc(r["interval_start"],naive=True),r["resource"]),D(0)))}
+           for r in rows]
+    charges=classify(delta,volumes); total=sum(charges.values())
+    if total:
+        rid=RUN+"-delta-"+key+"-"+fingerprint(rows)
+        require(rid not in {x["run_id"] for x in ledger["completed_runs"]},"duplicate or inconsistent late booking")
+        ledger["completed_runs"].append({"run_id":rid,"elapsed_seconds":float(charges["gpu"]/(4*GPU_RATE)),
+            "storage_gib":0,"recorded_at":stamp,**{k+"_usd":str(v) for k,v in charges.items()}})
+        ledger["spent_usd"]=float(decimal(ledger["spent_usd"])+total)
+    return classify(rows,volumes)
+
+
+def set_hold(ledger,key,amount,stamp):
+    if amount<=0:
+        ledger["reservations"].pop(key,None)
+        return
+    old=ledger["reservations"].get(key,{})
+    ledger["reservations"][key]={"stage":"stage_4","estimated_usd":str(amount),"reserved_at":old.get("reserved_at",stamp),
+                                 "timeout_seconds":0,"purpose":"tail allocation only" if key==RUN else "unposted liabilities only"}
+
+
+def compute(ledger,root,statement,mode):
+    b,t=root/V2_ROOT,root/DIR
+    v1,v2,prev,obs=prior_evidence(root,ledger)
+    cpu=read(b/"read-only-target-probe/billing.json")
+    appmap={**v1["apps"],**v2["apps"],cpu["app"]:cpu["apps"][0]}
+    apps={r["app_id"]:r for r in statement["apps"]}
+    stamp=statement["as_of_utc"];at=utc(stamp)
+    start,end=utc(statement["period_start_utc"]),utc(statement["period_end_utc"])
+    require(statement["source"]=="modal-billing-report" and start<=utc("2026-12-02T00:00:00+00:00") and
+            at<=end and at<=datetime.now(UTC) and len(apps)==len(statement["apps"])
+            and all(x.minute==x.second==x.microsecond==0 for x in (start,end)), "expected full, UTC hourly workspace export")
+    for aid,orig in appmap.items():
+        require(aid in apps and all(apps[aid].get(k)==orig.get(k) for k in ("description","created_at","stopped_at"))
+                and apps[aid]["state"]=="stopped" and int(apps[aid]["tasks"])==0, "missing or inconsistent prior App stop")
+    qa=read(t/"approval-scope.json")
+    if mode!="plan":
+        require(utc(qa["utc"])<=at and (datetime.now(UTC)-at).total_seconds()<=900,"fresh post-approval statement required")
+    old=ledger.get(STATE,{})
+    require(not old or at>=utc(old["as_of_utc"]), "refusing an older statement")
+    ours={HOLD1,HOLD2,CPU_HOLD,RUN,HOLD}
+    actual_holds={k:v for k,v in ledger["reservations"].items() if k in ours}
+    if old:
+        require(old["hold_snapshot"]==actual_holds,"tail holds changed outside single writer")
+        require(old["bookings_sha256"]==fingerprint([r for r in ledger["completed_runs"] if r["run_id"].startswith(RUN+"-delta-")]),
+                "tail or late-charge booking changed outside single writer")
+        if (t/"funding-handoff.json").exists():
+            require(read(t/"funding-handoff.json")==old["handoff"],"immutable tail funding receipt changed")
+    else:
+        require(actual_holds==prev["owned_hold_snapshot"] and set(actual_holds)<= {HOLD1,HOLD2,CPU_HOLD}
+                and HOLD2 in actual_holds and not any(x["run_id"].startswith(RUN) for x in ledger["completed_runs"]),
+                "unreconciled V2 balance or existing tail claim")
+    data=copy.deepcopy(ledger);st=data.setdefault(STATE,{})
+    hist=read(root/V1_ROOT/"pilot-authorization.json")
+    legacy_vols=set(hist["historical_volume_exposure"]["volume_ids"])
+    historical_apps={x["object_id"] for x in hist["scoped_prior_charge_rows"]}
+    groups={"history":legacy_vols|historical_apps,"v1":set(v1["app_ids"])|{OLD_VOLUME},"cpu":{cpu["app"]},
+            "v2":set(v2["app_ids"])|{v2["volume_id"]},"tail":set()}
+    volumes=legacy_vols|{OLD_VOLUME,v2["volume_id"]}
+    control=t/"control";tail_apps=[x for x in apps.values() if x["description"]==RUN]
+    tail_vol=None
+    if mode=="settle":
+        require("handoff" in st,"no applied tail reservation")
+        if (control/"volume.json").is_file():
+            tail_vol=read(control/"volume.json")
+            require(one_value(tail_vol,"name","volume_name","output_volume_name")==VOLUME and
+                    one_value(tail_vol,"id","volume_id","output_volume_id").startswith("vo-") and
+                    one_value(tail_vol,"id","volume_id","output_volume_id") not in volumes
+                    and str(UUID(tail_vol["capture_id"]))==tail_vol["capture_id"] and UUID(tail_vol["capture_id"]).version==4
+                    and tail_vol["capture_id"] not in (OLD_CAPTURE,V2_UUID),"foreign tail volume")
+            tail_vol={**tail_vol,"id":one_value(tail_vol,"id","volume_id","output_volume_id")}
+            volumes.add(tail_vol["id"]);groups["tail"].add(tail_vol["id"])
+        groups["tail"].update(x["app_id"] for x in tail_apps)
+    enumerate_rows=statement["billing_rows"]
+    unknown=[r for r in enumerate_rows if (r.get("description") in (RUN,VOLUME) and r["object_id"] not in groups["tail"])
+             or (r.get("description") in {x["description"] for x in appmap.values()} and r["object_id"] not in appmap)]
+    require(not unknown,"unclaimed billed object in pilot namespace")
+    require(sum(map(len,groups.values()))==len(set.union(*groups.values())),"overlapping billing object identities")
+    base={"history":prev["history_rows"],"v1":prev["v1_rows"],"cpu":prev["cpu_rows"],"v2":v2["provider_rows"],"tail":[]}
+    totals={}; selected={}
+    for name,ids in groups.items():
+        rows=sorted((r for r in enumerate_rows if r["object_id"] in ids),key=lambda r:(r["object_id"],r["interval_start"],r["resource"]))
+        require(all(r.get("environment",r.get("environment_name"))=="main" and start<=utc(r["interval_start"],naive=True)<=at
+                and (r["object_id"] not in apps or r["description"]==apps[r["object_id"]]["description"]) for r in rows),
+                "foreign environment, hour or App charge")
+        selected[name]=rows
+        totals[name]=apply_buckets(data,name,old.get("rows",base)[name],rows,volumes,stamp)
+    # Historical Volume rows already visible at original pre-reservation were explicitly not booked.
+    already_billed=cumulative_rows(prev["history_rows"])
+    originally_booked=cumulative_rows(hist["scoped_prior_charge_rows"])
+    legacy_initial=sum(already_billed.values(),D(0))-sum(originally_booked.values(),D(0))
+    require(legacy_initial>=0,"unreconciled historical costs")
+    hist_egress=sum((decimal(r["cost"]) for r in selected["history"] if r["object_id"] in legacy_vols and charge_category(r["resource"],True)=="egress"),D(0))
+    hist_month=decimal(hist["historical_volume_exposure"]["logical_storage_by_month"])
+    history_gib=sum((decimal(x["storage_gib"]) for x in data["completed_runs"] if not x["run_id"].startswith((V1,V2,CPU,RUN))),D(0))
+    history_extra=(legacy_initial+max(D(0),decimal(hist["historical_volume_exposure"]["historical_transfer_bound"])-hist_egress)
+                   +max(D(0),hist_month-history_gib*VOLUME_RATE))
+    monthly={};holds={};app_detail={};get_bounds={}
+    for grp,bill in (("v1",v1),("v2",v2)):
+        count={aid:sum(l["ticket"]["app_id"]==aid for l in bill["leases"].values()) for aid in bill["app_ids"]}
+        if grp=="v2":
+            require(sorted(count.values())==[1,2],"wrong v2 slot multiplicity")
+        remaining=D(0)
+        for aid,n in count.items():
+            paid=classify([r for r in selected[grp] if r["object_id"]==aid],set())
+            compute_paid=paid["gpu"]+paid["cpu_ram"]
+            residual=stopped_limit(apps[aid],n,compute_paid)
+            app_detail[aid]={"slots":n,"published_compute_usd":str(compute_paid),"late_compute_bound_usd":str(residual)}
+            app_detail[aid]["stopped_app_wall_seconds"]=(utc(apps[aid]["stopped_at"])-utc(apps[aid]["created_at"])).total_seconds()
+            remaining+=residual
+        get_bound=decimal(bill["readback_and_peek_egress_ceiling_usd"])
+        if grp=="v2":
+            tr=read(b/"readback-recovery/verified-transfer.json")
+            get=read(b/"volume-readback.json")
+            require(tr["verified_bytes"]==get["bytes"] and tr["original_get_payload_bytes_before_inventory_failure"]==0 and
+                    tr["volume_id"]==v2["volume_id"] and tr["inventory_sha256"]==digest(b/"readback-recovery/provider-inventory.json")
+                    and get["bytes"]<=tr["maximum_attempted_block_bytes"]<=5*get["bytes"],"unbound V2 recovered transfer")
+            # Never multiply already bounded block attempts by five again.
+            get_bound=(D(tr["maximum_attempted_block_bytes"])+5*D(v2["peek_logical_bytes_or_bound"]))*EGRESS_RATE/GIB
+        vol_get=sum((decimal(r["cost"]) for r in selected[grp] if r["object_id"]==bill["volume_id"] and charge_category(r["resource"],True)=="egress"),D(0))
+        holds[grp]=remaining+max(D(0),get_bound-vol_get)+D(1)
+        get_bounds[grp]=str(get_bound)
+        monthly[grp]=decimal(bill["nominal_month_storage_usd"])
+    holds["cpu"]=max(D(0),D(".05")-sum(totals["cpu"].values()))
+    require(not any(totals[n]["unclassified"] for n in totals) and not totals["cpu"]["gpu"],"unclassified or unexpected device charge")
+    ceiling=COMPUTE+MONTH+FINAL_GET+D(1)
+    require(ceiling<=LIMIT and RATE==D(".00586192"),"approved limits no longer cover resources")
+    for n,k in (("cpu",CPU_HOLD),("v1",HOLD1),("v2",HOLD2)):set_hold(data,k,holds[n],stamp)
+    pending=[]
+    if mode in ("plan","reserve"):
+        require(not (control.exists() or tail_apps or old.get("settled_once")), "tail call already claimed; reconcile without resubmitting")
+        require(not any(int(a.get("tasks") or 0)>0 for a in apps.values()), "provider reports active tasks")
+        if mode=="reserve": stage=read_stage(t)
+        else: stage=None
+        set_hold(data,RUN,LIMIT,stamp)
+        tail_envelope=LIMIT
+    else:
+        stage=None
+        require(len(tail_apps)<=1,"multiple tail Apps require explicit reconciliation")
+        app=tail_apps[0] if tail_apps else None
+        closed=app is not None and app["state"]=="stopped" and int(app["tasks"])==0
+        if not closed:pending.append("tail App not confirmed stopped with zero tasks")
+        calls={}
+        prior_calls={l["call_id"] for l in [*v1["leases"].values(),*v2["leases"].values()]}|{cpu["call"]}
+        for f in control.glob("**/*.call.json"):
+            l=read(f); slot=l["slot"]
+            call=one_value(l,"call","call_id")
+            require(slot in SLOTS and slot not in calls and l["run_id"]==RUN and app and one_value(l,"app_id","app")==app["app_id"]
+                    and call.startswith("fc-") and call not in prior_calls and (not tail_vol or
+                    one_value(l,"volume_id","output_volume_id")==tail_vol["id"]), "foreign/repeated tail call")
+            calls[slot]=call
+        require(len(set(calls.values()))==len(calls),"duplicate tail provider call")
+        if set(calls)!=set(SLOTS):pending.append("missing tail call acknowledgement; retain both input bounds")
+        missing_returns=sorted(s for s in calls if not any(control.glob("**/"+s+".result.json")))
+        if missing_returns:pending.append("no returned worker clock for "+", ".join(missing_returns))
+        transfer=t/"volume-readback.json"
+        size=None
+        if transfer.is_file():
+            down=read(transfer)
+            require(tail_vol and one_value(down,"run","run_id")==RUN and one_value(down,"volume_id","output_volume_id")==tail_vol["id"] and down["capture_id"]==tail_vol["capture_id"]
+                    and 0<down["bytes"]==sum(i["bytes"] for i in down["objects"].values())<=32*GIB,"unbound tail get")
+            size=down["bytes"]
+        else: pending.append("tail transfer unconfirmed; hold full 32 GiB retention and five-attempt GET")
+        billed=totals["tail"]
+        compute_paid=billed["gpu"]+billed["cpu_ram"]
+        compute_left=stopped_limit(app,2,compute_paid) if closed else max(D(0),COMPUTE-compute_paid)
+        gib=D(size)/GIB if size is not None else D(32)
+        tail_vol_egress=sum((decimal(r["cost"]) for r in selected["tail"] if tail_vol and r["object_id"]==tail_vol["id"]
+                            and charge_category(r["resource"],True)=="egress"),D(0))
+        # Until there is a completed readback the retained Volume size is a bound, not an actual.
+        marginal_storage=(gib*VOLUME_RATE if size is None else D(0))
+        tail_hold=compute_left+max(D(0),gib*5*EGRESS_RATE-tail_vol_egress)+D(1)+marginal_storage
+        if size is not None and not st.get("storage_booked_bytes"):
+            data["storage_gib"]=float(decimal(data["storage_gib"])+gib);st["storage_booked_bytes"]=size
+        if st.get("storage_booked_bytes"):require(size==st["storage_booked_bytes"],"tail volume footprint changed")
+        tail_envelope=sum(billed.values())+tail_hold+(gib*VOLUME_RATE if size is not None else D(0))
+        data["reservations"].pop(RUN,None);set_hold(data,HOLD,tail_hold,stamp);st["settled_once"]=True
+        if not billed["gpu"] or not billed["cpu_ram"]: pending.append("compute not fully posted")
+        if set(calls)!=set(SLOTS) or not closed:
+            # Unknown activity cannot release more than safely attributable amounts.
+            tail_envelope=max(tail_envelope,LIMIT)
+            set_hold(data,HOLD,tail_envelope-sum(billed.values())-(gib*VOLUME_RATE if size is not None else 0),stamp)
+    prior=sum(sum(totals[n].values())+holds[n] for n in ("v1","cpu","v2"))+sum(monthly.values())
+    cumulative=decimal(data["spent_usd"])+decimal(data["storage_gib"])*VOLUME_RATE+history_extra+sum(
+        (decimal(x["estimated_usd"]) for x in data["reservations"].values()),D(0))
+    fits=prior+tail_envelope<=CAP and cumulative<=CUMULATIVE and tail_envelope<=LIMIT
+    result={"run_id":RUN,"volume_name":VOLUME,"mode":mode,"source_as_of_utc":stamp,"prior_apps":app_detail,
+            "paid_by_scope_and_category_usd":{n:{k:str(v) for k,v in cat.items()} for n,cat in totals.items() if n!="history"},
+            "prior_get_bounds_usd":get_bounds,"v1_unposted_usd":str(holds["v1"]),"v2_unposted_usd":str(holds["v2"]),"cpu_unposted_usd":str(holds["cpu"]),
+            "prior_storage_30d_usd":str(sum(monthly.values())),"prior_history_provision_usd":str(history_extra),
+            "new_compute_bound_usd":str(COMPUTE),"max_new_get_usd":str(FINAL_GET),"max_new_30d_storage_usd":str(MONTH),
+            "new_misc_usd":"1.00","independent_new_bound_usd":str(ceiling),"tail_envelope_usd":str(tail_envelope),
+            "shared_liabilities_usd":str(prior+tail_envelope),"shared_headroom_usd":str(CAP-prior-tail_envelope),
+            "cumulative_liabilities_usd":str(cumulative),"cumulative_headroom_usd":str(CUMULATIVE-cumulative),
+            "within_caps":fits,"pending":pending,"prior_attempted_families":121,"prior_fresh_positions":161064,
+            "prior_retained_replies":91,"prior_wallet_usd_per_million_on_161064_positions":str(
+                sum(sum(totals[n].values()) for n in ("v1","cpu","v2"))*1_000_000/161064),
+            "prior_v2_billed_four_gpu_worker_seconds":str(totals["v2"]["gpu"]/(4*GPU_RATE)),
+            "prior_v2_positions_per_billed_four_gpu_second":str(D(161064)*4*GPU_RATE/totals["v2"]["gpu"]),
+            "prior_v2_positions_per_verified_wall_second":obs["timing"]["positions_per_verified_wall_second"],
+            "combined_published_pilot_usd":str(sum(sum(totals[n].values()) for n in ("v1","cpu","v2","tail"))),
+            "raw_by_object_resource_usd":{obj:{k:str(sum((decimal(x["cost"]) for x in selected[n] if x["object_id"]==obj and x["resource"]==k),D(0)))
+                for k in sorted({x["resource"] for x in selected[n] if x["object_id"]==obj})} for n in ("v1","v2","cpu","tail") for obj in sorted(groups[n])},
+            "per_worker_list_usd_per_second":str(RATE),"ten_worker_authorized":False,"forecast":None}
+    if mode=="reserve":
+        require(fits,"tail would exceed an approved cap")
+        require(old or LIMIT+holds["v2"]<=decimal(ledger["reservations"][HOLD2]["estimated_usd"]),"insufficient unused v2 hold")
+        binding={"run_id":RUN,"record_namespace":DIR,"volume_name":VOLUME,"slots":SLOTS,"limits":POLICY,
+                 "reserved_usd":str(LIMIT),"shared_cap_usd":str(CAP),"cumulative_cap_usd":str(CUMULATIVE),
+                 "queue_sha256":FROZEN,"approval_sha256":QA,"prior_capture_id":V2_UUID,
+                 "prior_native_manifest_sha256":qa["prior_native_manifest_sha256"],"limit_lifetime_gpu_calls":6,
+                 "finance_source_sha256":digest(Path(__file__)),**stage}
+        if "handoff" in st:
+            require(all(st["handoff"][k]==v for k,v in binding.items()),"existing immutable tail claim differs")
+        else:
+            require(not (t/"funding-handoff.json").exists(),"foreign tail handoff")
+            st["handoff"]={**binding,"as_of_utc":stamp,"statement_sha256":fingerprint(statement),
+                           "parent_claim_sha256":fingerprint([binding,fingerprint(statement),fingerprint(ledger)]),
+                           "funding_limits":result}
+    st.update(as_of_utc=stamp,rows=selected,result=result,hold_snapshot={k:copy.deepcopy(v) for k,v in data["reservations"].items() if k in ours},
+              bookings_sha256=fingerprint([r for r in data["completed_runs"] if r["run_id"].startswith(RUN+"-delta-")]))
+    return data,result
+
+
+def execute(mode,records,statement_path,apply=False):
+    require(mode in {"plan","reserve","settle"} and not (apply and mode=="plan"),"plan is always read-only")
+    root=records.resolve(strict=True);t=root/DIR
+    ledger=root/"glm53-arm-a-combined-capture/budget.json"
+    require(ledger.resolve()==ledger and t.resolve()==t and t.is_dir(),"aliased finance path")
+    with ((ledger.parent/".qualification-budget.lock").open("a") if apply else nullcontext()) as lock:
+        if apply:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        sha=digest(statement_path);data,result=compute(read(ledger),root,read(statement_path),mode)
+        if apply:
+            require(digest(statement_path)==sha,"provider export changed during transaction")
+            if mode=="reserve":require(read_stage(t)["staging_sha256"]==data[STATE]["handoff"]["staging_sha256"],"staging changed")
+            publish(ledger,data)
+            publish(t/"funding-handoff.json",data[STATE]["handoff"],immutable=True)
+            if mode=="settle":publish(t/"combined-finance.json",result)
+        return {**result,"applied":apply}
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode",choices=["plan","reserve","settle"]);parser.add_argument("--records",type=Path,required=True)
+    parser.add_argument("--statement",type=Path,required=True);parser.add_argument("--apply",action="store_true")
+    args=parser.parse_args();r=execute(args.mode,args.records,args.statement,args.apply)
+    print(json.dumps(r,indent=2,sort_keys=True))
+    raise SystemExit(0 if r["within_caps"] and not r["pending"] else 2)

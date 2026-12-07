@@ -1,0 +1,77 @@
+{
+  "break_even": {
+    "additional_wall_time_fraction": 0.7019057410647629,
+    "comparison": "versus original two-pass estimate; old generation and replay rates are GPU-only, one-pass uses GPU plus requested CPU/RAM.",
+    "usable_train_tokens_s": 77.45510836765277
+  },
+  "capture_qualified_against_live_native": true,
+  "historical_cache_compatibility_passed": false,
+  "matching_positions": 70,
+  "measured_combined_usd_per_million": null,
+  "qualifying_app": "ap-IhDEIU3wuW78cUJ1hiOkEA",
+  "rollup": {
+    "attempts": 16,
+    "retained": 0,
+    "timed_seconds": 495.341181494,
+    "timeout_mislabeled_ids": 16
+  },
+  "scenarios": [
+    {
+      "exposure_million": 5,
+      "extra_wall_time_0pct": 275.1190633657939,
+      "extra_wall_time_25pct": 330.70492358286486,
+      "extra_wall_time_50pct": 386.2907837999359,
+      "fresh_million": 5,
+      "train": 52.77562249751001,
+      "two_pass_previous": 431.183200999336
+    },
+    {
+      "exposure_million": 10,
+      "extra_wall_time_0pct": 550.2381267315878,
+      "extra_wall_time_25pct": 661.4098471657297,
+      "extra_wall_time_50pct": 772.5815675998718,
+      "fresh_million": 10,
+      "train": 105.55124499502001,
+      "two_pass_previous": 862.366401998672
+    },
+    {
+      "exposure_million": 50,
+      "extra_wall_time_0pct": 2751.190633657939,
+      "extra_wall_time_25pct": 3307.0492358286488,
+      "extra_wall_time_50pct": 3862.9078379993584,
+      "fresh_million": 50,
+      "train": 527.7562249751,
+      "two_pass_previous": 4311.83200999336
+    },
+    {
+      "exposure_million": 100,
+      "extra_wall_time_0pct": 5502.381267315878,
+      "extra_wall_time_25pct": 6614.0984716572975,
+      "extra_wall_time_50pct": 7725.815675998717,
+      "fresh_million": 100,
+      "train": 1055.5124499502,
+      "two_pass_previous": 8623.66401998672
+    },
+    {
+      "exposure_million": 50,
+      "extra_wall_time_0pct": 972.4431067116678,
+      "extra_wall_time_25pct": 1083.6148271458096,
+      "extra_wall_time_50pct": 1194.7865475799517,
+      "fresh_million": 10,
+      "train": 527.7562249751,
+      "two_pass_previous": 1284.571381978752
+    }
+  ],
+  "scope": "The throughput and wall-time premiums for one-pass are scenarios. Both storage and additional validation/retries are excluded. Current measured cost per usable supervised target is unknown.",
+  "source": "https://modal.com/pricing",
+  "status": "verification complete, pricing benchmark invalid; corrected collector was not rerun on GPU",
+  "unit_costs": {
+    "historical_generate_seconds": 2375.594954611,
+    "historical_train_usd_m": 10.555124499502002,
+    "historical_usable_train_tokens": 313154,
+    "historical_usable_train_tokens_s": 131.8212936057016,
+    "hypothetical_1pass_preparation_no_overhead_usd_m": 44.46868817365678,
+    "node_usd_h": 21.102912000000003,
+    "old_prep_gpu_usd_m": 75.6815157003652
+  }
+}

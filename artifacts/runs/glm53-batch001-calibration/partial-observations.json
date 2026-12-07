@@ -1,0 +1,628 @@
+{
+  "billing_sha256": "0006caea30a9ec9fede9ad176262faad5dd89fdbb56acb233d5f24e496e7d39d",
+  "eligibility_failures": [
+    "missing controlled recovery proof",
+    "missing retained short/long inputs or accepted multi-turn history",
+    "not all three authorized paid inputs produced bound timelines",
+    "not exactly 100 + 100 distinct attempted families",
+    "partial calibration or non-success terminal decision",
+    "shard0-prove-recovery: no successful returned collector outcome",
+    "unknown, unfinished, or replayed source work",
+    "unmapped or extra collector invocation",
+    "zero independently retained positions"
+  ],
+  "evidence": {
+    "authorization_sha256": "7a2bbd69abee477cb81b7ffc58393eb667a4819a2f7ee34678d329621828605c",
+    "capture_id": "f0fab5df-cfe4-4183-9f56-6ccf2022cdce",
+    "collector_commit": "ca098ea71b12e29526c3b184cd72a06a953eb1f5",
+    "get_receipt_sha256": "900dd86a283a9e4a4951d1ea6c3b6a68e4be8b7259a87e4c36ea2b14884f86a2",
+    "identity_file_sha256": "8b522fdd5f40cb6a6ece7eb29b42ae00c8aa2bcc37e8fe578928d8bc1290dc56",
+    "manifest_file_sha256": null,
+    "manifest_sha256": null,
+    "producer_code_sha256": "036f5a7b77653c3694985c478dccb2fc4a69f3f5db45d6acac605e5edd9d2780",
+    "queue_sha256": {
+      "0": "1b55787914243907feef118d0e788d6c16fdd5bf6d032accbd6d636282c8d65b",
+      "1": "2dc98fc891a4015c3d3e75538b3731a1d480620c957a1e1bb3f310a3be5a0e21"
+    },
+    "reader_report_sha256": "d014cc8b76a8efce56562433a7f89e6392e30554294d24f347c31de7bc363300",
+    "recipe_sha256": "129953330b7efd2a875408e468305d30b4fbe9ac1d651878e8590beaae92e886",
+    "release_sha256": "349584e4184a6ce7c1cb4e05dcdfb7263678466550ff9feb7bf0a6060f210c7d",
+    "source_order_sha256": "2d7d95199b663546bb83c8b7be7370eb3ba903d591df1c7f15f4393e56734930",
+    "staging_sha256": "629dc43e72ec3e08e254226efe9f35197e0713218ae6bb6b8df63a2d268da540",
+    "transfer_objects_sha256": "a7074f253b10842668cb7e86b310867d323cf61b32812532ff5aaa8bb1a0da36",
+    "verification_code_sha256": {
+      "audit_pilot_native.py": "e89e24b49504840f6618dc154e9ab420d1f289a7c2673db8a664b12abd0b04a7",
+      "pilot_observations.py": "12257904a34bd8ad748c29780087d8cb024f579c1090592f2d9524e4efeaa7f9",
+      "pilot_receipts.py": "8e689266832234ab6ce6fd9f072a04a0fe72f388c6be857a6094c1e3f00efa34"
+    },
+    "volume_id": "vo-jPDNJhxnCpxipOJizEjEqi"
+  },
+  "finance": {
+    "allowance_id": "batch001-first200-native-calibration-v1-unposted-charges",
+    "app_ids": [
+      "ap-2ectR7fxeJuevKkZNHtnG8"
+    ],
+    "apps": {
+      "ap-2ectR7fxeJuevKkZNHtnG8": {
+        "app_id": "ap-2ectR7fxeJuevKkZNHtnG8",
+        "created_at": "2026-12-03 12:26:41-08:00",
+        "description": "batch001-first200-native-calibration-v1-interrupt",
+        "state": "stopped",
+        "stopped_at": "2026-12-03 12:26:57-08:00",
+        "tasks": "0"
+      }
+    },
+    "as_of_utc": "2026-12-03T20:29:45.192161+00:00",
+    "authorization_sha256": "7a2bbd69abee477cb81b7ffc58393eb667a4819a2f7ee34678d329621828605c",
+    "bookings": [
+      "batch001-first200-native-calibration-v1"
+    ],
+    "capture_id": "f0fab5df-cfe4-4183-9f56-6ccf2022cdce",
+    "cumulative_cap_usd": "148.59",
+    "cumulative_headroom_after_reserves_usd": "0.2586474100835763074337769",
+    "cumulative_reserved_usd": "107.6927952687000113725662231",
+    "cumulative_spent_usd": "40.60981604999999",
+    "footprint_measured": true,
+    "leases": {
+      "shard0-prove-recovery": {
+        "call_id": "fc-01M8YSD15D1E9VWPGR3Q6V76RS",
+        "returned": {
+          "app_id": "ap-2ectR7fxeJuevKkZNHtnG8",
+          "call_id": "fc-01M8YSD15D1E9VWPGR3Q6V76RS",
+          "capture_id": "f0fab5df-cfe4-4183-9f56-6ccf2022cdce",
+          "code_sha256": "036f5a7b77653c3694985c478dccb2fc4a69f3f5db45d6acac605e5edd9d2780",
+          "error": "Aliased file: /weights/weights/target/chat_template.jinja",
+          "error_type": "ValueError",
+          "finished": 1796329615.204988,
+          "input_id": "in-01M8YSD15MXQH5BN0N7RZ9V7W5:1796329604296-0",
+          "lease_id": "1ee45f90-faea-4106-a638-8edd01f8e16e",
+          "peak_committed_shard_bytes": 3516,
+          "queue_sha256": "1b55787914243907feef118d0e788d6c16fdd5bf6d032accbd6d636282c8d65b",
+          "run_id": "batch001-first200-native-calibration-v1",
+          "slot": "shard0-prove-recovery",
+          "started": 1796329608.624679,
+          "volume_id": "vo-jPDNJhxnCpxipOJizEjEqi"
+        },
+        "started": {
+          "app_id": "ap-2ectR7fxeJuevKkZNHtnG8",
+          "call_id": "fc-01M8YSD15D1E9VWPGR3Q6V76RS",
+          "capture_id": "f0fab5df-cfe4-4183-9f56-6ccf2022cdce",
+          "code_sha256": "036f5a7b77653c3694985c478dccb2fc4a69f3f5db45d6acac605e5edd9d2780",
+          "input_id": "in-01M8YSD15MXQH5BN0N7RZ9V7W5:1796329604296-0",
+          "lease_id": "1ee45f90-faea-4106-a638-8edd01f8e16e",
+          "queue_sha256": "1b55787914243907feef118d0e788d6c16fdd5bf6d032accbd6d636282c8d65b",
+          "requested_gpus": 4,
+          "run_id": "batch001-first200-native-calibration-v1",
+          "slot": "shard0-prove-recovery",
+          "utc_unix": 1796329608.624679,
+          "volume_id": "vo-jPDNJhxnCpxipOJizEjEqi"
+        },
+        "ticket": {
+          "app_id": "ap-2ectR7fxeJuevKkZNHtnG8",
+          "assets": {
+            "chat_template.jinja": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+            "config.json": "bb8f01c42cb92a52ca72e65afb4d5bd8d11aef083cd210e8de25dfb904f23e9f",
+            "generation_config.json": "230c30609ecbbb9e6583bedde8e7bdda0c6eb8fe5fad0eaeb3d1b293d751cb4f",
+            "processor_config.json": "aae38374c94b08cc9b0547c6e64f05b951bd9735cea571c6988f5ed552bed3ed",
+            "tokenizer.json": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+            "tokenizer_config.json": "98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc"
+          },
+          "capture_id": "f0fab5df-cfe4-4183-9f56-6ccf2022cdce",
+          "code_sha256": "036f5a7b77653c3694985c478dccb2fc4a69f3f5db45d6acac605e5edd9d2780",
+          "created": 1796329604.16884,
+          "expires": 1796331524.16884,
+          "lease_id": "1ee45f90-faea-4106-a638-8edd01f8e16e",
+          "queue_sha256": "1b55787914243907feef118d0e788d6c16fdd5bf6d032accbd6d636282c8d65b",
+          "run_id": "batch001-first200-native-calibration-v1",
+          "slot": "shard0-prove-recovery",
+          "target_revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+          "volume_id": "vo-jPDNJhxnCpxipOJizEjEqi",
+          "volume_name": "glm53-batch001-first200-native-calibration-v1",
+          "weights_evidence_sha256": "6974f46d7d3640dcf29ea755986e15e6b67cf3abd47fc6ec7a71c7bbc9fbbc17",
+          "weights_id": "vo-Ui9FEDKtK5wwSZi6rhqj5V"
+        }
+      }
+    },
+    "ledger_estimated_month_storage_usd": "0.02874127121642232",
+    "no_ten_worker_launch": true,
+    "nominal_month_storage_usd": "4.1129998862743377685546875E-7",
+    "original_reservation_usd": "107.75",
+    "outstanding_transfer_estimate_usd": "9.13999974727630615234375E-7",
+    "paid_equivalent_worker_seconds": "9.757801226551226551226551227",
+    "peek_logical_bytes_or_bound": 0,
+    "pending": [],
+    "period_end_utc": "2026-12-04T00:00:00+00:00",
+    "period_start_utc": "2026-12-03T00:00:00+00:00",
+    "provider_export_sha256": "65b165097468984be872ddb0f28ea5b57597a8d56609c6616e5dd333d8aebcfd",
+    "provider_row_digest": "a44e9c2a44a0a610fcd69d4e272470107ff0d96e6ceaf02f1d3c2b43110c5d20",
+    "provider_rows": [
+      {
+        "cost": "0.00102557",
+        "description": "batch001-first200-native-calibration-v1-interrupt",
+        "environment": "main",
+        "interval_start": "2026-12-03T20:00:00",
+        "object_id": "ap-2ectR7fxeJuevKkZNHtnG8",
+        "resource": "CPU"
+      },
+      {
+        "cost": "0.05409725",
+        "description": "batch001-first200-native-calibration-v1-interrupt",
+        "environment": "main",
+        "interval_start": "2026-12-03T20:00:00",
+        "object_id": "ap-2ectR7fxeJuevKkZNHtnG8",
+        "resource": "H200"
+      },
+      {
+        "cost": "0.00208150",
+        "description": "batch001-first200-native-calibration-v1-interrupt",
+        "environment": "main",
+        "interval_start": "2026-12-03T20:00:00",
+        "object_id": "ap-2ectR7fxeJuevKkZNHtnG8",
+        "resource": "Memory"
+      }
+    ],
+    "published_app_usd": "0.05720432",
+    "published_by_category_usd": {
+      "cpu_ram": "0.00310707",
+      "egress": "0",
+      "gpu": "0.05409725",
+      "storage": "0",
+      "unclassified": "0"
+    },
+    "published_by_object_resource_usd": {
+      "ap-2ectR7fxeJuevKkZNHtnG8": {
+        "CPU": "0.00102557",
+        "H200": "0.05409725",
+        "Memory": "0.00208150"
+      },
+      "vo-jPDNJhxnCpxipOJizEjEqi": {}
+    },
+    "published_compute_usd": "0.05720432",
+    "published_total_usd": "0.05720432",
+    "published_volume_usd": "0",
+    "readback_and_peek_egress_ceiling_usd": "9.13999974727630615234375E-7",
+    "run_cap_usd": "108",
+    "run_id": "batch001-first200-native-calibration-v1",
+    "settled": true,
+    "source": "modal-billing-report",
+    "storage_gib_booked": "0.000004569999873638153076171875",
+    "terminal_decision_sha256": "86c12fe3f74b96533253d9cc3cf8d230b4374c496b436aa743cb258e1252fda4",
+    "transfer_exposure": {
+      "bound_evidence_sha256": {},
+      "egress_ceiling_usd": "9.13999974727630615234375E-7",
+      "egress_usd_per_gib": "0.04",
+      "logical_bytes_or_bound": 4907,
+      "max_sdk_attempts_per_get": 5,
+      "reads": {
+        "final_volume_get": {
+          "logical_bytes_or_bound": 4907,
+          "status": "complete"
+        },
+        "pre_resume_connector": {
+          "bytes_on_local_disk": 0,
+          "logical_bytes_or_bound": 0,
+          "status": "not_attempted"
+        },
+        "pre_resume_journal": {
+          "logical_bytes_or_bound": 0,
+          "status": "not_attempted"
+        },
+        "pre_resume_uuid": {
+          "logical_bytes_or_bound": 0,
+          "status": "not_attempted"
+        }
+      }
+    },
+    "unposted_allowance_usd": "107.6927952687000113725662231",
+    "volume_gib": "0.000004569999873638153076171875",
+    "volume_id": "vo-jPDNJhxnCpxipOJizEjEqi",
+    "volume_readback_sha256": "900dd86a283a9e4a4951d1ea6c3b6a68e4be8b7259a87e4c36ea2b14884f86a2"
+  },
+  "independent_native": {
+    "accepted_families": 0,
+    "by_domain": {
+      "chat": {
+        "fresh_positions": 0,
+        "retained_replies": 0,
+        "retained_tensor_bytes": 0
+      },
+      "code": {
+        "fresh_positions": 0,
+        "retained_replies": 0,
+        "retained_tensor_bytes": 0
+      },
+      "math": {
+        "fresh_positions": 0,
+        "retained_replies": 0,
+        "retained_tensor_bytes": 0
+      },
+      "stem": {
+        "fresh_positions": 0,
+        "retained_replies": 0,
+        "retained_tensor_bytes": 0
+      }
+    },
+    "capture_id": "f0fab5df-cfe4-4183-9f56-6ccf2022cdce",
+    "compatible_successors": [],
+    "identity_file_sha256": "8b522fdd5f40cb6a6ece7eb29b42ae00c8aa2bcc37e8fe578928d8bc1290dc56",
+    "long_inputs": 0,
+    "native_manifest_file_sha256": null,
+    "native_manifest_sha256": null,
+    "per_family_positions": {},
+    "positions_by_shard": {
+      "shard-00": 0,
+      "shard-01": 0
+    },
+    "prompt_length_minmax": [],
+    "queue_sha256": {
+      "0": "1b55787914243907feef118d0e788d6c16fdd5bf6d032accbd6d636282c8d65b",
+      "1": "2dc98fc891a4015c3d3e75538b3731a1d480620c957a1e1bb3f310a3be5a0e21"
+    },
+    "records": {},
+    "retained_feature_rows": 0,
+    "retained_positions": 0,
+    "retained_replies": 0,
+    "retained_tensor_bytes": 0,
+    "short_inputs": 0,
+    "tensor_bytes_by_shard": {
+      "shard-00": 0,
+      "shard-01": 0
+    }
+  },
+  "next_decision": "Stop and preserve the paid prefix. Settle outstanding charges and review missing evidence before requesting any new work.",
+  "reader_status": "incomplete",
+  "recipe": {
+    "admission_policy": "rolling-frozen-family-order-after-durable-turn-v1",
+    "assets": {
+      "chat_template.jinja": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+      "config.json": "bb8f01c42cb92a52ca72e65afb4d5bd8d11aef083cd210e8de25dfb904f23e9f",
+      "generation_config.json": "230c30609ecbbb9e6583bedde8e7bdda0c6eb8fe5fad0eaeb3d1b293d751cb4f",
+      "processor_config.json": "aae38374c94b08cc9b0547c6e64f05b951bd9735cea571c6988f5ed552bed3ed",
+      "tokenizer.json": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+      "tokenizer_config.json": "98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc"
+    },
+    "clear_thinking": false,
+    "connector": {
+      "kv_connector": "ExampleHiddenStatesConnector",
+      "kv_connector_extra_config": {
+        "num_writer_threads": 4,
+        "shared_storage_path": "<private spool>",
+        "use_synchronization_lock": true
+      },
+      "kv_role": "kv_producer"
+    },
+    "continuity_policy": "reviewed-batch001-visible-artifacts-v2",
+    "engine": {
+      "dtype": "auto",
+      "enable_chunked_prefill": true,
+      "enable_prefix_caching": false,
+      "enforce_eager": true,
+      "gpu_memory_utilization": 0.92,
+      "kernel_config": {
+        "enable_flashinfer_autotune": false,
+        "enable_jit_warmup": false
+      },
+      "logprobs_mode": "raw_logprobs",
+      "max_logprobs": 2,
+      "max_model_len": 40960,
+      "max_num_batched_tokens": 16384,
+      "max_num_seqs": 16,
+      "speculative_config": {
+        "draft_model_config": {
+          "hf_config": {
+            "eagle_aux_hidden_state_layer_ids": [
+              43,
+              44,
+              45
+            ]
+          }
+        },
+        "method": "extract_hidden_states",
+        "num_speculative_tokens": 1
+      },
+      "tensor_parallel_size": 4
+    },
+    "format": "batch001-calibration-native-v1",
+    "generation_recipe_sha256": "8dc00b1713341ba0ef190802cd6952614a5249c675ec59614a873326f40f16d0",
+    "image_id_sha256": "5fc431c41722d97304bf2c68b8cc4ffcfef857258e49aeab0ee14978eb3277a8",
+    "max_concurrent_families": 16,
+    "native_logprob_probes": "raw-first-last-first-sampled-non-top1",
+    "output_kind": "FINAL_ONLY",
+    "reasoning_effort": "max",
+    "receipt_contract": "publisher-bound-markers-and-reserved-terminal-evidence-v2",
+    "release_sha256": "349584e4184a6ce7c1cb4e05dcdfb7263678466550ff9feb7bf0a6060f210c7d",
+    "sampling": {
+      "detokenize": false,
+      "extra_args": {
+        "kv_transfer_params": {
+          "include_output_tokens": true
+        }
+      },
+      "flat_logprobs": true,
+      "ignore_eos": false,
+      "logprobs": 2,
+      "max_tokens": 32768,
+      "n": 1,
+      "stop_token_ids": [
+        154820,
+        154827,
+        154829
+      ],
+      "temperature": 1.0,
+      "top_k": 0,
+      "top_p": 0.95
+    },
+    "source_revision": "af60f3c18201652a83a93f46fcfee1b646ba3df7",
+    "split": "train",
+    "target_revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+    "vllm": "0.34.0",
+    "weight_evidence_sha256": "6974f46d7d3640dcf29ea755986e15e6b67cf3abd47fc6ec7a71c7bbc9fbbc17"
+  },
+  "recovery": null,
+  "reserve": {
+    "families": 4800,
+    "receipt_sha256": "e1a99a58877da09c51b5754bad26b91bde712d9868325216c0c2252955141e64",
+    "release_sha256": "349584e4184a6ce7c1cb4e05dcdfb7263678466550ff9feb7bf0a6060f210c7d",
+    "shards": {
+      "shard-00": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "71ecd74328401c8bc7ff5558f9beb468e5f662741ea0871c16199fc974fa7ece",
+        "max_remaining_turns_per_family": 5,
+        "possible_turns": 601,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 601
+      },
+      "shard-01": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "b0123616fc84bf4cc526b848ca2a2e3eb435a465a1eb312d83520be8c1e59585",
+        "max_remaining_turns_per_family": 8,
+        "possible_turns": 583,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 583
+      },
+      "shard-02": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "6a2372a485fbe7be9f4fe755cc3d6f6b5fbd54d1f1c4a3faa4b6abd6880c2373",
+        "max_remaining_turns_per_family": 5,
+        "possible_turns": 587,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 587
+      },
+      "shard-03": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "cd66ae9830ebf07b2ce84988ae6a6f2b2e8aabeb8d0d88e9efc88012d14f3628",
+        "max_remaining_turns_per_family": 5,
+        "possible_turns": 582,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 582
+      },
+      "shard-04": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "42c07d4b0afb9dc96531c0e371c5c0ac8663a14929fa54a16d0a9b27ba966652",
+        "max_remaining_turns_per_family": 6,
+        "possible_turns": 588,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 588
+      },
+      "shard-05": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "e6501c11e23c985aefe5948e9d0026d2031ba25f9ce9521aec16682745b1504a",
+        "max_remaining_turns_per_family": 5,
+        "possible_turns": 585,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 585
+      },
+      "shard-06": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "b60cd4ad244f0b70e9548998f0a0bf7af91ed3f594305c4654bc0c16e3868744",
+        "max_remaining_turns_per_family": 7,
+        "possible_turns": 588,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 588
+      },
+      "shard-07": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "587e387f45ff8deea5aa0453994d13015e03a7cd7239b4416b37157ea22ed88e",
+        "max_remaining_turns_per_family": 6,
+        "possible_turns": 597,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 597
+      },
+      "shard-08": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "1bb5aec8652189d640c5d35675f6a283d472f36e54bec97a3ffe4a6d73cb48b8",
+        "max_remaining_turns_per_family": 5,
+        "possible_turns": 582,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 582
+      },
+      "shard-09": {
+        "already_attempted_families": 0,
+        "families": 480,
+        "family_table_sha256": "7912c5dfe46190f1eba22846619e0a71a09484966b10d7ea6a3013bed4f36cc2",
+        "max_remaining_turns_per_family": 5,
+        "possible_turns": 598,
+        "remaining_frozen_families": 480,
+        "remaining_possible_turns": 598
+      }
+    },
+    "target_by_retained_reply_count_per_100": {
+      "chat": 10,
+      "code": 40,
+      "math": 30,
+      "stem": 20
+    }
+  },
+  "run_id": "batch001-first200-native-calibration-v1",
+  "schema": "fixed-200-observations-v2",
+  "source_accounting": {
+    "accepted_turn_invocations": {},
+    "attempted_family_ids": {
+      "shard-00": [],
+      "shard-01": []
+    },
+    "counts": {
+      "acknowledged_enqueues": 0,
+      "attempt_directories": 0,
+      "attempted_families": 0,
+      "awaiting_ancestor_turns": 46,
+      "budget_cutoff_attempts": 0,
+      "downloaded_shard_bytes": 3516,
+      "durable_storage_stops": 0,
+      "engine_aborts": 0,
+      "engine_errors": 0,
+      "families": 200,
+      "final_results": 0,
+      "fresh_positions": 0,
+      "held_ancestor_turns": 0,
+      "held_families": 0,
+      "held_turns": 0,
+      "incomplete_families": 200,
+      "intent_only_attempts": 0,
+      "length_cutoffs": 0,
+      "observed_peak_shard_bytes": 3516,
+      "pending_turns": 200,
+      "rejected_ancestor_turns": 0,
+      "rejected_families": 0,
+      "rejected_turns": 0,
+      "retained_replies": 0,
+      "retained_tensor_bytes": 0,
+      "storage_blocked_attempts": 0,
+      "storage_blocked_turns": 0,
+      "storage_cutoff_attempts": 0,
+      "unattempted_families": 200,
+      "unfinished_families": 200,
+      "unknown_outcome_attempts": 0
+    },
+    "enqueued_turns_by_invocation": {},
+    "frozen_candidate_turns_by_domain": {
+      "chat": 25,
+      "code": 103,
+      "math": 61,
+      "stem": 57
+    },
+    "multiple_attempt_turns": [],
+    "shard_counts": {
+      "shard-00": {
+        "acknowledged_enqueues": 0,
+        "attempt_directories": 0,
+        "attempted_families": 0,
+        "awaiting_ancestor_turns": 28,
+        "budget_cutoff_attempts": 0,
+        "downloaded_shard_bytes": 3516,
+        "durable_storage_stops": 0,
+        "engine_aborts": 0,
+        "engine_errors": 0,
+        "families": 100,
+        "final_results": 0,
+        "fresh_positions": 0,
+        "held_ancestor_turns": 0,
+        "held_families": 0,
+        "held_turns": 0,
+        "incomplete_families": 100,
+        "intent_only_attempts": 0,
+        "length_cutoffs": 0,
+        "observed_peak_shard_bytes": 3516,
+        "pending_turns": 100,
+        "rejected_ancestor_turns": 0,
+        "rejected_families": 0,
+        "rejected_turns": 0,
+        "retained_replies": 0,
+        "retained_tensor_bytes": 0,
+        "storage_blocked_attempts": 0,
+        "storage_blocked_turns": 0,
+        "storage_cutoff_attempts": 0,
+        "unattempted_families": 100,
+        "unfinished_families": 100,
+        "unknown_outcome_attempts": 0
+      },
+      "shard-01": {
+        "acknowledged_enqueues": 0,
+        "attempt_directories": 0,
+        "attempted_families": 0,
+        "awaiting_ancestor_turns": 18,
+        "budget_cutoff_attempts": 0,
+        "downloaded_shard_bytes": 0,
+        "durable_storage_stops": 0,
+        "engine_aborts": 0,
+        "engine_errors": 0,
+        "families": 100,
+        "final_results": 0,
+        "fresh_positions": 0,
+        "held_ancestor_turns": 0,
+        "held_families": 0,
+        "held_turns": 0,
+        "incomplete_families": 100,
+        "intent_only_attempts": 0,
+        "length_cutoffs": 0,
+        "observed_peak_shard_bytes": 0,
+        "pending_turns": 100,
+        "rejected_ancestor_turns": 0,
+        "rejected_families": 0,
+        "rejected_turns": 0,
+        "retained_replies": 0,
+        "retained_tensor_bytes": 0,
+        "storage_blocked_attempts": 0,
+        "storage_blocked_turns": 0,
+        "storage_cutoff_attempts": 0,
+        "unattempted_families": 100,
+        "unfinished_families": 100,
+        "unknown_outcome_attempts": 0
+      }
+    },
+    "source_states": {
+      "awaiting_ancestor": 46,
+      "pending": 200
+    },
+    "uncertain_attempt_turns": []
+  },
+  "status": "measured_ineligible",
+  "storage": {
+    "all_downloaded_volume_bytes": 4907,
+    "peak_method": "Shard scans include mounted orphans, sparse logical lengths and in-flight copies. Sum of individual maxima, not a simultaneous measurement. Private spool sampling may miss a burst.",
+    "shards": {
+      "shard-00": {
+        "downloaded_bytes": 3516,
+        "observed_peak_shard_bytes": 3516,
+        "partial_bytes_at_get": 0,
+        "retained_tensor_bytes": 0,
+        "sampled_peak_private_spool_bytes": 0
+      },
+      "shard-01": {
+        "downloaded_bytes": 0,
+        "observed_peak_shard_bytes": 0,
+        "partial_bytes_at_get": 0,
+        "retained_tensor_bytes": 0,
+        "sampled_peak_private_spool_bytes": 0
+      }
+    },
+    "shared_and_lease_bytes": 1391,
+    "sum_of_individual_volume_high_water_bytes_including_shared": 4907,
+    "sum_of_sampled_spool_high_water_bytes": 0
+  },
+  "ten_worker_authorized": false,
+  "terminal_kind": "deliberately_stopped_partial",
+  "timing": {
+    "collector_pair_overlap_seconds": null,
+    "get_end_unix": 1796329631.587156,
+    "get_start_unix": 1796329624.709624,
+    "independent_audit_seconds": 0.347196083,
+    "independent_audit_start_unix_ns": 1796329783003975000,
+    "known_worker_function_seconds": "0",
+    "paid_4xh200_worker_seconds": "9.757801226551226551226551227",
+    "positions_per_verified_wall_second": 0.0,
+    "submit_through_verification_wall_seconds": "184.176464",
+    "submit_unix": 1796329599.174706,
+    "verification_finished_unix_ns": 1796329783351170000,
+    "worker_timelines": {}
+  }
+}

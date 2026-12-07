@@ -1,0 +1,146 @@
+"""Bind blinded judgments to original case bytes; retain and resolve any independent disagreements."""
+import argparse
+import csv
+from collections import Counter
+from hashlib import sha256,file_digest
+import json
+from pathlib import Path
+import sys
+
+import duckdb
+
+REVIEW_INPUTS={
+    ('opening',1,8100):'3981ac84039a1187fb0f12cbd4d3269ee9513e036925502773ece1a0e5733f75',
+    ('opening',8101,9450):'641a7112714488211f5d806e822e4870ed92282dcfa9b5b979ec500a109be202',
+    ('opening',9451,9850):'8a125b5a1361ed664c283b6d1231df924e73b541314b354860aa28e0040d4ecb',
+    ('followup',1,3752):'b4de66b8e1d258dcdf748a14f09a391bca1a7df14f3095b416b3bde32d831d0f',
+    ('followup',3753,5178):'1f52579162b4f31e9f50e902e5998aeadadf92da0c734e605dedb8325a54c65a',
+}
+REVIEW_RUBRIC_SHA='f208fba176a1bf143ed11a3c590cb54a3242068c15937e025e23dbb4ac6133b3'
+
+def sha_file(p):
+    with Path(p).open('rb') as handle:return file_digest(handle,'sha256').hexdigest()
+
+def view_labels(path):
+    rows={}
+    with Path(path).open() as fp:
+        read=csv.DictReader(fp,delimiter='\t')
+        if read.fieldnames!=['id','label','topic']:raise ValueError(f'Bad header {path}')
+        for r in read:
+            if None in r or not r['id'].isdecimal():raise ValueError(f'Malformed columns {path}')
+            i=int(r['id'])
+            if i in rows or r['label'] not in set('CMSGHIEUL') or not r['topic'].strip():raise ValueError(f'Invalid review {i} {path}')
+            rows[i]=(r['label'],r['topic'].strip())
+    return rows
+
+def get_banks(w):
+    banks=[(w/'selector/candidates.parquet',w/'selector/blind',w/'selector/later/followup_cases.parquet',w/'selector/later/blind')]
+    for path in sorted((w/'selector').glob('supplement-*/candidates.parquet')):
+        banks.append((path,path.parent/'blind',path.parent/'later/followup_cases.parquet',path.parent/'later/blind'))
+    return banks
+
+def index(w):
+    d=duckdb.connect(config={'threads':2});ids={};file_hashes={}
+    for co,bo,cf,bf in get_banks(w):
+        for kind,table,folder,ordinal in (('opening',co,bo,'0'),('followup',cf,bf,'user_ordinal')):
+            assert table.is_file(),table
+            file_hashes[str(table.relative_to(w))]=sha_file(table)
+            rows=d.execute(f'SELECT review_id,source_row,family_id,{ordinal} FROM read_parquet(?) ORDER BY review_id',[str(table)]).fetchall()
+            hh=sha256()
+            for i,row,fam,ordn in rows:
+                f=folder/f'{i:05d}.json';bb=f.read_bytes();hh.update(bb)
+                if (kind,i) in ids:raise ValueError('Duplicate review ID across input editions')
+                rec=json.loads(bb);assert rec['id']==i and isinstance(rec['request'],str)
+                ids[kind,i]={'family_id':fam,'source_row':row,'user_ordinal':ordn,'user_sha':sha256(rec['request'].encode()).hexdigest(),
+                             'case_sha':sha256(bb).hexdigest(),'input':f}
+            bank_receipt=json.loads((table.parent/('candidate_receipt.json' if kind=='opening' else 'followup_receipt.json')).read_text())
+            digest=bank_receipt['inspection_packet_sha256' if kind=='opening' else 'blind_digest']
+            assert hh.hexdigest()==digest,(table,digest)
+            if rows: assert REVIEW_INPUTS[kind,rows[0][0],rows[-1][0]]==digest
+            for i,*_ in rows:ids[kind,i]['bank_digest']=digest
+    return ids,file_hashes
+
+def load_primary(w,idx):
+    entries=json.loads((w/'review/returned.json').read_text());labels={};bindings=[];rubric=sha_file(w/'review/RUBRIC.md')
+    assert rubric==REVIEW_RUBRIC_SHA
+    for row in entries:
+        rel=row['path'];file=w/rel
+        assert row['sha256']==sha_file(file),file
+        records=view_labels(file)
+        assert set(records)==set(range(row['first'],row['last']+1)),file
+        hh=sha256()
+        for i,(label,topic) in sorted(records.items()):
+            k=row['kind'],i
+            assert k not in labels and k in idx,k
+            hh.update(bytes.fromhex(idx[k]['case_sha']));labels[k]=label,topic,row['session']
+        packets={idx[row['kind'],i]['bank_digest'] for i in records};assert len(packets)==1
+        bindings.append(dict(row,case_digest=hh.hexdigest(),rubric_sha256=rubric,assigned_blind_packet=next(iter(packets))))
+    assert set(labels)==set(idx),f'{len(set(idx)-set(labels))} input turns lack a returned primary review'
+    return labels,bindings
+
+def get_qc(w,idx,primary):
+    q=w/'review/independent'
+    disag={};qcs={};rows={}
+    for cohort in ([q,q/'supplement'] if (q/'supplement').is_dir() else [q]):
+        mapping=json.loads((cohort/'case_mapping.json').read_text());sec=view_labels(cohort/'secondary.tsv')
+        cert=json.loads((cohort/'returned.json').read_text());cr=json.loads((cohort/'qc_receipt.json').read_text())
+        assert cert['sha256']==sha_file(cohort/'secondary.tsv') and len(mapping)==len(sec)==cr['cases']
+        assert cert['blind_digest']==cr['blind_digest']==sha256(b''.join(f.read_bytes() for f in sorted((cohort/'blind').glob('*.json')))).hexdigest()
+        for m in mapping:
+            i=m['id'];k=m['kind'],m['primary_id'];source=idx[k]['input'];assert k not in qcs and i not in rows
+            assert idx[k]['case_sha']==m['raw_sha'] and m['family_id']==idx[k]['family_id'] and m['ordinal']==idx[k]['user_ordinal']
+            old=json.loads(source.read_text());new=json.loads((cohort/'blind'/f'{i:05d}.json').read_text());old.pop('id');assert new.pop('id')==i and old==new
+            qcs[k]=i;rows[i]={'kind':k[0],'primary_id':k[1],'primary':list(primary[k][:2]),'secondary':list(sec[i])}
+            if primary[k][0]!=sec[i][0]:disag[i]=rows[i]
+    path=q/'disagreements.json';val=json.dumps(disag,sort_keys=True,indent=2)+'\n'
+    if path.exists():assert path.read_text()==val
+    else:path.write_text(val)
+    return qcs,disag,rows
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('work',type=Path);p.add_argument('opb',type=Path);p.add_argument('--qc-only',action='store_true')
+    p.add_argument('--primary-preview',action='store_true',help='Internal feasibility check, never admissible to publish.');p.add_argument('--out',required=True,type=Path)
+    ar=p.parse_args();w,base,out=ar.work.resolve(),ar.opb.resolve(),ar.out.resolve();out.mkdir(parents=True,exist_ok=True)
+    idx,inputs=index(w);pri,bind=load_primary(w,idx);qc,disag,allqc=get_qc(w,idx,pri)
+    if ar.qc_only:
+        print('Independent QC:',len(qc),'cases,',len(disag),'disagreements:',','.join(str(i) for i in sorted(disag)));return
+    q=w/'review/independent'
+    if disag:
+        final=view_labels(q/'adjudicated.tsv');cert=json.loads((q/'adjudicated_receipt.json').read_text())
+        assert set(final)==set(disag) and cert['sha256']==sha_file(q/'adjudicated.tsv') and cert['compared_digest']==sha_file(q/'disagreements.json')
+    else:final={}
+    scope_file=w/'checks/scope-screen/holds.json';scope_extra=w/'checks/scope-supplement/holds.json'
+    holds={}
+    if not ar.primary_preview:
+        extra_scope=json.loads(scope_extra.read_text()) if (w/'selector/supplement-02/candidates.parquet').exists() else []
+        holds={(r['kind'],int(r['review_id'])):r['reason'] for r in [*json.loads(scope_file.read_text()),*extra_scope]}
+        assert (scope_file.parent/'receipt.json').is_file() and (scope_extra.parent/'receipt.json').is_file()
+    assert set(holds)<=idx.keys()
+    ac=duckdb.connect(config={'threads':3});prior=base/'af60f3c-family-audit-v1/annotations/turn_annotations.parquet'
+    old={(r,ordn,fam):(domain,dispo) for r,ordn,fam,domain,dispo in ac.execute('SELECT source_row,user_ordinal,family_id,domain,disposition FROM read_parquet(?)',[str(prior)]).fetchall()}
+    dom={'C':'code','M':'math','S':'stem','G':'chat'}
+    prepared=[]
+    for k,rec in sorted(idx.items()):
+        raw,topic,owner=pri[k];label=raw;resolution='primary'
+        if k in qc:
+            resolution='independent_agreement'
+            if qc[k] in final:label,topic=final[qc[k]];resolution='independent_adjudication'
+        if k in holds:label='H';topic=holds[k];resolution='supplementary_scope_hold'
+        prior_result=old.get((rec['source_row'],rec['user_ordinal'],rec['family_id']))
+        if prior_result and label in dom and (prior_result[1]!='eligible' or prior_result[0]!=dom[label]):
+            label='U';topic='Prior independent audit differs; needs another review';resolution='prior_conflict_hold'
+        prepared.append((k[0],k[1],rec['family_id'],rec['source_row'],rec['user_ordinal'],rec['user_sha'],rec['case_sha'],raw,label,dom.get(label),topic,owner,resolution))
+    ac.execute('CREATE TEMP TABLE z(kind VARCHAR,review_id INTEGER,family_id VARCHAR,source_row BIGINT,user_ordinal INTEGER,user_text_sha256 VARCHAR,case_sha256 VARCHAR,primary_label VARCHAR,label VARCHAR,domain VARCHAR,topic VARCHAR,reviewer VARCHAR,review_resolution VARCHAR)')
+    # Column-wise parameterization avoids a Python transaction per reviewed turn.
+    for i in range(0,len(prepared),1000):
+        chunk=list(zip(*prepared[i:i+1000],strict=True))
+        ac.execute('INSERT INTO z SELECT '+','.join('unnest(?::'+t+'[])' for t in ('VARCHAR','INTEGER','VARCHAR','BIGINT','INTEGER','VARCHAR','VARCHAR','VARCHAR','VARCHAR','VARCHAR','VARCHAR','VARCHAR','VARCHAR')),[list(c) for c in chunk])
+    ac.execute('COPY (SELECT * FROM z ORDER BY kind,review_id) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)',[str(out/'reviewed_turns.parquet')])
+    rec={'status':'feasibility_only' if ar.primary_preview else 'reviewed_sources','primary_bindings':bind,'inputs':inputs,'rubric_sha256':sha_file(w/'review/RUBRIC.md'),'scope_screen_sha256':None if ar.primary_preview else sha_file(scope_file),
+        'supplement_scope_sha256':sha_file(scope_extra) if scope_extra.exists() else None,'scope_screen_holds':len(holds),'primary_cases':len(prepared),'qa_cases':len(qc),'qa_disagreements':len(disag),
+        'prior_label_conflicts':sum(r[-1]=='prior_conflict_hold' for r in prepared),'reviewed_turns_sha256':sha_file(out/'reviewed_turns.parquet'),
+        'label_counts':{kind:dict(ac.execute('SELECT label,count(*) FROM z WHERE kind=? GROUP BY label ORDER BY label',[kind]).fetchall()) for kind in ('opening','followup')},
+        'provenance':'Agents reviewed each source turn. Independent domain reviewers checked 152 cases in the first draw and 64 in the first supplement; those samples were prespecified before their primary labels returned. The last 400 short openings received a separate suitability review. These are not human labels.'}
+    (out/'review_receipt.json').write_text(json.dumps(rec,sort_keys=True,indent=2)+'\n');print(json.dumps({k:rec[k] for k in ('primary_cases','qa_cases','qa_disagreements','prior_label_conflicts','label_counts')},indent=2))
+
+if __name__=='__main__':main()

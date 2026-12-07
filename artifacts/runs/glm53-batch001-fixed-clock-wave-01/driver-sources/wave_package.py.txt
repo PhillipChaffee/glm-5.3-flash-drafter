@@ -1,0 +1,89 @@
+"""Pin the exact paid code, inputs, target assets and limits before creating an App."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+from decimal import Decimal as D
+import wave_paths as w
+
+HOST=("wave_paths.py","wave_provider.py","wave_funding.py","wave_package.py","wave_remote.py","wave_launch.py","wave_watch.py","stage_sources.py",
+      "wave_readback.py","reopen_streamed_connector.py","finish_wave.py","start_wave.py")
+REMOTE=("wave_paths.py","wave_remote.py")
+
+def sources():
+    files={}
+    for p in sorted(w.CODE.rglob("*")):
+        if p.is_file():
+            w.check(p.suffix==".py" and not p.is_symlink(),"non-source file in the staged Python package")
+            files[p.relative_to(w.CODE).as_posix()]=w.digest(p)
+    w.check("gpu/modal_workers/fixed_clock_wave.py" in files,"no fixed-clock worker")
+    files.update({"host/"+n:w.digest(w.HERE/n) for n in HOST})
+    return files
+
+def pin_inputs():
+    _,e=w.evidence();m=w.read(w.INPUTS/"source-manifest.json")
+    files={w.INPUTS/"source-manifest.json",w.INPUTS/"estimate.json",w.INPUTS/"operator-approval.json"}
+    computed=D(0);stored=0
+    for s,rec in m["shards"].items():
+        p=w.INPUTS/(s+".json");idx=w.INPUTS/("index-"+s+".json");files.update((p,idx));limits=e["shards"][s]
+        w.check(w.digest(p)==rec["queue_sha256"] and w.digest(idx)==rec["source_index_sha256"]==limits["price_index_sha256"] and
+          limits["maximum_function_seconds"]==rec["function_seconds"] and rec["byte_cap"]==limits["budgeted_volume_bytes_including_in_progress_writes"],
+          "shard bytes or caps are not those approved")
+        computed+=D(rec["function_seconds"]+w.STARTUP+w.CLOSE)*w.RATE;stored+=rec["byte_cap"]
+    w.check(set(m["shards"])==set(w.SLOTS) and w.digest(w.INPUTS/"estimate.json")==w.ESTIMATE and w.digest(w.INPUTS/"operator-approval.json")==w.APPROVAL and
+         set(w.INPUTS.iterdir())==files and m["remaining_distinct_source_rows"]==4600 and sum(s["target_remaining"] for s in m["shards"].values())==9486897,"unknown input")
+    gib=D(stored)/2**30
+    w.check(computed<=D("2418.70") and gib*D(".09")<=D("31.79") and gib*5*D(".04")<=D("70.63") and computed+gib*D(".29")<=2522,"price exceeded")
+    return {p.name:w.digest(p) for p in sorted(files)}
+
+def copy_once(src,dst):
+    if dst.exists():w.check(w.digest(dst)==w.digest(src),"staged data differs: "+str(dst))
+    else:
+        import shutil
+        shutil.copyfile(src,dst)
+
+def stage(commit):
+    w.check(not w.CONTROL.exists(),"existing wave already claimed")
+    head=subprocess.check_output(["git","rev-parse",commit+"^{commit}"],cwd=w.REPO,text=True).strip()
+    raw=subprocess.check_output(["git","archive",head,"gpu","glm_flash_drafter"],cwd=w.REPO)
+    w.CODE.mkdir(exist_ok=True)
+    expected=set()
+    with tarfile.open(fileobj=io.BytesIO(raw)) as ar:
+        for m in ar.getmembers():
+            if m.isfile() and m.name.endswith(".py"):
+                dst=w.CODE/m.name;w.check(dst.is_relative_to(w.CODE) and ".." not in Path(m.name).parts,"aliased package")
+                data=ar.extractfile(m).read();expected.add(m.name);dst.parent.mkdir(parents=True,exist_ok=True)
+                if dst.exists():w.check(dst.read_bytes()==data,"changed package already staged")
+                else:dst.write_bytes(data)
+    w.check(set(p.relative_to(w.CODE).as_posix() for p in w.CODE.rglob("*") if p.is_file())==expected,"unstaged Python module")
+    copy_once(w.PRICE/"estimate.json",w.INPUTS/"estimate.json");copy_once(w.WAVE/"operator-approval.json",w.INPUTS/"operator-approval.json")
+    original=sources();pins=pin_inputs();assets={n:w.digest(w.ASSETS/n) for n in w.ASSET_NAMES}
+    w.check(w.digest(w.METADATA)==w.META_SHA,"invalid target receipt")
+    d=w.WAVE/"driver-sources";d.mkdir(exist_ok=True)
+    for n in HOST:copy_once(w.HERE/n,d/(n+".txt"))
+    predecessor_helpers=[w.HERE.parent/"tail/volume_blocks.py",w.HERE.parent/"tail/tail_finance.py",
+            *(w.HERE.parent/n for n in ("pilot_limits.py","pilot_budget_rollover.py","pilot_settlement.py","pilot_replacement_transaction.py"))]
+    support={p.name:w.digest(p) for p in predecessor_helpers}
+    for p in predecessor_helpers:copy_once(p,d/(p.name+".txt"))
+    package={"run_id":w.RUN,"commit":head,"sources":original,"code_sha256":hashlib.sha256(w.canonical(original)).hexdigest(),"inputs":pins,"assets":assets,
+             "prior_readback_and_accounting_support":support,
+             "source_manifest_sha256":pins["source-manifest.json"],"approval_sha256":w.APPROVAL,"estimate_sha256":w.ESTIMATE,"weight_metadata_sha256":w.META_SHA,
+             "prior_manifest_sha256":w.MANIFEST,"max_new_gpu_calls":10,"min_warm_containers":0,"gpus_per_call":4,"training_authorized":False}
+    w.publish(w.WAVE/"staging.json",package);return verified_stage()
+
+def verified_stage():
+    w.evidence();stage=w.read(w.WAVE/"staging.json");actual=sources()
+    w.check(stage["run_id"]==w.RUN and actual==stage["sources"] and hashlib.sha256(w.canonical(actual)).hexdigest()==stage["code_sha256"] and
+            w.digest(w.INPUTS/"source-manifest.json")==stage["source_manifest_sha256"] and stage["inputs"]==pin_inputs() and
+            stage["assets"]=={n:w.digest(w.ASSETS/n) for n in w.ASSET_NAMES} and w.digest(w.METADATA)==w.META_SHA and
+            stage["approval_sha256"]==w.APPROVAL and stage["estimate_sha256"]==w.ESTIMATE and not stage["training_authorized"],"package changed")
+    for name,h in stage["prior_readback_and_accounting_support"].items():
+        p=w.HERE.parent/"tail"/name if name in ("tail_finance.py","volume_blocks.py") else w.HERE.parent/name
+        w.check(w.digest(p)==h,"readback or accounting support changed")
+    return stage
+
+if __name__=="__main__":
+    import sys
+    print(stage(sys.argv[1])["code_sha256"])

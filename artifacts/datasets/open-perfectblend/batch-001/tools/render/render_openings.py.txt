@@ -1,0 +1,281 @@
+"""Render only the first raw human message. The output is an offline input, not an engine record."""
+
+import argparse
+from bisect import bisect_left
+from collections.abc import Iterator
+from contextlib import closing
+from hashlib import file_digest, sha256
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+from tempfile import TemporaryDirectory
+import tomllib
+
+import duckdb
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+import pyarrow as pa
+import pyarrow.parquet as pq
+from tokenizers import Tokenizer
+
+
+REPO = Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+MODEL_REVISION = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
+SOURCE_REVISION = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+REFERENCE_SUMS = "1a229f9c808c81d60c53b61bf8ee7119ae0bd4122ab3cf26cf28d9d714c5f333"
+STRUCTURAL_RECEIPT = "177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad"
+MARKER_RECEIPT = "99cd6e5cec2b28a24bdde21e423ad57dd4ae565b2ab7205337c380a9da414218"
+FAMILY_AUDIT = REPO / "artifacts/datasets/open-perfectblend/af60f3c-family-audit-v1"
+OPTIONS = dict(add_generation_prompt=True, reasoning_effort="max", clear_thinking=False, tools=None)
+PREFIX = "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>"
+SUFFIX = "<|assistant|><think>"
+PREFIX_IDS = [154822, 154824, 154826, 25062, 287, 29905, 371, 25, 7487, 154827]
+SUFFIX_IDS = [154828, 154841]
+PACKAGES = {"duckdb": "2.0.1", "pyarrow": "26.0.1", "Jinja2": "3.1.6", "tokenizers": "0.23.3"}
+SCHEMA = pa.schema(
+    [
+        pa.field("source_row", pa.int64(), nullable=False),
+        pa.field("opening_sha256", pa.binary(), nullable=False),
+        pa.field("opening_ids", pa.list_(pa.field("element", pa.int32(), nullable=False)), nullable=False),
+        pa.field("prompt_len", pa.int32(), nullable=False),
+        pa.field("opening_ids_sha256", pa.binary(), nullable=False),
+    ],
+    metadata={
+        b"opening_ids": b"Offline token IDs of the first unmodified user opening; not engine-submitted IDs.",
+        b"opening_sha256": b"structural-v1: SHA-256 of DuckDB 2.0.1 to_json(ordered raw opening messages).",
+        b"opening_ids_sha256": b"SHA-256 of contiguous little-endian int32 IDs; no length, header or padding.",
+    },
+)
+
+
+class RenderError(ValueError):
+    """The requested rows or evidence violate the offline opening contract."""
+
+
+def require(condition, message):
+    if not condition:
+        raise RenderError(message)
+
+
+def file_sha256(path):
+    with path.open("rb") as file:
+        return file_digest(file, "sha256").hexdigest()
+
+
+def checked_bytes(path, expected):
+    data = path.read_bytes()
+    require(sha256(data).hexdigest() == expected, f"SHA-256 mismatch: {path.name}")
+    return data
+
+
+def checked_file(path, entry):
+    require(path.stat().st_size == entry["bytes"], f"size mismatch: {path.name}")
+    require(file_sha256(path) == entry["sha256"], f"SHA-256 mismatch: {path.name}")
+
+
+def ids_digest(ids):
+    return sha256(struct.pack(f"<{len(ids)}i", *ids)).digest()
+
+
+class OpeningRenderer:
+    def __init__(self, repo=REPO):
+        pin = tomllib.loads((repo / "UPSTREAMS.toml").read_text())["model"]
+        require((pin["repo_id"], pin["revision"]) == ("zai-org/GLM-5.3-Flash", MODEL_REVISION), "wrong target revision")
+        manifest = checked_bytes(repo / "reference/SHA256SUMS", REFERENCE_SUMS)
+        checksums = {path: digest for digest, path in (line.split() for line in manifest.decode().splitlines())}
+        assets = {}
+        self.checksums = {}
+        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+            rel = pin["local_path"] + "/" + name
+            self.checksums[name] = checksums[rel]
+            assets[name] = checked_bytes(repo / rel, checksums[rel])
+        config = json.loads(assets["tokenizer_config.json"])
+        require(config["tokenizer_class"] == "TokenizersBackend" and config["backend"] == "tokenizers", "wrong tokenizer backend")
+        self.tokenizer = Tokenizer.from_buffer(assets["tokenizer.json"])
+        require(self.tokenizer.padding is None and self.tokenizer.truncation is None, "padding or truncation configured")
+        self.template = ImmutableSandboxedEnvironment(
+            trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+        ).from_string(assets["chat_template.jinja"].decode("utf-8"))
+        screen = json.loads(checked_bytes(FAMILY_AUDIT / "evidence/prompt_marker_receipt.json", MARKER_RECEIPT))
+        require(screen["tokenizer_sha256"] == self.checksums["tokenizer.json"], "historical marker tokenizer differs")
+        self.markers = screen["markers_to_ids"]
+        added = self.tokenizer.get_added_tokens_decoder()
+        for literal, token_id in self.markers.items():
+            require(added[token_id].special and self.tokenizer.token_to_id(literal) == token_id, "historical marker ID differs")
+        for text, expected in ((PREFIX, PREFIX_IDS), (SUFFIX, SUFFIX_IDS)):
+            require(self.tokenizer.encode(text, add_special_tokens=False).ids == expected, "wrapper token IDs differ")
+
+    def render(self, source_row, body):
+        for literal in self.markers:
+            require(literal not in body, f"source_row {source_row}: historical literal_prompt_boundary hold ({literal})")
+        rendered = self.template.render(messages=[{"role": "user", "content": body}], **OPTIONS)
+        require(rendered == PREFIX + body + SUFFIX, f"source_row {source_row}: opening text boundary mismatch")
+        ids = self.tokenizer.encode(rendered, add_special_tokens=False).ids
+        require(ids[:len(PREFIX_IDS)] == PREFIX_IDS and ids[-len(SUFFIX_IDS):] == SUFFIX_IDS,
+                f"source_row {source_row}: opening ID boundary mismatch")
+        require(self.tokenizer.decode(ids, skip_special_tokens=False) == rendered,
+                f"source_row {source_row}: token IDs did not round-trip unmodified text")
+        return ids
+
+
+def requested_rows(path):
+    with pq.ParquetFile(path) as file:
+        schema = file.schema_arrow
+        require(schema.names.count("source_row") == 1 and schema.field("source_row").type == pa.int64(),
+                "input must contain exactly one source_row BIGINT (signed int64) column")
+        column = file.read(columns=["source_row"]).column(0)
+    require(column.null_count == 0, "source_row contains null")
+    rows = sorted(column.to_pylist())
+    require(all(a != b for a, b in zip(rows, rows[1:])), "duplicate source_row")
+    return rows
+
+
+def source_inventory(directory):
+    receipt = json.loads(checked_bytes(directory / "receipt.json", STRUCTURAL_RECEIPT))
+    require(receipt["schema"] == "structural-v1" and receipt["source_revision"] == SOURCE_REVISION, "wrong structural snapshot")
+    entries = receipt["files"]
+    manifest = json.loads(checked_bytes(directory / "source_manifest.json", entries["source_manifest.json"]["sha256"]))
+    require(manifest["repository"] == "mlabonne/open-perfectblend" and manifest["revision"] == SOURCE_REVISION, "wrong raw snapshot")
+    return entries, manifest["shards"]
+
+
+def catalog_selection(db, directory, source_rows):
+    db.register("requested", pa.table({"source_row": pa.array(source_rows, type=pa.int64())}))
+    db.execute("""
+        CREATE TEMP TABLE selected AS
+        SELECT r.source_row, c.source_shard, c.row_in_shard, c.opening_sha256
+        FROM requested r JOIN read_parquet(?) c USING (source_row)
+    """, [str(directory / "source_rows.parquet")])
+    require(db.execute("SELECT count(*) FROM selected").fetchone()[0] == len(source_rows), "missing structural source_row")
+
+
+def raw_openings(db, path, shard, base) -> Iterator[tuple[int, bytes, str]]:
+    # Only the first struct is returned or serialized; historical message text never crosses this query.
+    db.execute(r"""
+        WITH raw AS (
+            SELECT file_row_number, list_slice(conversations, 1, 1) AS opening
+            FROM read_parquet(?, file_row_number=true)
+        )
+        SELECT s.source_row, raw.file_row_number, s.opening_sha256,
+               unhex(sha256(to_json(raw.opening))), raw.opening[1]."from", raw.opening[1].value,
+               regexp_full_match(raw.opening[1].value, '[\s\p{Z}]*')
+        FROM raw JOIN selected s ON s.row_in_shard = raw.file_row_number
+        WHERE s.source_shard = ? ORDER BY s.source_row
+    """, [str(path), shard])
+    while batch := db.fetchmany(256):
+        for row, offset, catalog_hash, raw_hash, role, body, blank in batch:
+            require(row == base + offset, f"source_row {row}: shard/offset mismatch")
+            require(role == "human" and isinstance(body, str), f"source_row {row}: first message must be human text")
+            require(raw_hash == catalog_hash, f"source_row {row}: raw/structural opening_sha256 mismatch")
+            require(not blank, f"source_row {row}: blank current opening")
+            yield row, catalog_hash, body
+
+
+def write_parquet(file, db, renderer, directory, rows, entries, shards):
+    verified = {"source_manifest.json", "source_rows.parquet"}
+    with pq.ParquetWriter(file, SCHEMA, compression="zstd") as writer:
+        for shard in shards:
+            base = shard["first_source_row"]
+            lo, hi = bisect_left(rows, base), bisect_left(rows, base + shard["rows"])
+            if lo == hi:
+                continue
+            rel = "source/" + Path(shard["path"]).name
+            require(entries[rel] == {"sha256": shard["sha256"], "bytes": shard["bytes"]}, "raw shard pins disagree")
+            checked_file(directory / rel, entries[rel])
+            verified.add(rel)
+            pending = []
+            for expected, (row, digest, body) in zip(
+                rows[lo:hi], raw_openings(db, directory / rel, shard["shard"], base), strict=True
+            ):
+                require(row == expected, f"source_row {expected}: wrong raw locator")
+                ids = renderer.render(row, body)
+                pending.append(dict(source_row=row, opening_sha256=digest, opening_ids=ids,
+                                    prompt_len=len(ids), opening_ids_sha256=ids_digest(ids)))
+                if len(pending) == 128:
+                    writer.write_table(pa.Table.from_pylist(pending, schema=SCHEMA))
+                    pending.clear()
+            if pending:
+                writer.write_table(pa.Table.from_pylist(pending, schema=SCHEMA))
+    return {name: entries[name]["sha256"] for name in sorted(verified)}
+
+
+def readback(file, rows):
+    count = total = 0
+    smallest = largest = None
+    with pq.ParquetFile(file) as parquet:
+        require(parquet.schema_arrow.equals(SCHEMA, check_metadata=True), "output schema mismatch")
+        require(parquet.metadata.num_rows == len(rows), "output count mismatch")
+        for batch in parquet.iter_batches(batch_size=128):
+            for row in batch.to_pylist():
+                n, ids = row["prompt_len"], row["opening_ids"]
+                require(row["source_row"] == rows[count], "output row identity/order mismatch")
+                require(n == len(ids) and row["opening_ids_sha256"] == ids_digest(ids), "output token digest/length mismatch")
+                require(len(row["opening_sha256"]) == 32, "output structural digest width mismatch")
+                count += 1
+                total += n
+                smallest = n if smallest is None else min(smallest, n)
+                largest = n if largest is None else max(largest, n)
+    return dict(rows=count, total_opening_tokens=total, min_prompt_len=smallest, max_prompt_len=largest)
+
+
+def render_openings(directory, rows_path, output):
+    require(not os.path.lexists(output), "new_output_dir already exists")
+    installed = {name: version(name) for name in PACKAGES}
+    require(installed == PACKAGES, f"CPU dependency versions differ; use run_cpu.sh: {installed}")
+    rows_hash = file_sha256(rows_path)
+    rows = requested_rows(rows_path)
+    entries, shards = source_inventory(directory)
+    require(not rows or (0 <= rows[0] and rows[-1] < shards[-1]["first_source_row"] + shards[-1]["rows"]),
+            "source_row outside pinned data")
+    checked_file(directory / "source_rows.parquet", entries["source_rows.parquet"])
+    renderer = OpeningRenderer()
+    with TemporaryDirectory(prefix=".render-openings-", dir=output.parent) as staging:
+        stage = Path(staging)
+        parquet = stage / "opening_tokens.parquet"
+        with closing(duckdb.connect(config={"threads": 2, "memory_limit": "1GB", "max_temp_directory_size": "0B",
+                                           "autoinstall_known_extensions": False, "autoload_known_extensions": False})) as db:
+            catalog_selection(db, directory, rows)
+            verified = write_parquet(parquet, db, renderer, directory, rows, entries, shards)
+        receipt = {
+            "kind": "offline_first_opening_v1", "engine_submitted": False, "generation_performed": False,
+            "source_revision": SOURCE_REVISION, "structural_receipt_sha256": STRUCTURAL_RECEIPT,
+            "verified_structural_files_sha256": verified, "model": "zai-org/GLM-5.3-Flash",
+            "model_revision": MODEL_REVISION, "reference_SHA256SUMS_sha256": REFERENCE_SUMS,
+            "verified_model_assets_sha256": renderer.checksums, "historical_marker_receipt_sha256": MARKER_RECEIPT,
+            "literal_prompt_boundary_screen": renderer.markers, "template_options": OPTIONS,
+            "messages_rendered_per_row": "Exactly raw conversations[0], from=human mapped to user; no strip or normalization.",
+            "encode": {"add_special_tokens": False, "padding": False, "truncation": False},
+            "prefix_ids": PREFIX_IDS, "suffix_ids": SUFFIX_IDS,
+            "opening_ids_sha256_format": "SHA-256 of the ID array serialized as contiguous little-endian int32.",
+            "ordering": "ascending source_row", "source_row_input_sha256": rows_hash,
+            "renderer_sha256": file_sha256(Path(__file__)), "python": sys.version.split()[0],
+            "packages": installed, "readback": readback(parquet, rows), "opening_tokens_parquet_sha256": file_sha256(parquet),
+        }
+        receipt_path = stage / "render_receipt.json"
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        require(file_sha256(rows_path) == rows_hash, "candidate rows file changed during rendering")
+        # mkdir wins a single exclusive publish claim; the receipt is the final commit marker.
+        output.mkdir(mode=0o700)
+        try:
+            os.link(parquet, output / parquet.name)
+            os.link(receipt_path, output / receipt_path.name)
+        except BaseException:
+            (output / parquet.name).unlink(missing_ok=True)
+            output.rmdir()
+            raise
+    return receipt
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("structural_version_dir", "rows_parquet", "new_output_dir"):
+        parser.add_argument(arg, type=Path)
+    args = parser.parse_args()
+    try:
+        result = render_openings(args.structural_version_dir.resolve(), args.rows_parquet.resolve(),
+                                 args.new_output_dir.absolute())
+    except (OSError, RenderError) as error:
+        parser.exit(1, f"render_openings: {error}\n")
+    print(json.dumps({"status": "verified_offline", **result["readback"], "output": str(args.new_output_dir)}))

@@ -1,0 +1,60 @@
+"""Carry blind labels forward only for identical source turns in the final independently screened sample."""
+import csv,json,argparse
+from hashlib import sha256
+from pathlib import Path
+import duckdb
+
+
+def load(sample):
+    return {case:(row,turn,text,fam) for case,row,turn,text,fam in duckdb.connect().execute(
+        'SELECT case_id,source_row,user_ordinal,user_text_sha256,family_id FROM read_parquet(?) ORDER BY case_id',[str(sample/'audit_sample.parquet')]).fetchall()}
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    for k in ('preview','final','out'):p.add_argument(k,type=Path)
+    p.add_argument('--review-dir',type=Path);a=p.parse_args()
+    prev,final,out=map(Path.resolve,(a.preview,a.final,a.out));out.mkdir(parents=True,exist_ok=True)
+    old,new=load(prev),load(final);keys={key:id for id,key in old.items()};identical={nid:keys[key] for nid,key in new.items() if key in keys}
+    for nid,oid in identical.items():
+        b=json.loads((prev/'blind'/(oid+'.json')).read_text());c=json.loads((final/'blind'/(nid+'.json')).read_text())
+        assert b.pop('id')==oid and c.pop('id')==nid and b==c,(oid,nid)
+    add=sorted(set(new)-set(identical));drop=sorted(set(old)-set(identical.values()))
+    assert len(add)==len(drop) and len(identical)+len(add)==400
+    r={'identical_cases':len(identical),'added_final_ids':add,'dropped_preview_ids':drop,'changed_local_ids':sum(n!=o for n,o in identical.items()),
+        'rule':'Match source row, ordinal, original prompt SHA256, final family and full blind record including history. No reuse by display ID alone.',
+        'preview_blind_digest':json.loads((prev/'audit_sample_receipt.json').read_text())['blind_digest'],
+        'final_blind_digest':json.loads((final/'audit_sample_receipt.json').read_text())['blind_digest']}
+    (out/'reconciliation.json').write_text(json.dumps(r,sort_keys=True,indent=2)+'\n')
+    if add:
+        (out/'replacement_ids.txt').write_text('\n'.join(add)+'\n')
+    if a.review_dir:
+        rev=a.review_dir.resolve()
+        from score_review import read_tsv
+        from bind_reviews import bound,details,save,sha
+        fields=['id','domain','instruction','answer','context','disposition','reason']
+        for side in ('pass-A','pass-B'):
+            oldlabels={}
+            sealed_inputs=[]
+            for path in sorted((rev/side).glob('s*.tsv')):
+                bound(prev,rev/'RUBRIC.md',path)
+                sealed_inputs.append(sha(path.with_suffix('.binding.json')))
+                rows=read_tsv(path);assert not oldlabels.keys()&rows.keys();oldlabels.update(rows)
+            assert set(oldlabels)==set(old),side
+            rp=rev/'replacements'/(side+'.tsv')
+            if add:
+                bound(final,rev/'RUBRIC.md',rp);sealed_inputs.append(sha(rp.with_suffix('.binding.json')))
+            replacement=read_tsv(rp) if add else {}
+            assert set(replacement)==set(add)
+            result=out/side;result.mkdir(exist_ok=True)
+            for i in range(4):
+                path=result/f's{i+1}.tsv'
+                with path.open('w') as file:
+                    w=csv.DictWriter(file,fieldnames=fields,delimiter='\t',lineterminator='\n');w.writeheader()
+                    for j in range(i*100+1,(i+1)*100+1):
+                        nid=f'T{j:03d}'
+                        vals=dict(oldlabels[identical[nid]] if nid in identical else replacement[nid]);vals['id']=nid;w.writerow(vals)
+                b=details(final,rev/'RUBRIC.md',path);b.update(origin='verified_identity_reconciliation',reviewer=side,
+                    source_binding_sha256=sorted(sealed_inputs),reconciliation_sha256=sha(out/'reconciliation.json'))
+                save(path.with_suffix('.binding.json'),b)
+    print(json.dumps(r,sort_keys=True))

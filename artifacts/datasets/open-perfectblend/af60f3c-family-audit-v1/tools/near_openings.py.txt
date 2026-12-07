@@ -1,0 +1,68 @@
+"""Find high-overlap opening pairs for quarantine; never infer a proven family from similarity."""
+import argparse
+from collections import deque
+from functools import lru_cache
+from hashlib import sha256,file_digest
+import json
+from pathlib import Path
+import time
+import duckdb
+
+
+def compare(a,b):
+    if len(a)>1.20*len(b) or len(b)>1.20*len(a):return None
+    sa=grams(a);sb=grams(b);same=len(sa&sb);union=len(sa)+len(sb)-same
+    if min(len(sa),len(sb))<12 or not union or same*100<92*union:return None
+    return same/union
+
+
+@lru_cache(maxsize=1024)
+def grams(txt):
+    w=txt.split()
+    return frozenset(" ".join(w[i:i+5]) for i in range(len(w)-4))
+
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('version',type=Path);p.add_argument('out',type=Path);a=p.parse_args()
+    v,o=a.version.resolve(),a.out.resolve()
+    d=duckdb.connect(config={'threads':3,'memory_limit':'3GB'});raw=str(v/'source/*.parquet')
+    d.execute("""CREATE TEMP TABLE texts AS WITH msg AS (SELECT DISTINCT conversations[1] AS m FROM read_parquet(?))
+        SELECT unhex(sha256(to_json([m]))) AS opening_sha256,
+        lower(trim(regexp_replace(nfc_normalize(m.value),'[\\s\\p{Z}]+',' ','g'))) AS txt FROM msg""",[raw])
+    nt=d.execute("SELECT count(*) FROM texts").fetchone()[0];assert nt==888588
+    d.execute("""CREATE TEMP TABLE tags AS WITH eligible AS (
+        SELECT opening_sha256,string_split(txt,' ') AS words FROM texts WHERE length(txt) BETWEEN 120 AND 65536),
+        trimmed AS (SELECT opening_sha256,words,len(words) AS n FROM eligible WHERE len(words)>=20),
+        ranges AS (SELECT opening_sha256,words,n, unnest([1,1+floor((n-12)/2)::INT,n-11]) AS i FROM trimmed)
+        SELECT DISTINCT opening_sha256, unhex(sha256(array_to_string(list_slice(words,i,i+11),' '))) AS tag FROM ranges""")
+    d.execute("CREATE TEMP TABLE bucket AS SELECT tag,count(*) AS n FROM tags GROUP BY tag")
+    stats=d.execute("""SELECT count(DISTINCT opening_sha256),count(*) FROM tags""").fetchone()
+    giants=d.execute("SELECT count(*),coalesce(sum(n),0) FROM bucket WHERE n>16").fetchone()
+    d.execute("""CREATE TEMP TABLE pairs AS SELECT DISTINCT t.opening_sha256 AS a,u.opening_sha256 AS b
+        FROM tags t JOIN bucket n USING(tag) JOIN tags u USING(tag)
+        WHERE n.n BETWEEN 2 AND 16 AND t.opening_sha256<u.opening_sha256""")
+    # Pairs stream in bounded chunks. Text equal after normalization is covered by spelling_candidates.
+    q=d.execute("""SELECT p.a,p.b,ta.txt,tb.txt FROM pairs p JOIN texts ta ON ta.opening_sha256=p.a JOIN texts tb ON tb.opening_sha256=p.b
+       WHERE ta.txt!=tb.txt AND length(ta.txt) BETWEEN length(tb.txt)/1.20 AND length(tb.txt)*1.20 ORDER BY p.a,p.b""")
+    dest=o/'near_opening_pairs.tsv';evaluated=0;kept=0
+    with dest.open("w") as out:
+        out.write("left_opening\tright_opening\tjaccard\n")
+        while batch:=q.fetchmany(1024):
+            for left,right,txt1,txt2 in batch:
+                evaluated+=1;score=compare(txt1,txt2)
+                if score is not None:
+                    out.write(f"{left.hex()}\t{right.hex()}\t{score:.6f}\n");kept+=1
+    d.execute("""COPY (SELECT unhex(left_opening) AS left_opening,unhex(right_opening) AS right_opening,jaccard AS similarity FROM read_csv(?,
+        delim='\\t',header=true, columns={'left_opening':'VARCHAR','right_opening':'VARCHAR','jaccard':'DOUBLE'}) ORDER BY left_opening,right_opening)
+        TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[str(dest),str(o/'near_opening_pairs.parquet')])
+    example=" ".join(f"v{i}" for i in range(200))
+    assert compare(example,example.replace("v100 ","v-100 ")) is not None
+    assert compare(example," ".join(f"z{i}" for i in range(200))) is None
+    rec={'openings':nt,'eligible_openings':stats[0],'signature_memberships':stats[1],'high_frequency_signatures_skipped':giants[0],
+         'memberships_in_skipped_signatures':giants[1],'candidate_pairs_evaluated':evaluated,'high_similarity_pairs':kept,
+         'method':'Candidate is same exact first, centered, or last twelve-space-delimited-word window, shared by 2..16 distinct openings. Compare normalized opening text (NFC, lowercase, whitespace only), 120..65536 chars, >=20 words, length ratio <=1.2. Require >=12 distinct five-word shingles and Jaccard >=0.92. All distinct family pairs are held, never merged. Missing common-template buckets, short questions, infix-only matches and semantic paraphrases are not certified clean.',
+         'controls':'A long nearly identical numeric/sign variant is flagged as an uncertain candidate, not merged; unrelated vocabulary is rejected.'}
+    (o/'near_opening_receipt.json').write_text(json.dumps(rec,indent=2,sort_keys=True)+'\n');print(json.dumps(rec,indent=2))
+
+
+if __name__=='__main__':main()

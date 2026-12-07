@@ -1,0 +1,52 @@
+"""Drive the retry's unmodified request loop through success and timeout without submitting anything."""
+import json
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+driver = Path(__file__).resolve().parent / "live-driver"
+sys.path.insert(0, str(driver))
+import cap_contract as c
+import cap_worker as worker
+
+
+def exercise(finish):
+    clock = [100.0]
+    tokens = []
+    saved = []
+    aborts = []
+    state = NS(external_req_id="emitted-id", detokenizer=NS(num_output_tokens=lambda: len(tokens)))
+    request = NS(finished=True, request_id=state.external_req_id, prompt_token_ids=[7],
+                 outputs=[NS(index=0, token_ids=tokens)])
+
+    def step():
+        tokens.append(len(tokens) + 1)
+        clock[0] += 16
+        return [request] if finish and len(tokens) == 4 else []
+
+    engine = NS(output_processor=NS(request_states={"queue-id": state}), step=step,
+                has_unfinished_requests=lambda: True,
+                abort_request=lambda ids, internal: aborts.append((ids, internal)))
+    llm = NS(llm_engine=engine, enqueue=lambda **_: ["queue-id"])
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {
+        "vllm": NS(SamplingParams=NS), "vllm.sampling_params": NS(RequestOutputKind=NS(FINAL_ONLY=1))
+    }), patch.object(worker.time, "monotonic", lambda: clock[0]):
+        root = Path(tmp)
+        path = root / (c.turn_stem(0) + ".progress.json")
+        report = worker.progress_reporter(root, 0, lambda: saved.append(c.json_file(path)))
+        try:
+            assert worker.final_output(llm, [7], 10, 161, report) is request and finish
+        except worker.Deadline:
+            assert not finish
+        assert not list(root.glob("*.committed.json")) and not any(r["counts_as_training"] for r in saved)
+    assert saved[0]["event"] == "enqueued" and saved[0]["observed_output_tokens"] == 0
+    assert saved[1]["event"] == "decoding" and saved[1]["observed_output_tokens"] == 1
+    assert saved[-1]["observed_output_tokens"] == 4 and saved[-1]["engine_steps"] == 4
+    assert saved[-1]["event"] == ("final_output" if finish else "deadline")
+    assert aborts == ([] if finish else [(["queue-id"], True)])
+    return saved[-1]
+
+
+print(json.dumps({"scope": "offline synthetic request loop", "finished": exercise(True), "timed_out": exercise(False)}))

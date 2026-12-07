@@ -1,0 +1,69 @@
+"""Shared pins, immutable inputs, and file contracts for the scratch crosswalk."""
+
+from hashlib import file_digest
+import json
+from pathlib import Path
+
+from fetch_inputs import PINS
+
+
+ROOT = Path(__file__).resolve().parent
+SNAPSHOT = Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture"
+                "/artifacts/datasets/open-perfectblend/af60f3c18201652a83a93f46fcfee1b646ba3df7-structural-v1")
+OPB_REV = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+OPB_RECEIPT = "177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad"
+EXAMPLE_SHA = "82c9d734244c40eaca9edb7a034db3c2da80ca8b70775f96a4f42f1f277a6c3b"
+META, ULTRA = (PINS[k][0] for k in ("metamath", "ultrainteract"))
+MM_FILE = ROOT / "inputs/metamath" / PINS["metamath"][2]
+UI_FILE = ROOT / "inputs/ultrainteract" / PINS["ultrainteract"][2]
+OUTPUTS = {
+    "lineage_links": ("SELECT source_row,parent_key FROM decision WHERE reason IS NULL", "source_row"),
+    "lineage_holds": ("SELECT source_row,reason FROM decision WHERE reason IS NOT NULL", "source_row"),
+    "lineage_candidates": ("SELECT source_row,upstream_row,parent_key FROM candidates", "source_row,upstream_row"),
+    "lineage_parent_texts": ("SELECT parent_key,parent_text FROM text_evidence", "parent_key"),
+    "lineage_parent_text_evidence": ("SELECT * EXCLUDE(parent_text) FROM text_evidence", "parent_key"),
+    "lineage_parent_openings": ("SELECT source_row,parent_key FROM root_openings", "source_row,parent_key"),
+    "lineage_math_body_aliases": ("SELECT * FROM math_body", "parent_key"),
+}
+
+
+def sha(path):
+    with path.open("rb") as f:
+        return file_digest(f, "sha256").hexdigest()
+
+
+def file_info(path):
+    return {"bytes": path.stat().st_size, "sha256": sha(path)}
+
+
+def dump(path, obj):
+    path.write_text(json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def rows(d, sql, args=()):
+    cur = d.execute(sql, args)
+    names = [c[0] for c in cur.description]
+    return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+
+def validate_inputs(snapshot):
+    assert sha(snapshot / "receipt.json") == OPB_RECEIPT
+    receipt = json.loads((snapshot / "receipt.json").read_text())
+    assert receipt["source_revision"] == OPB_REV and receipt["duckdb"] == "2.0.1"
+    for name, expected in receipt["files"].items():
+        assert file_info(snapshot / name) == expected, name
+    path = snapshot.parent / "parent_join_examples.json"
+    assert sha(path) == EXAMPLE_SHA
+    examples = json.loads(path.read_text())
+    assert examples["blend_revision"] == OPB_REV
+    inputs = json.loads((ROOT / "inputs/pinned_inputs.json").read_text())
+    for label, (repo, rev, payload, oid) in PINS.items():
+        pin = inputs[label]
+        assert (repo, rev) == (pin["repository"], pin["revision"])
+        assert examples["examples"][label]["upstream_revision"] == rev
+        root = ROOT / "inputs" / label
+        assert sha(root / "tree.json") == pin["tree_sha256"]
+        assert pin["files"][payload]["lfs_oid"] == pin["files"][payload]["sha256"] == oid
+        for name, info in pin["files"].items():
+            assert file_info(root / name) == {k: info[k] for k in ("bytes", "sha256")}, name
+    return examples["examples"]

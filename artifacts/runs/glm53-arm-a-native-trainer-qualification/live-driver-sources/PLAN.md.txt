@@ -1,0 +1,95 @@
+# One native Arm A capture for batch-001
+
+The executable is `./qualification`. With no arguments it runs the offline checks. No approval, reservation, Modal call, or paid output is present.
+
+## Offline commands
+
+Run these in this directory on the preparation host:
+
+```sh
+./qualification dry-run
+./qualification plan
+./qualification smoke-seal
+```
+
+The first command reads the frozen release. It reconstructs the opening with the pinned tokenizer and template. It also tests refusal of bad stops, incomplete history, and insufficient funds. The second command prints the plan digest for a future approval. The third uses small synthetic BF16 files and one CPU thread. Its temporary directory is removed afterward. These modes block Python socket connections and child processes. They do not import Modal.
+
+The [dry-run evidence](dry-run-evidence.json) records 11 held histories, six rejected stops, and nine rejected approvals or budgets. The [synthetic readback](synthetic-seal-evidence.json) records two native-reader round trips, a failed commit, and rejection of a changed tensor byte. A four-class teacher control rejected shifted rows. These are local results. The [priced plan](proposed-plan.json) identifies the exact driver that produced them.
+
+## Which messages go to the target
+
+The selected family is `dc69ebcfbf9ab59df602c2fba2863742fda4c1717af2416ce3e5f0d396c5020a`, source row 1067826, admission order 16, logical shard 1. The user asks for a Fortran program that generates, sorts, and prints 50 numbers. The first follow-up asks the program to print their average. This is a diagnostic on one member of the calibration reserve. It does not advance the production queue or count the other 199 families as attempts.
+
+| Turn | Frozen generation seed | Input |
+| --- | ---: | --- |
+| `t0` | 6192208733111137124 | 97 opening IDs, little-endian uint32 SHA-256 `5f657756f3e291c7cb60828de64eead993de1dfe5b7b0aca3eb7c2f9aac55c48` |
+| `t1` | 2610153026391619402 | Certified `t0` reasoning and visible answer, followed by the original second user message |
+
+`stage.json` contains only those two source messages, their provenance, and frozen weight metadata. No original assistant text or held-out inputs enter the worker. Source admission and `dispatch_authorized=false` remain unchanged. `t2` and all other families are unreachable. There is no fallback request.
+
+The target uses max reasoning effort, `clear_thinking=false`, temperature 1.0, top-p 0.95 and up to 32,768 output tokens. Each prompt must leave that entire output allowance. The driver supplies the pinned tokenizer directory and chat template explicitly. It compares the engine's actual prompt IDs with the supplied IDs.
+
+The previous weights Volume contains a different template (`0c4099f3…` versus the pinned `2614a3c8…`). The worker records both identities. It compares the mounted tokenizer, configuration, index, and all 62 weight sizes and download sidecars against frozen evidence. Sidecar and size equality is not a new hash of the full target checkpoint.
+
+The prompt ends in `<think>`. To render `t1`, the driver requires exactly one generated `</think>`. It recovers the UTF-8 bytes on both sides directly from token IDs. It strips only the terminal control ID before decoding. The pinned template keeps reasoning and strips surrounding whitespace from visible content. The driver tests the resulting text and token boundaries. Individual sampled BPE tokenizations need not be canonical. The original token arrays remain in `t0.json`.
+
+A conservative source-specific rule looks for a complete Fortran program that generates and prints all 50 elements. It does not execute the model's program or grade its sorting. Ambiguous code, an existing average, role or tool controls, invalid UTF-8, and excess context hold the follow-up. A valid answer can therefore yield only a qualified opener. A timeout or `length` yields no accepted record for that turn.
+
+## Cost and scope
+
+Proposed incremental hard cap: **$10.75** for one capture allocation and one independent download. The historical ledger records $17.63555124 spent, leaving $2.36444619 under $20.00. The proposed cumulative ceiling is **$28.39**, an $8.39 increase. No increase is in force.
+
+| Reserved item | Upper bound |
+| --- | ---: |
+| Four H200s, 8 CPU cores, 96 GiB, `(1410 + 120 + 35) × $0.00586192/s` | $9.17390480 |
+| First month on a dedicated Volume v2, at most 2 GiB × $0.09 | $0.18 |
+| One Volume get, at most 2 GiB, five SDK block attempts at an authorized maximum of $0.10/GiB | $1.00 |
+| Minor charges and rounding allowance | $0.25 |
+| Total before remaining headroom | $10.60390480 |
+
+The price ceiling for egress is an admission condition, not a current quote. The operator must confirm actual rates and billing before reservation. The hard cap is the maximum the driver admits under those rates. Modal does not expose a transactional per-call invoice cap. Reconcile provider charges, including failure and any uncertain teardown. Keep the reservation until the readback and reconciliation finish. The retention owner must settle storage before day 30. Later storage, another transfer, another allocation, or a one-H200 training run requires a separate decision.
+
+`im-fCBjQGbNaxANP6uXkwNCfE` runs vLLM 0.34.0 in eager TP4 mode. The weights mount is read-only. Engine limits are 40,960 context tokens and 16,384 batched tokens. One request is outstanding at a time. Drain and write time is 95 seconds. Historical engine startup took 673 and 782 seconds. The driver holds the opening if less than 180 seconds plus write time remain. It holds `t1` unless at least `max(450 s, 1.35 × t0 elapsed)` plus write time remain. A natural stop for either turn is not guaranteed. The local clock cancels at the allocation deadline. The worker also checks its absolute lease and stops on launch delay.
+
+## Later authorization and recovery
+
+The ledger owner must explicitly approve the cumulative increase and reserve exactly $10.75 for `batch001-row1067826-qualification-v1`, stage `stage_4`, in the existing `glm53-arm-a-combined-capture` ledger. The driver reads that canonical ledger directly. A copied ledger cannot substitute for it. A second active reservation blocks admission.
+
+The owner supplies a new `approval.json` beside this file. None is supplied here. `cap_launch.admit` is the complete field contract. The required values are:
+
+| Fields | Value |
+| --- | --- |
+| `decision`, `run_id`, `experiment_id` | `authorize-one-native-qualification`, `batch001-row1067826-qualification-v1`, `glm53-arm-a-combined-capture` |
+| `plan_sha256`, `ledger_sha256` | Digest printed by `plan`, and the file SHA-256 of the reconciled ledger **after** reservation |
+| `volume`, `turn_limit` | `glm53-batch001-native-turn-qualification`, integer `1` or `2` |
+| `incremental_hard_cap_usd`, `cumulative_cap_usd` | Strings `10.75`, `28.39` |
+| `provider_billing_and_idle_capacity_checked`, `authoritative_reservation_exclusive`, `one_readback_only`, `training_authorized` | `true`, `true`, `true`, `false` |
+| `authorized_by`, `authorization_ref`, `billing_evidence_ref`, `retention_owner`, `retention_max_days` | Actual authorization, named owners, a current billing reference, and integer `30` |
+| `issued_utc`, `expires_utc`, `rates_checked_utc` | UTC ISO 8601 timestamps. Submit within five minutes. Allow 1,965 seconds or more, with a maximum validity of one hour. |
+| `rate_usd` | The five numeric rate fields shown by `plan`, each at or below its ceiling |
+
+Only after explicit approval, invoke `./qualification submit --approval ./approval.json`. It records a single-use local intent before accessing Modal. It creates or checks an empty dedicated Volume. It then attaches one single-use, zero-retry worker to an ephemeral App. Keep the launcher attached. The driver records the App and call IDs under `control/`. Do not delete an intent and resubmit after a timeout or disconnect.
+
+For each accepted turn, the worker writes `<family>-tN.safetensors` and `<family>-tN.json` using exclusive creation. It checks every feature row and the SHA-256 of the copied bytes. It commits both files, writes `<family>-tN.committed.json`, and commits the marker. Only then can it clean the connector spool or start `t1`. The marker binds the raw JSON and tensor hashes. If a worker stops early, a visible marker can recover the opening without a final worker summary. Unmarked files cannot enter the training manifest.
+
+After worker exit, run `./qualification get --approval ./approval.json` in a **new local process**. This opens the Volume again by name and verifies its ID. It lists files, checks sizes, then performs a bounded `Volume.read_file` get of each committed object. It compares both hashes and saves `control/readback/volume-get.json`. A failed get leaves its intent in place. Do not retry under the same allowance. If the launcher lost its result, the get requires a recorded call, elapsed hard timeout, and independent termination evidence. See `cap_readback.fetch` for `confirmed-terminated.json`. If the call ID itself was lost, reconcile the recorded App before any further action.
+
+Run `./qualification seal` to build `control/readback/native-capture.json` locally. It uses `build_native_capture_record` and `seal_native_capture` from `gpu/modal_workers/native_capture.py` at `c1b6c149`. The sealer checks the release identity, exact prompt reconstruction, natural stop, features, and engine IDs. A fresh reader checks record identity and the current-turn loss mask. One terminal generated token remains one label even when it has no hidden row of its own.
+
+## Teacher and training evidence
+
+The capture requests two raw top log probabilities plus the sampled token at temperature 1, before top-p truncation. The sidecar retains up to nine positions. They include the first and terminal label and, when available, one sampled non-top-1 token. These numbers come from vLLM, independently of the saved feature file.
+
+After CPU training frees the host, run `./qualification teacher --device cpu --resources-idle`. It rehashes the two local target shards and reads the frozen norm and output head. It applies RMSNorm once to raw `M45`, then projects into all 154,880 vocabulary logits in 1,024-row chunks. No target model reload or HF comparison is involved. The teacher comparison itself has a 900-second limit.
+
+For every sampled position, require absolute log-probability error at most 0.25 nats for the sampled token and both native predictions. Require exact top-1 unless both calculations swap the same two tokens with gaps at most 0.05 nats. At two or more interior positions, the correct row's mean sampled-token error must beat both one-row shifts. Otherwise report failure or inconclusive alignment. A sampled ID need not equal top-1. The earlier 16-token greedy probe had maximum error 0.00758 nats. That result did not qualify these new inputs.
+
+For a separate local training check, pass only the sealed train-only native data and pinned frozen tensors to the trainer owner. Require a finite parameter-changing update, correct teacher-argmax versus sampled-history handling, and unchanged frozen tensors. Require checkpoint save, fresh-process reload, and the same next positions and update as an equally flushed reference. Use a small non-block-aligned ceiling. Neither this driver nor its teacher command trains or provisions a GPU. A single stopped opener can support reader qualification. A stopped and coherent `t1` is necessary for a real multi-turn claim.
+
+## Evidence sources
+
+- `artifacts/datasets/open-perfectblend/batch-001/{release.json,queues/receipt.json,queues/admission/policy.json}` and the frozen calibration and admission Parquet files.
+- `artifacts/runs/glm53-arm-a-combined-capture/{billing_closeout.json,native_gate_readback.json,raw-a-v2.json,raw-a-v3.json,corrected_collector_not_run.py.txt}`.
+- `reference/glm-5.3-flash/chat_template.jinja`, `reference/SHA256SUMS`, and the sibling `evidence/target-weight-metadata.json` and `frozen-weights/receipt.json`.
+- Local vLLM 0.34.0 source: `example_hidden_states_connector.py` (writer locks and short rows), `sampling_params.py` and `config/model.py` (raw probabilities), `v1/core/sched/utils.py` (natural stop), and `v1/engine/llm_engine.py` (request IDs).
+- Local Modal 1.5.3: `volume.py` (commit, fresh lookup, download retries), `_functions.py` (poll timeout and cancellation), and `app.py` (startup and execution limits).

@@ -1,0 +1,249 @@
+"""Verify, but never settle, the single writer's applied tail transaction and exported rows."""
+
+from decimal import Decimal as D
+
+from pilot_budget_rollover import cumulative_rows
+from pilot_settlement import (
+    CATEGORIES,
+    FROZEN,
+    GIB,
+    GPU_RATE,
+    charge_category,
+    decimal,
+    fingerprint,
+    read,
+    require,
+    utc,
+)
+from gpu.modal_workers.calibration_contract import file_sha
+from tail_metrics_evidence import AUTH, CAPTURE, MANIFEST, RUNS, TAIL_RUN, stopped
+
+
+def budget_baseline(base, cpu):
+    old = read(base["old"] / "pilot-billing-settled.json")
+    prior = base["finance"]
+    bill = base["bill"]
+    parts = {n: decimal(prior[n + "_posted_usd"]) for n in ("v1", "v2", "cpu")}
+    require(
+        sum(parts.values())
+        == decimal(prior["combined_posted_usd"])
+        == decimal(base["scope"]["previous_recorded_charge_usd"])
+        and parts["v1"] == decimal(old["published_total_usd"])
+        and parts["v2"] == decimal(bill["published_total_usd"])
+        and parts["cpu"] == decimal(cpu["published_total_usd"]),
+        "V1/CPU/V2 baseline cost differs",
+    )
+    transfer = read(base["prior"] / "readback-recovery/verified-transfer.json")
+    require(
+        transfer["verified_bytes"] == base["down"]["bytes"]
+        and transfer["original_get_payload_bytes_before_inventory_failure"] == 0
+        and transfer["verified_bytes"]
+        <= transfer["maximum_attempted_block_bytes"]
+        <= 5 * transfer["verified_bytes"],
+        "unbound recovered V2 transfer",
+    )
+    tighter = (
+        (D(transfer["maximum_attempted_block_bytes"]) + 5 * D(bill["peek_logical_bytes_or_bound"]))
+        * D(".04")
+        / GIB
+    )
+    return {
+        "as_of_utc": prior["provider_as_of_utc"],
+        "posted_usd": str(sum(parts.values())),
+        "published_total_usd": str(sum(parts.values())),
+        "published_compute_usd": str(
+            decimal(old["published_compute_usd"])
+            + decimal(bill["published_compute_usd"])
+            + decimal(prior["cpu_check_compute_usd"])
+        ),
+        "paid_equivalent_worker_seconds": str(
+            decimal(old["paid_equivalent_worker_seconds"]) + decimal(bill["paid_equivalent_worker_seconds"])
+        ),
+        "v2_only_paid_equivalent_worker_seconds": bill["paid_equivalent_worker_seconds"],
+        "posted_by_scope_usd": {k: str(v) for k, v in parts.items()},
+        "tail_posted_usd": None,
+        "posted_by_category": {
+            "v1": old["published_by_category_usd"],
+            "v2": bill["published_by_category_usd"],
+            "cpu": {
+                k: str(
+                    sum(
+                        (
+                            decimal(r["cost"])
+                            for r in cpu["billing_rows"]
+                            if charge_category(r["resource"], False) == k
+                        ),
+                        D(0),
+                    )
+                )
+                for k in CATEGORIES
+            },
+        },
+        "v1_credit": 0,
+        "cpu_credit": 0,
+        "tail_status": "no verified tail settlement included",
+        "v2_transfer_bound_usd": str(tighter),
+        "v2_original_five_attempt_bound_usd": bill["readback_and_peek_egress_ceiling_usd"],
+        "v2_verified_block_attempt_bytes": transfer["maximum_attempted_block_bytes"],
+        "v2_30d_storage_estimate_usd": bill["nominal_month_storage_usd"],
+        "v2_as_of_unposted_allowance_usd": bill["unposted_allowance_usd"],
+        "v1_as_of_unposted_allowance_usd": prior["v1_unposted_usd"],
+        "cpu_allowance_usd": prior["cpu_hold_usd"],
+        "allowance_note": "Historical snapshots, not additive to a later tail settlement or to posted charges.",
+    }
+
+
+def checked_categories(rows, ledger_rows, reported, groups, volumes):
+    """Sum each unique (object, UTC hour, resource) once; never add cumulative billing snapshots."""
+    require(
+        set(reported) == set(groups) and len(set.union(*groups.values())) == sum(map(len, groups.values())),
+        "overlap or missing settlement scope",
+    )
+    totals = dict.fromkeys(CATEGORIES, D(0))
+    for name, objects in groups.items():
+        own = [r for r in rows if r["object_id"] in objects]
+        require(
+            cumulative_rows(own) == cumulative_rows(ledger_rows[name])
+            and all(r.get("environment", r.get("environment_name")) == "main" for r in own),
+            "provider bucket mismatch",
+        )
+        cat = dict.fromkeys(CATEGORIES, D(0))
+        for r in own:
+            cat[charge_category(r["resource"], r["object_id"] in volumes)] += decimal(r["cost"])
+        require(
+            cat == {k: decimal(v) for k, v in reported[name].items()} and not cat["unclassified"],
+            "unreconciled billed resource",
+        )
+        for k, x in cat.items():
+            totals[k] += x
+    return totals
+
+
+def finance_join(base, statement_path, workers, prior_apps, down):
+    t = base["tail"]
+    path = t / "combined-finance.json"
+    result = read(path)
+    ledger = read(RUNS / "glm53-arm-a-combined-capture/budget.json")
+    st = ledger["fixed_200_tail"]
+    funding = read(t / "funding-handoff.json")
+    require(
+        st["result"] == result
+        and st["handoff"] == funding
+        and st["settled_once"] is True
+        and result["mode"] == "settle"
+        and result["run_id"] == funding["run_id"] == TAIL_RUN
+        and result["ten_worker_authorized"] is False
+        and funding["approval_sha256"] == AUTH
+        and decimal(funding["reserved_usd"]) == 69
+        and funding["queue_sha256"] == FROZEN
+        and funding["prior_capture_id"] == CAPTURE
+        and funding["prior_native_manifest_sha256"] == MANIFEST
+        and funding["limit_lifetime_gpu_calls"] == 6
+        and decimal(funding["shared_cap_usd"]) == 108
+        and decimal(funding["cumulative_cap_usd"]) == D("148.59")
+        and st["storage_booked_bytes"] == down["bytes"],
+        "not a ledger-backed paid tail settlement",
+    )
+    require(
+        funding["staging_sha256"] == file_sha(t / "staging.json")
+        and funding["review_sha256"] == file_sha(t / "independent-dry-review.json")
+        and funding["code_sha256"] == read(t / "staging.json")["code_sha256"],
+        "settlement does not cover the tail worker code",
+    )
+    require(
+        all(ledger["reservations"].get(k) == v for k, v in st["hold_snapshot"].items())
+        and st["bookings_sha256"]
+        == fingerprint([r for r in ledger["completed_runs"] if r["run_id"].startswith(TAIL_RUN + "-delta-")]),
+        "financial bookings or reserved liabilities changed",
+    )
+    statement = read(statement_path)
+    require(
+        statement["source"] == "modal-billing-report"
+        and statement["as_of_utc"] == result["source_as_of_utc"] == st["as_of_utc"]
+        and not statement.get("fixture")
+        and not statement.get("fixture_only"),
+        "synthetic, stale or non-provider billing statement",
+    )
+    apps = {a["app_id"]: a for a in statement["apps"]}
+    require(len(apps) == len(statement["apps"]), "duplicate App in provider export")
+    for aid, row in prior_apps.items():
+        require(
+            all(apps[aid][k] == row[k] for k in ("app_id", "created_at", "stopped_at", "description")),
+            "changed precursor App lifetime",
+        )
+        stopped(apps[aid], aid)
+    groups = {p: {w["app_id"] for w in workers.values() if w["phase"] == p} for p in ("v1", "v2", "tail")}
+    tail_app = down["provider_stopped"]["app_id"]
+    require(
+        groups["tail"] <= {tail_app}
+        and {k for k, r in apps.items() if r["description"] == TAIL_RUN} == {tail_app},
+        "unbound or extra tail billing App",
+    )
+    _, tail_stop = stopped(apps[tail_app], tail_app)
+    require(
+        abs(tail_stop - decimal(down["provider_stopped"]["stopped_unix"])) <= 1
+        and utc(statement["as_of_utc"]).timestamp() + 1 >= float(tail_stop),
+        "provider statement precedes or changes the tail stop",
+    )
+    groups["tail"] = {tail_app}
+    cpu = read(base["prior"] / "read-only-target-probe/billing.json")
+    groups["cpu"] = {cpu["app"]}
+    old = read(base["old"] / "pilot-billing-settled.json")
+    volumes = {old["volume_id"], base["down"]["volume_id"], down["volume_id"]}
+    groups["v1"].add(old["volume_id"])
+    groups["v2"].add(base["down"]["volume_id"])
+    groups["tail"].add(down["volume_id"])
+    require(
+        len(volumes) == 3 and len(set.union(*groups.values())) == sum(map(len, groups.values())),
+        "overlapping financial namespaces",
+    )
+    for w in workers.values():
+        if w["phase"] == "tail":
+            _, end = stopped(apps[w["app_id"]], w["app_id"])
+            require(
+                apps[w["app_id"]]["description"] == TAIL_RUN
+                and abs(end - decimal(w["app_stop_unix"])) <= 1
+                and utc(statement["as_of_utc"]).timestamp() + 1 >= float(end),
+                "foreign tail App or pre-stop billing",
+            )
+    reported = result["paid_by_scope_and_category_usd"]
+    totals = checked_categories(statement["billing_rows"], st["rows"], reported, groups, volumes)
+    require(
+        sum(totals.values()) == decimal(result["combined_published_pilot_usd"]),
+        "double-counted or missing posted charges",
+    )
+    tail_posted = sum((decimal(v) for v in reported["tail"].values()), D(0))
+    tail_storage = D(down["bytes"]) * D(".09") / GIB
+    tail_hold = decimal(result["tail_envelope_usd"]) - tail_posted - tail_storage
+    require(tail_hold >= 0, "negative unexplained tail allowance")
+    pending = list(result["pending"])
+    if (
+        not result["within_caps"]
+        or decimal(result["shared_liabilities_usd"]) > 108
+        or decimal(result["tail_envelope_usd"]) > 69
+        or decimal(result["cumulative_liabilities_usd"]) > D("148.59")
+    ):
+        pending.append("reported exposure exceeds a fixed pilot ceiling")
+    allowances = {n: decimal(result[n + "_unposted_usd"]) for n in ("v1", "v2", "cpu")}
+    allowances["tail"] = tail_hold
+    get = (
+        sum((decimal(v) for v in result["prior_get_bounds_usd"].values()), D(0))
+        + 5 * D(down["bytes"]) * D(".04") / GIB
+    )
+    return {
+        "source": statement["source"],
+        "settled": not pending,
+        "pending": pending,
+        "paid_by_scope_and_category_usd": reported,
+        "published_by_category_usd": {k: str(v) for k, v in totals.items()},
+        "published_total_usd": str(sum(totals.values())),
+        "published_compute_usd": str(totals["gpu"] + totals["cpu_ram"]),
+        "paid_equivalent_worker_seconds": str(totals["gpu"] / (4 * GPU_RATE)),
+        "nominal_month_storage_usd": str(decimal(result["prior_storage_30d_usd"]) + tail_storage),
+        "readback_and_peek_egress_ceiling_usd": str(get),
+        "unposted_allowance_usd": str(sum(allowances.values())),
+        "unposted_by_scope_usd": {k: str(v) for k, v in allowances.items()},
+        "liabilities": result,
+        "method": "Unique provider object/hour/resource buckets, not a sum of prior bills and a combined statement. "
+        "Holds, 30-day storage estimates and transfer bounds are not posted spend.",
+    }

@@ -1,0 +1,18 @@
+{
+  "active_compute_reservations": 0,
+  "already_attempted_families_excluded": 200,
+  "credited_positions": 513103,
+  "cumulative_experiment_cap_still_usd": "148.59",
+  "dispatch_authorized": false,
+  "distinct_remaining_train_families": 4600,
+  "estimate_sha256": "44b297bdcfc14f7bb0c8f3d1c9fb31c4ddcba54a89ec5196d78680ea686364f0",
+  "estimated_families": 3700,
+  "expected_additional_cents": 164307,
+  "new_cloud_calls": 0,
+  "proposed_new_usd_cap": 2522,
+  "provider_line_item_compute_usd": "87.16004256",
+  "remaining_openings_over_current_context_allowance": 0,
+  "remaining_positions": 9486897,
+  "status": "verified_price_only",
+  "strict_audit": "partial"
+}

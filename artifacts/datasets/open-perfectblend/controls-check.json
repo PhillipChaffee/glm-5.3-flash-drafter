@@ -1,0 +1,10 @@
+{
+  "training_control": "current _consume_sample_blocks; CPU counter/cursor probe with optimizer execution stubbed and checkpoint interval not reached",
+  "starting_exposures": 9999997,
+  "ceiling": 10000000,
+  "next_valid_positions": 8,
+  "observed_stop": 10000005,
+  "next_record_index": 1,
+  "next_block": 0,
+  "milestone_implementation_ready": false
+}

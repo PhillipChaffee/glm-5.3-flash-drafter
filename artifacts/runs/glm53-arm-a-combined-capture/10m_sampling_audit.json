@@ -1,0 +1,167 @@
+{
+  "date": "2026-12-02",
+  "source": {
+    "source_rows": 1420909,
+    "distinct_source_conversations": 1420909,
+    "distinct_exact_opening_inputs": 888588,
+    "no_user": 0,
+    "one_user": 1205613,
+    "multi_user": 215296,
+    "one_user_no_old_reply": 62124,
+    "user_turns_total": 1884616,
+    "per_source": [
+      [
+        "meta-math/MetaMathQA",
+        386043,
+        146116,
+        0
+      ],
+      [
+        "openbmb/UltraInteract_sft",
+        272266,
+        80997,
+        0
+      ],
+      [
+        "mlabonne/ultrachat_200k_sft",
+        207865,
+        207865,
+        207854
+      ],
+      [
+        "HuggingFaceH4/orca-math-word-problems-200k",
+        199707,
+        198274,
+        0
+      ],
+      [
+        "HuggingFaceH4/ultrafeedback_binarized",
+        125255,
+        63124,
+        0
+      ],
+      [
+        "theblackcat102/evol-codealpaca-v1",
+        111272,
+        111272,
+        0
+      ],
+      [
+        "Post-training-Data-Flywheel/AutoIF-instruct-61k",
+        61492,
+        38528,
+        0
+      ],
+      [
+        "mlabonne/lmsys-arena-human-preference-55k-sharegpt",
+        57009,
+        50890,
+        7442
+      ]
+    ],
+    "pilot_overlap": {
+      "selected": 576,
+      "verified_sources": 576,
+      "pilot_exact_openings": 576,
+      "blocked_total": 2276,
+      "additional_exact_opening_matches": 1700
+    },
+    "revision": "af60f3c18201652a83a93f46fcfee1b646ba3df7",
+    "duckdb": "2.0.1"
+  },
+  "pilot": {
+    "input_pool_families": 576,
+    "pool_row_below_1000": 409,
+    "journal_sha256": "b03748e913575b2a00f67d6c90150b381d043f398ad767003a8a78e1414065f4",
+    "domains": {
+      "code": {
+        "attempted": 42,
+        "accepted": 38,
+        "accepted_tokens": 249365,
+        "training_tokens": 209340
+      },
+      "math": {
+        "attempted": 34,
+        "accepted": 34,
+        "accepted_tokens": 33261,
+        "training_tokens": 31156
+      },
+      "stem": {
+        "attempted": 25,
+        "accepted": 24,
+        "accepted_tokens": 62901,
+        "training_tokens": 58021
+      },
+      "chat": {
+        "attempted": 11,
+        "accepted": 11,
+        "accepted_tokens": 48725,
+        "training_tokens": 14637
+      }
+    },
+    "sources": {
+      "theblackcat102/evol-codealpaca-v1": {
+        "training_tokens": 177581,
+        "accepted_train_families": 15
+      },
+      "openbmb/UltraInteract_sft": {
+        "training_tokens": 35120,
+        "accepted_train_families": 17
+      },
+      "Post-training-Data-Flywheel/AutoIF-instruct-61k": {
+        "training_tokens": 20155,
+        "accepted_train_families": 8
+      },
+      "mlabonne/ultrachat_200k_sft": {
+        "training_tokens": 29912,
+        "accepted_train_families": 13
+      },
+      "meta-math/MetaMathQA": {
+        "training_tokens": 6162,
+        "accepted_train_families": 17
+      },
+      "HuggingFaceH4/orca-math-word-problems-200k": {
+        "training_tokens": 4486,
+        "accepted_train_families": 5
+      },
+      "HuggingFaceH4/ultrafeedback_binarized": {
+        "training_tokens": 29330,
+        "accepted_train_families": 8
+      },
+      "mlabonne/lmsys-arena-human-preference-55k-sharegpt": {
+        "training_tokens": 10408,
+        "accepted_train_families": 2
+      }
+    },
+    "splits": {
+      "train": {
+        "families": 85,
+        "tokens": 313154
+      },
+      "test": {
+        "families": 11,
+        "tokens": 37210
+      },
+      "val": {
+        "families": 11,
+        "tokens": 43888
+      }
+    },
+    "input_ids_matched": 112,
+    "accepted": 107,
+    "mean_train_tokens_per_attempt": 2796.0178571428573,
+    "required_attempts_at_pilot_yield": 3577,
+    "required_accepted_train_families_at_pilot_yield": 2715,
+    "historical_only_95pct_bootstrap_attempts": [
+      2635,
+      5199
+    ],
+    "old_val_into_train_if_resplit_pool": 7
+  },
+  "pilot_opening_exclusion_file": {
+    "path": "10m_pilot_opening_exclusions.jsonl",
+    "rows": 2276,
+    "unique_openings": 576,
+    "sha256": "16a43f2d137654bfc54538e2ec598e8f3168d85be125565d07c734239860fd5b"
+  }
+}

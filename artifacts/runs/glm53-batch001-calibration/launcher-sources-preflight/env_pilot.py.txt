@@ -1,0 +1,38 @@
+"""Assemble a minimal, fixed-revision Python source mount and authenticated pilot queues without Modal."""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+
+from pilot_controller import HERE, CODE, QUEUES, RECORD, REPO, check, code_identity, digest, write_once
+from pilot_limits import priced_pilot
+
+def freeze(commit):
+    head=subprocess.check_output(["git","rev-parse","--verify",commit+"^{commit}"],cwd=REPO,text=True).strip()
+    check(not CODE.exists() and not QUEUES.exists(),"do not shadow a previous staged code/queue pair")
+    payload=subprocess.check_output(["git","archive",head,"gpu","glm_flash_drafter"],cwd=REPO)
+    CODE.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+        for member in tar.getmembers():
+            if not member.isfile() or not member.name.endswith(".py"):continue
+            target=CODE/member.name
+            check(CODE.resolve() in target.resolve().parents,"unexpected source archive path")
+            target.parent.mkdir(parents=True,exist_ok=True)
+            with tar.extractfile(member) as src,target.open("xb") as f:shutil.copyfileobj(src,f)
+    py="/tmp/opencode-scratch/combined-regen-capture/selection-research-16278/reserve-001/render/.uv-cache/archive-v0/iT4va-RwY9GZmlQN/bin/python"
+    env={**os.environ,"PYTHONPATH":str(CODE),"PYTHONSAFEPATH":"1","PYTHONDONTWRITEBYTECODE":"1","HF_HUB_OFFLINE":"1"}
+    subprocess.run([py,"-B","-m","gpu.modal_workers.calibration_queue",REPO/"artifacts/datasets/open-perfectblend/batch-001",QUEUES],cwd=HERE,env=env,check=True)
+    check(all((QUEUES/f"shard-{i:02d}.json").is_file() for i in (0,1)),"missing pilot JSON inputs")
+    checked={"commit":head,"code_sha256":code_identity(),"queues":{str(i):digest(QUEUES/f"shard-{i:02d}.json") for i in (0,1)},
+             "source_bundle_paths":len(list(CODE.rglob("*.py"))),"stage_release_sha256":digest(REPO/"artifacts/datasets/open-perfectblend/batch-001/release.json"),
+             "limits":priced_pilot(),"pilot_submit":False,"scope":"offline staging only"}
+    write_once(RECORD/"staging.json",checked);print(json.dumps(checked,indent=2,sort_keys=True))
+
+if __name__=="__main__":
+    arg=argparse.ArgumentParser();arg.add_argument("commit");freeze(arg.parse_args().commit)

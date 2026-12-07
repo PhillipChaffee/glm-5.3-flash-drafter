@@ -1,0 +1,35 @@
+# Collector signoff: `ca098ea`
+
+| Stage | Collector verdict |
+|---|---|
+| First controlled 4×H200 call | **GO** for fresh shard 00 with `interrupt_after=1`, once the host binds the commit, recipe, queues and final receipt format below. The call admits only one request at a time and stops after one new durable acceptance. |
+| Shard 00 continuation and shard 01 | **GO after authentic independent proof of the first call.** Until that proof passes, do not start the pair. Resume shard 00 in the same capture and use the same capture UUID for shard 01. |
+
+The four findings from `449ed73` are closed. Task 1 specification and code quality pass for these calls. I reviewed commit `ca098ea71b12e29526c3b184cd72a06a953eb1f5` from a clean Git archive. The supplied review diff matches `git diff -U10 449ed73..ca098ea` byte for byte. I recomputed these digests:
+
+| Artifact | SHA-256 |
+|---|---|
+| Capture recipe | `129953330b7efd2a875408e468305d30b4fbe9ac1d651878e8590beaae92e886` |
+| `shard-00.json` | `1b55787914243907feef118d0e788d6c16fdd5bf6d032accbd6d636282c8d65b` |
+| `shard-01.json` | `2dc98fc891a4015c3d3e75538b3731a1d480620c957a1e1bb3f310a3be5a0e21` |
+
+## Evidence for the decision
+
+| Former blocker | Result on the signed commit |
+|---|---|
+| Restart repeated an accepted turn when the end receipt contradicted the files | Removing the marker and connector, or changing the count to 999, failed both restart and readback. Neither case opened an engine. |
+| A complete connector fit but its marker did not | The 11,800,480-byte connector left exactly 2,097,153 bytes free. The 471-byte marker and end receipt fit. A separate crash-after-copy control recovered the connector without a second enqueue. |
+| A storage cutoff lost a final and repeated generation | The worker preserved all 32,768 IDs in the 199,124-byte final. Two calls returned `storage_limit`, with one enqueue in total. The second call added no bytes. The 1 MiB host reserve remained intact. |
+| Readback accepted an impossible `length` outcome | The intact fixture counted 200 attempted families. Readback rejected a one-token `length` ending in target stop `154827`. It also rejected a one-token nonterminal `length`. |
+
+I reran the [four exact reproductions](../collector-review-30014/final-four.json) on the archive. The [10 focused controls](../collector-review-30014/final-pytest.log) also passed, including late/recycled IDs, a swapped prompt, a partial write during refill, and recovery at the storage boundary. Source inspection confirmed that each live lane claims up to 320 KiB for its final before enqueue. Each connector copy rescans the mounted shard against 16 GiB.
+
+I also ran a [separate rolling replay](../collector-review-30014/final-native.json) using the collector's `NativeEngine`, actual vLLM 0.34 enqueue/ID and output definitions, and a simulated engine core. The adapter matched out-of-order external finals `15, 14, 17, 0`. It refilled while peers remained live, reached 16 outstanding lanes and submitted 20 requests across those refills. An injected deadline aborted the remaining internal IDs. The controlled call peaked at one lane. Restart preserved its marker byte for byte and did not enqueue the opener again.
+
+The replay used the two original four-H200 diagnostic connectors from row `1067826`. Separate reader processes reopened first 5,123 and then 8,603 distinct reply positions. The collector reproduced the 5,245-token successor prompt and preserved all sampled IDs. Compact probes matched the archived chosen token, rank, raw logprob and top two at all six selected offsets. For the opener, offsets `0,34,5122` mapped to feature rows `96,130,5218`; for the successor, `0,22,3479` mapped to `5244,5266,8723`. The middle sampled ranks were 3 and 2. Each terminal probe referenced the last stored row.
+
+## What releases the pair
+
+Use a fresh, quiescent download of the **actual** controlled call. Its returned result must equal its durable `end.json`, with status `interrupted`. Require one new and one observed acceptance, no prior or recovered events, and the same single `{turn_id, attempt, marker_sha256}` in both event lists. Match the capture UUID, shard, queue, recipe and publisher. Hash the original marker, its three JSON siblings and its connector. Independently reopen the native sample and match the frozen prompt, sampled IDs, natural stop, and compact probe rows. An `incomplete` family census is expected after this call. After restart, retain the same event at the same path and accept that source turn only once.
+
+This signoff covers the collector only. No paid call, remote request or tracked edit occurred. The archived tensors earn zero pilot credit. Live Volume durability is what the first call must demonstrate; no full-wave or throughput result is needed to release the pair.

@@ -1,0 +1,10 @@
+# Host pre-spend verdict: PASS · 2026-12-03 UTC
+
+This supersedes `host-final-approval-review.md` for the fixed 200-family pilot. Both outstanding crash-recovery checks passed an independent offline replay against the current host source.
+
+| Check | Verified result |
+|---|---|
+| Late Volume charge while recovering a reservation (`pilot_reservation.py:41-59`) | With a matching $107.75 reservation and a synthetic $0.75 late charge, recovery required $108.500002 against $108.008647 available. The locked check refused authorization before any write and did not call `reserve_run`. |
+| Cached proof after a host crash (`pilot_controller.py:220-231`) | After the checkpoint proof was saved but before collect was claimed, I changed the fixture’s root UUID and retried resume. The cached-proof branch stopped before dispatch: **zero collect calls**. |
+
+Both results matched `artifacts/runs/glm53-batch001-calibration/host-controls-v2/final-crash-fixes.json`. The scoped PASS is conditional on controlled staging of the final digest and the separate 16-wide collector review. The ten-worker wave remains unauthorized. No network, real reservation, or GPU was used.

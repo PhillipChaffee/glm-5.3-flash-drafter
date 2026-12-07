@@ -1,0 +1,66 @@
+"""Before the pair starts, independently check the actual connector and reproject its compact native probes."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import torch
+from safetensors import safe_open
+from glm_flash_drafter.drafter import GlmDrafterConfig,build_glm_dspark_drafter
+from glm_flash_drafter.features import CANONICAL_ARMS
+from gpu.modal_workers.calibration_contract import capture_recipe,canonical,sha
+from gpu.modal_workers.calibration_logprobs import validate_probes
+from gpu.modal_workers.native_capture import NativeCaptureReader,build_native_capture_record,seal_native_capture
+
+def digest(p):
+    with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+def verify(root,weights):
+    marker=json.loads((root/"proof.json").read_bytes())
+    side=(root/marker["marker_path"]).parent
+    final=json.loads((side/"final.json").read_bytes());intent=json.loads((side/"intent.json").read_bytes())
+    data=root/"sample"; tensor=data/"first.safetensors";tid=marker["turn_id"]
+    if digest(tensor)!=marker["tensor_sha256"] or tensor.stat().st_size!=marker["tensor_bytes"]:raise ValueError("partial or foreign original connector")
+    probes=final["native_logprobs"];prompt=final["prompt_token_ids"];ids=final["output_token_ids"];validate_probes(probes,ids,len(prompt))
+    record=build_native_capture_record(record_id=tid,family=tid.split(":")[0],split=intent["split"],domain=intent["domain"],file=tensor.name,
+               file_sha256=marker["tensor_sha256"],prompt_token_ids=prompt,output_token_ids=ids,finish_reason=final["finish_reason"],stop_reason=final["stop_reason"])
+    recipe=sha(canonical(capture_recipe()))
+    assert recipe==intent["capture_recipe_sha256"]
+    sealed=seal_native_capture(data,[record],capture_recipe_sha256=recipe)
+    arm=CANONICAL_ARMS["A"];reader=NativeCaptureReader(data,arm)
+    try:
+        sample=reader.read_sample(0)
+        assert list(sample.token_ids)==prompt+ids and sample.loss_mask==tuple([0]*len(prompt)+[1]*len(ids))
+        assert tuple(sample.hidden_states.shape)==(len(prompt)+len(ids)-1,3,4096)
+        hidden=sample.hidden_states[[e["row"] for e in probes],2,:].clone()
+    finally:reader.close()
+    index=json.loads((weights/"model.safetensors.index.json").read_bytes())["weight_map"]
+    if digest(weights/"model.safetensors.index.json")!="3c3f40366a53c3fd7974b4eab7881a365a98c2a4329150befebab99fe7c18b05":raise ValueError("target index differs")
+    for n,h in (("model-00001-of-00062.safetensors","9ff3c9397e75fc8883f24d8474960f53e993b0c0e4a8a4687e81a1cbec39965b"),
+                ("model-00062-of-00062.safetensors","d3087816db95f962a3a74c057b8398e1492458ecd99608f706a400f112a825c6")):
+        if digest(weights/n)!=h:raise ValueError("unqualified local teacher shard")
+    torch.set_num_threads(3);cfg=GlmDrafterConfig(arm);shape=(cfg.vocab_size,cfg.hidden_size)
+    with torch.device("meta"):
+        model=build_glm_dspark_drafter(cfg,{"embed_tokens":torch.empty(shape,dtype=torch.bfloat16),"lm_head":torch.empty(shape,dtype=torch.bfloat16),
+                                            "teacher_norm":torch.empty(cfg.hidden_size,dtype=torch.bfloat16)})
+    for name,layer in (("lm_head.weight",model.lm_head),("model.language_model.norm.weight",model.teacher_norm)):
+        with safe_open(str(weights/index[name]),framework="pt",device="cpu") as f:layer.load_state_dict({"weight":f.get_tensor(name)},assign=True)
+        assert not layer.weight.requires_grad
+    with torch.inference_mode(): lp=model.compute_teacher_logits(hidden).float().log_softmax(-1)
+    assert torch.isfinite(lp).all()
+    checks=[]
+    for scores,probe in zip(lp,probes,strict=True):
+        best,tids=scores.topk(2);a,b=probe["top"]
+        exact=tids[0].item()==a["id"];near=tids.tolist()==[b["id"],a["id"]] and a["logprob"]-b["logprob"]<=.05 and float(best[0]-best[1])<=.05
+        error=max(abs(float(scores[x["id"]])-x["logprob"]) for x in [probe["chosen"],a,b])
+        checks.append({"row":probe["row"],"output_offset":probe["output_offset"],"exact":exact,"tied":not exact and near,"max_logprob_error":error})
+    passed=all((x["exact"] or x["tied"]) and x["max_logprob_error"]<=.25 for x in checks)
+    proof={"passed":passed,"turn_id":tid,"capture_id":marker["capture_id"],"call":marker["call"],"tensor_sha256":record.file_sha256,
+           "first_input_excluded":len(prompt),"current_reply_positions":len(ids),"first_row":probes[0]["row"],"terminal_row":probes[-1]["row"],
+           "probe_checks":checks,"native_manifest_sha256":sealed,"proof_source":"local independent download and published target head/RMSNorm"}
+    with (root/"independent-first-reader.json").open("x") as f:json.dump(proof,f,indent=2,sort_keys=True);f.write("\n")
+    if not passed:raise ValueError("independent teacher readback failed; withhold collect")
+    print(json.dumps(proof,sort_keys=True))
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser();p.add_argument("root",type=Path);p.add_argument("weights",type=Path);a=p.parse_args();verify(a.root.resolve(),a.weights.resolve())

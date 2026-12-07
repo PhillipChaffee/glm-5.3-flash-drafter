@@ -1,0 +1,30 @@
+"""Cross-check audited source locators and all published frozen assignments using a second split hash implementation."""
+import argparse
+from hashlib import sha256
+from pathlib import Path
+import duckdb
+
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('version',type=Path);p.add_argument('splits',type=Path);p.add_argument('sample',type=Path)
+    a=p.parse_args();d=duckdb.connect(config={'threads':2});read=0
+    c=d.execute("SELECT family_id,slot,split FROM read_parquet(?) WHERE split_origin='hash-v1' ORDER BY family_id",[str(a.splits)])
+    while b:=c.fetchmany(8192):
+        for fid,slot,label in b:
+            h=int.from_bytes(sha256(('split-v1:42:'+fid).encode()).digest()[:8],'big')%10000
+            assert h==slot and label==('train' if h<8000 else 'val' if h<9000 else 'test')
+        read+=len(b)
+    import json
+    manifest=json.loads((a.version/'source_manifest.json').read_text());q=d.execute("""SELECT case_id,a.source_row,r.source_shard,r.row_in_shard,
+                a.source_message_index,a.user_text_sha256 FROM read_parquet(?) a JOIN read_parquet(?) r USING(source_row)""",
+                [str(a.sample),str(a.version/'source_rows.parquet')]).fetchall()
+    assert len(q)==400
+    for sh in manifest['shards']:
+        subset=[row for row in q if row[2]==sh['shard']];f=a.version/'source'/Path(sh['path']).name
+        vals=dict(d.execute("SELECT file_row_number,conversations FROM read_parquet(?,file_row_number=true) WHERE file_row_number IN (SELECT unnest(?))",
+                     [str(f),[row[3] for row in subset]]).fetchall())
+        for case,global_id,_,local,i,hash_value in subset:
+            assert global_id==sh['first_source_row']+local and vals[local][i]['from']=='human' and sha256(vals[local][i]['value'].encode()).digest()==hash_value,case
+    print(f'Python hash agrees on all {read:,} new assignments; 400/400 sampled source locators and prompt digests match raw Parquet messages.')
+
+if __name__=='__main__':main()

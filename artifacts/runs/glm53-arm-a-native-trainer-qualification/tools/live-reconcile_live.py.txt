@@ -1,0 +1,54 @@
+"""Reconcile this single diagnostic with Modal's scoped usage and the existing reservation."""
+from collections import Counter
+from datetime import UTC,datetime,timedelta
+from decimal import Decimal as D
+import json
+from pathlib import Path
+import subprocess
+import sys
+from glm_flash_drafter.budget import BudgetLedger
+
+w=Path(__file__).resolve().parent
+drv=w/'live-driver';control=drv/'control';result=Path('artifacts/runs/glm53-arm-a-native-trainer-qualification')
+old=Path('artifacts/runs/glm53-arm-a-combined-capture')
+ledpath=old/'budget.json';exp='glm53-arm-a-combined-capture'
+call=json.loads((control/'call.json').read_text()); app=call['app'];run=call['run_id'];vol=call['volume_id'];current=datetime.now(UTC)
+closed=json.loads((control/'closed.json').read_text()) if (control/'closed.json').exists() else None
+raw_read=control/'readback/volume-get.json'
+assert closed=={'call':call['call'],'worker_returned':True} or (control/'confirmed-terminated.json').is_file()
+assert raw_read.is_file(),"Independent Volume readback not yet reconciled"
+modal='/Users/phillipchaffee/.local/bin/modal'
+def get(*args):return json.loads(subprocess.check_output([modal,*args],text=True,timeout=25))
+apps=get('app','list','--json'); matched=[r for r in apps if r.get('app_id')==app]
+assert matched and all(r['state']=='stopped' and int(r['tasks'])==0 for r in matched),matched
+start=datetime.fromtimestamp(call['launched_at'],UTC);end=(current+timedelta(days=1)).date().isoformat()
+rows=[r for r in get('billing','report','--start',(start-timedelta(days=1)).date().isoformat(),'--end',end,'--resolution','h','--show-resources','--json') if r.get('object_id') in (app,vol)]
+by_resource=Counter()
+for row in rows:by_resource[(row['object_id'],row['resource'])]+=D(row['cost'])
+# Human display units returned by the CLI are rounded; the committed file listing supplies exact bytes via Python SDK.
+from subprocess import check_output
+vls=json.loads(check_output(['/Users/phillipchaffee/.local/share/uv/tools/modal/bin/python','-c',"""
+import json,sys,modal
+v=modal.Volume.from_name('glm53-batch001-native-turn-qualification',version=2,environment_name='main',create_if_missing=False);v.hydrate()
+assert v.object_id==sys.argv[2]
+print(json.dumps([{'name':e.path,'bytes':e.size} for e in v.listdir(sys.argv[1]) if e.type.name=='FILE']))
+""",run,vol],text=True,timeout=23))
+size=sum(f['bytes'] for f in vls);gr=by_resource[(app,'H200')];storage_month=float(D(size)/D(2**30)*D('.09'))
+cpu=sum(v for (obj,k),v in by_resource.items() if obj==app and k!='H200')
+readback=json.loads(raw_read.read_text());result.mkdir(parents=True,exist_ok=True)
+rec={'utc':current.isoformat(),'app':app,'call':call['call'],'volume_id':vol,'run_id':run,'stopped':True,
+     'remote_file_listing':vls,'volume_bytes':size,'actual_downloaded_bytes':readback['bytes_downloaded'],
+     'provider_app_rows':rows,'h200_usd':str(gr),'app_other_resources_usd':str(cpu),
+     'compute_and_egress_published_app_usd':float(gr+cpu),'nominal_one_month_storage_usd':storage_month,
+     'settled_unknowns':'Volume egress/storage may be billed later at workspace level; report separate from published app compute. No second download or compute allowed.',
+     'readback_status':readback['result_status'],'budget_limit':28.39}
+ledger=BudgetLedger(ledpath,experiment_id=exp);data=json.loads(ledpath.read_text())
+worker=json.loads((control/'worker-result.json').read_text()) if (control/'worker-result.json').exists() else {}
+elapsed=float(worker.get('elapsed_seconds',0))
+appears_complete=gr>0 and cpu>0 and gr+D('.05')>=D(str(elapsed))*4*D('.001386')
+if appears_complete and run in data['reservations']:
+    assert float(gr+cpu)+storage_month<=10.75
+    ledger.record_actual(run,elapsed,float(gr),float(cpu),size/2**30,experiment_id=exp)
+rec['ledger']=ledger.summary().to_dict();rec['pending_provider_billing']=not appears_complete
+(result/'live-billing.json').write_text(json.dumps(rec,indent=2,sort_keys=True)+'\n')
+print(json.dumps({k:rec[k] for k in ('stopped','compute_and_egress_published_app_usd','volume_bytes','pending_provider_billing','ledger')},default=str))

@@ -1,0 +1,173 @@
+"""Produce only a local Step 5 price and family-index files for the time-limited scenario."""
+from collections import Counter
+from decimal import Decimal as D, ROUND_CEILING, ROUND_HALF_UP
+import hashlib
+import json
+from math import ceil
+from pathlib import Path
+import sys
+
+import duckdb
+
+PILOT_RESULT = "50efb1bc3628e417e912c43ab2c929e27341b1b49fbd848caeee1bafd4f02238"
+POST = "postflight-20261205T011957380229Z"
+TARGET = 1_000_000
+GIB = 2**30
+MARGIN = D("1.50")
+STORAGE, EGRESS = D(".09"), D(".04")
+WORKER_RATE = 4*D(".001386") + 8*D(".0000131") + 96*D(".00000222")
+
+
+def check(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def read(p):
+    return json.loads(p.read_bytes())
+
+
+def digest(p):
+    with p.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def put(p, data):
+    raw=(json.dumps(data, sort_keys=True, indent=2, allow_nan=False)+"\n").encode()
+    if p.exists():
+        check(p.is_file() and not p.is_symlink() and raw==p.read_bytes(), f"Different existing evidence: {p}")
+    else:
+        with p.open("xb") as f:
+            f.write(raw)
+
+
+def dollars(value):
+    return str(value.quantize(D(".01"), rounding=ROUND_HALF_UP))
+
+
+def run(repo, out):
+    basis=repo/"docs/research/first-200-native-calibration-result.json"
+    check(digest(basis)==PILOT_RESULT,"wrong pilot closeout")
+    result=read(basis)
+    check(all(digest(repo/k)==v for k,v in result["source_sha256"].items()),"pilot source changed")
+    batch=repo/"artifacts/datasets/open-perfectblend/batch-001"
+    tail=repo/"artifacts/runs/glm53-batch001-calibration-tail";post=tail/POST
+    m=read(post/"measurements.json");finance=read(tail/"combined-finance.json");audit=read(post/"readback/report.json")
+    trainer=read(post/"readback/combined-capture/native-capture.json");reserve=m["remaining_frozen_reserve"]
+    check(audit["qualification"]=="partial" and m["step5_quote"] is None and m["ten_worker_authorized"] is False
+          and audit["financial"]["settled"] and finance["pending"]==[] and m["paid_wave_calls"]==0,"not the settled time-limited run")
+    rows={r["turn_id"]:r for r in m["source_accounting"]["order"]}
+    records={r["record_id"]:r for r in trainer["records"]}
+    check(len(records)==len(trainer["records"])==184 and len(rows)==246 and set(records)=={k for k,v in rows.items() if v["state"]=="committed"},
+          "missing or repeated native record")
+    states=Counter(r["state"] for r in rows.values())
+    check(states==result["source_outcomes"] and states["budget_cutoff"]==22 and states["awaiting_ancestor"]==8,"wrong cutoff scope")
+    credit=Counter()
+    for tid,r in rows.items():
+        rec=records.get(tid)
+        check(r["split"]=="train" and r["retained_positions"]==(rec["output_len"] if rec else 0),"nonretained tokens counted")
+        if rec:
+            check(rec["split"]=="train" and rec["finish_reason"]=="stop" and rec["family"]==tid.split(":t")[0],"invalid credit")
+        credit[r["shard"]]+=r["retained_positions"]
+    tokens=sum(credit.values());attempted=m["source_accounting"]["attempted_family_ids"];count=sum(len(x) for x in attempted.values())
+    check(dict(credit)==result["verified_positions_by_shard"] and tokens==513103 and count==200 and
+          m["source_accounting"]["counts"]["attempted_zero_yield_families"]==22,"wrong pricing denominator")
+    bill=m["finance"];compute=D(bill["published_compute_usd"])
+    check(compute==sum(D(x[k]) for x in finance["paid_by_scope_and_category_usd"].values() for k in ("gpu","cpu_ram")) and
+          finance["combined_published_pilot_usd"]==bill["published_total_usd"],"wrong bill")
+    rates_ref=read(post/"closeout.json")["billing_export"]
+    rate_source=tail/rates_ref["path"];check(digest(rate_source)==rates_ref["sha256"]==m["evidence"]["provider_statement_sha256"],"wrong rate evidence")
+    check(set(read(rate_source)["rate_evidence"])=={"H200 SXM $ 0.001386","CPU $ 0.0000131","Memory $ 0.00000222","Volumes $ 0.09","Network Egress $ 0.04"},"different list prices")
+    mean=D(tokens)/count
+    b=D(m["storage"]["all_downloaded_volume_bytes"])/count
+    peak=D(m["storage"]["sum_of_individual_volume_high_water_bytes_including_shared"])/count
+    cost=compute/count
+    release=read(batch/"release.json");check(digest(batch/"release.json")==reserve["release_sha256"],"wrong batch")
+    def source(name):
+        p=batch/name
+        check(digest(p)==release["payloads"][name]["sha256"] and p.stat().st_size==release["payloads"][name]["bytes"],"changed "+name)
+        return p
+    order=source("queues/admission/training_order.parquet")
+    receipt=read(source("queues/receipt.json"))
+    check(not receipt["dispatch_authorized"] and receipt["retained_training_reply_target_per_100"]==reserve["target_by_retained_reply_count_per_100"],"wrong reserve")
+    out.mkdir(parents=True,exist_ok=True)
+    queues=out/"pricing-queues";queues.mkdir(exist_ok=True)
+    sums={};seen=set();planned=set()
+    with duckdb.connect(config={"threads":1,"autoinstall_known_extensions":False,"autoload_known_extensions":False}) as db:
+        db.from_parquet(str(order)).create_view("admission")
+        for i in range(10):
+            name=f"shard-{i:02d}";rs=reserve["shards"][name];f=source("queues/train/"+name+"/families.parquet")
+            check(digest(f)==rs["family_table_sha256"],"unbound reserve shard")
+            db.from_parquet(str(f)).create_view("families",replace=True)
+            families=db.execute("""SELECT family_id, shard_admission_order, calibration, prefix_turns FROM families
+                JOIN admission USING(family_id,logical_shard,source_row,queue_order,train_order)
+                WHERE split='train' AND logical_shard=? AND NOT dispatch_authorized ORDER BY shard_admission_order""",[i]).fetchall()
+            ids={x[0] for x in families};used=set(attempted.get(name,[]))
+            check(len(ids)==len(families)==480 and seen.isdisjoint(ids) and [x[1] for x in families]==list(range(480)) and
+                  used=={x[0] for x in families if x[2]},"foreign, missing, repeated or reordered families")
+            seen.update(ids);rest=[x for x in families if x[0] not in used];planned.update(x[0] for x in rest)
+            check(len(rest)==rs["remaining_frozen_families"] and sum(x[3] for x in rest)==rs["remaining_possible_turns"],"wrong remaining supply")
+            left=TARGET-credit[name];n=ceil(D(left)/mean);check(n<=len(rest),"insufficient frozen supply at pooled yield")
+            qpath=queues/(name+".json");put(qpath,{"schema":"fixed-clock-price-index-v1","dispatch_authorized":False,"train_shard":name,
+                "family_table_sha256":digest(f),"already_attempted_family_ids":[x[0] for x in families if x[0] in used],
+                "remaining_family_ids_in_admission_order":[x[0] for x in rest],"pilot_credit_positions":credit[name],"remaining_target":left})
+            paid_seconds=int(n*cost*MARGIN/WORKER_RATE)
+            sums[name]={"credit":credit[name],"positions_needed":left,"families_remaining":len(rest),"remaining_candidate_turns":sum(x[3] for x in rest),
+                        "families_at_pilot_mean":n,"unused_families_at_mean":len(rest)-n,"expected_worker_hours":round(float(n*cost/WORKER_RATE/3600),4),
+                        "budgeted_worker_seconds_including_startup_and_teardown":paid_seconds,"maximum_function_seconds":paid_seconds-120-35,
+                        "budgeted_volume_bytes_including_in_progress_writes":int(n*peak*MARGIN),"price_index_sha256":digest(qpath)}
+    check(len(seen)==4800 and len(planned)==4600,"lost families")
+    remaining=sum(s["positions_needed"] for s in sums.values());total=sum(s["families_at_pilot_mean"] for s in sums.values())
+    check(remaining+tokens==10*TARGET,"miscounted credit")
+    c=total*cost;gib=total*b/GIB;peak_gib=total*peak/GIB
+    retention=gib*STORAGE;one_get=gib*EGRESS;cap_compute=c*MARGIN;cap_storage=peak_gib*STORAGE*MARGIN;cap_transfer=one_get*5*MARGIN
+    cap=ceil(cap_compute+cap_storage+cap_transfer)
+    sensitivity=[]
+    for s in sorted(credit):
+        if not credit[s]:continue
+        y=D(credit[s])/len(attempted[s]);ns=[ceil(D(row["positions_needed"])/y) for row in sums.values()];z=sum(ns)
+        sensitivity.append({"yield_source":s,"positions_per_family":float(y),"families_needed":z,
+            "expected_incremental_usd":dollars(z*(cost+b/GIB*(STORAGE+EGRESS))),
+            "supply_shortfall_families":sum(max(0,n-row["families_remaining"]) for n,row in zip(ns,sums.values(),strict=True))})
+    measured={"native_audit_status":audit["qualification"],"families_in_denominator":count,"complete_unique_replies":len(records),
+              "unique_positions":tokens,"budget_cutoffs_at_zero":22,"dependent_turns_unattempted":8,"cutoffs_by_domain":result["openings_cut_off_by_domain"],
+              "by_retained_reply_count":result["verified_replies_by_domain"],"by_token_count":result["verified_positions_by_domain"],
+              "target_replies_per_100":reserve["target_by_retained_reply_count_per_100"],"whole_pilot_compute_usd":str(compute),
+              "whole_pilot_posted_usd":finance["combined_published_pilot_usd"],"as_of_utc":finance["source_as_of_utc"],
+              "positions_per_attempted_family":str(mean),"compute_usd_per_attempted_family":str(cost),"compute_usd_per_million_positions":dollars(compute*1_000_000/tokens),
+              "positions_per_billed_four_h200_worker_second":m["observed_units"]["positions_per_equivalent_billed_four_H200_worker_second"],
+              "positions_per_full_verified_wall_second":m["worker_timing"]["positions_per_verified_wall_second"],
+              "logical_download_bytes":int(b*count),"sampled_peak_bytes":int(peak*count)}
+    estimate={"schema":"fixed-clock-first-10m-step-5-v1","status":"stop_for_separate_ten_worker_approval",
+              "operator_decision":{"question":"May I use the time-limited result to prepare the Step 5 estimate?","answer":"yes","scope":"estimate only",
+                                   "natural_completion_qualified":False,"production_capture_authorized":False,"production_training_authorized":False},
+              "proposed_scope":{"logical_shards":10,"max_new_gpu_calls":10,"automatic_provider_input_retries":0,
+                                "max_simultaneous_four_h200_workers":10,"total_h200_at_peak":40,"shard_target":TARGET,
+                                "inside_each_call":"Successive collection windows of no more than 80 minutes on the same warm worker. An acknowledged turn aborted at a recorded window cutoff earns zero. Do not retry it or its dependent turns. Preserve every complete prefix. Stop for reconciliation on an ambiguous submission.",
+                                "implementation_gate":"Before any paid dispatch, validate window rollover, cutoff accounting and per-shard stop limits on the approved estimator's inputs. These pricing indices are not execution grants.",
+                                "capture_stop":"Whole family near target, or sooner if time, spend, source or volume cap is reached",
+                                "trainer_stop_if_later_approved":10_000_000,"include_retries_of_22_cutoffs":False},
+              "measured":measured,"remaining_positions":remaining,"shards":sums,"remaining_families":len(planned),"estimated_families":total,
+              "expected":{"compute_usd":dollars(c),"retention_30d_usd":dollars(retention),"one_get_usd":dollars(one_get),
+                          "total_incremental_usd":dollars(c+retention+one_get),"additional_output_gib":round(float(gib),4),
+                          "total_output_gib_including_pilot":round(float(gib+b*count/GIB),4),"paid_four_h200_worker_hours":round(float(c/WORKER_RATE/3600),4),
+                          "longest_shard_hours_at_observed_rate":max(s["expected_worker_hours"] for s in sums.values()),
+                          "positions_at_rounded_family_counts":str(total*mean),"unrounded_per_position_compute_crosscheck_usd":dollars(remaining*compute/tokens)},
+              "rates":{"h200_usd_per_second":".001386","cpu_usd_per_physical_core_second":".0000131","memory_usd_per_gib_second":".00000222","physical_cpu_cores_per_worker":8,
+                       "ram_gib_per_worker":96,"four_h200_worker_usd_per_second":str(WORKER_RATE),"ten_busy_workers_usd_per_hour":str(10*WORKER_RATE*3600),
+                       "volume_usd_per_gib_month":str(STORAGE),"egress_usd_per_gib":str(EGRESS),"gib_bytes":GIB},
+              "proposed_hard_limits":{"margin_multiplier":str(MARGIN),"max_download_attempts":5,"compute_usd":str(cap_compute.quantize(D(".01"),rounding=ROUND_CEILING)),
+                   "retention_30d_usd":str(cap_storage.quantize(D(".01"),rounding=ROUND_CEILING)),
+                   "egress_usd":str(cap_transfer.quantize(D(".01"),rounding=ROUND_CEILING)),"new_volume_gib":round(float(peak_gib*MARGIN),4),
+                   "additional_usd_to_approve":cap,"latest_prior_cumulative_liabilities_usd":finance["cumulative_liabilities_usd"],
+                   "current_experiment_cap_usd":"148.59","proposed_cumulative_cap_usd_at_settlement":ceil(D(finance["cumulative_liabilities_usd"])+cap)},
+              "yield_sensitivity_not_confidence_bounds":sensitivity,"strict_audit_quote":m["step5_quote"],"dispatch_authorized":False,
+              "price_basis_sha256":{"pilot_result":digest(basis),"measurements":digest(post/"measurements.json"),"finance":digest(tail/"combined-finance.json"),
+                  "provider_rates_and_bill":digest(rate_source),"native_manifest_file":digest(post/"readback/combined-capture/native-capture.json"),
+                  "release":digest(batch/"release.json"),"admission_order":digest(order),"generator":digest(Path(__file__))}}
+    put(out/"estimate.json",estimate)
+    print(json.dumps({k:estimate[k] for k in ("status","remaining_positions","estimated_families","expected","proposed_hard_limits","dispatch_authorized")},indent=2))
+
+
+if __name__=="__main__":
+    run(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve())

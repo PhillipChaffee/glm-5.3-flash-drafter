@@ -1,0 +1,571 @@
+"""Offline controls only. Synthetic tail data never enters the paid records or a production quote."""
+
+import copy
+import json
+import os
+from decimal import Decimal as D
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import tail_metrics as m
+import tail_metrics_evidence as ev
+from tail_metrics_cohort import join_cohort, native_totals, reopen_capture
+
+
+@pytest.fixture(scope="module")
+def turns():
+    return {t.turn_id: t for s in m.SHARDS for t in m.load_queue(m.DEFAULT_QUEUES / (s + ".json")).turns}
+
+
+@pytest.fixture(scope="module")
+def fake_tail(turns, tmp_path_factory):
+    """Keep the real frozen membership; fabricate only labeled, isolated arithmetic inputs."""
+    path = tmp_path_factory.mktemp("FAKE-tail-metrics")
+    base = ev.read_baseline(m.RUNS)
+    old = copy.deepcopy(base["order"])
+    by = {r["turn_id"]: r for r in old}
+    accepted = {}
+    tail = []
+    for t in sorted(turns.values(), key=lambda x: (x.admission_order, x.user_ordinal)):
+        tid = t.turn_id
+        p = by[tid]
+        if p["state"] == "committed":
+            rec = base["records"][tid]
+            a = p["attempts"][0]
+            accepted[tid] = {
+                "origin": "v2",
+                "positions": rec["output_len"],
+                "prompt_len": rec["prompt_len"],
+                "bytes": (base["prior"] / "download/capture" / rec["file"]).stat().st_size,
+                "generator": a["invocation_id"],
+                "parent_markers": ["FAKE-parent"] * t.user_ordinal,
+                "continuity": "opening" if not t.user_ordinal else "fixture-compatible",
+            }
+        elif p["state"] in ("pending", "enqueued", "awaiting_ancestor"):
+            if t.user_ordinal and f"{t.family_id}:t{t.user_ordinal - 1}" not in accepted:
+                continue
+            shard = m.SHARDS[t.logical_shard]
+            inv = "FAKE-inv-" + shard
+            name = f"FAKE-{t.source_row}-{t.user_ordinal}"
+            n = 100
+            # An actually rejected current reply adds zero. Its children do not get attempted.
+            fail = t.admission_order in (20, 181)
+            state = "rejected" if fail else "committed"
+            a = {
+                "attempt": "attempt-0001",
+                "state": state,
+                "external_id": name,
+                "internal_id": "internal-" + name,
+                "invocation_id": inv,
+                "output_tokens": 32768 if fail else n,
+                "finish_reason": "length" if fail else "stop",
+            }
+            tail.append(
+                {
+                    **t.address(),
+                    "state": state,
+                    "shard": shard,
+                    "attempts": [a],
+                    "retained_positions": 0 if fail else n,
+                }
+            )
+            if not fail:
+                accepted[tid] = {
+                    "origin": "tail",
+                    "positions": n,
+                    "prompt_len": len(t.offline_opening_ids or [1] * 50),
+                    "bytes": 2000000,
+                    "generator": inv,
+                    "parent_markers": ["FAKE-parent"] * t.user_ordinal,
+                    "continuity": "opening" if not t.user_ordinal else "fixture-compatible",
+                }
+    (path / "FAKE-arithmetic-only.json").write_text(
+        json.dumps({"fixture_only": True, "source": "offline-fixture", "paid_authority": False})
+    )
+    return base, old, tail, accepted
+
+
+def joined(turns, control):
+    b, p, n, r = control
+    return join_cohort(turns, p, n, b["retry"], r, b["mark"]["turn_id"])
+
+
+def test_union_exact_credit_and_mix(turns, fake_tail):
+    src = joined(turns, fake_tail)
+    b, p, n, r = fake_tail
+    assert [len(src["attempted_family_ids"][s]) for s in m.SHARDS] == [100, 100]
+    assert len(src["order"]) == 246 and len(src["acknowledged_retries"]) == 32
+    assert src["counts"]["v2_acknowledged"] == 123
+    assert sum(a["positions"] for a in r.values() if a["origin"] == "v2") == 161064
+    assert (
+        len(
+            [
+                v
+                for v in src["order"]
+                if v["turn_id"] == b["mark"]["turn_id"]
+                and v["retained_positions"] == 1483
+                and not v["tail_attempts"]
+            ]
+        )
+        == 1
+    )
+    nat = native_totals(turns, r)
+    assert nat["short_inputs"] and nat["long_inputs"] and nat["compatible_successors"]
+    assert sum(v["actual_reply_percent"] for v in nat["by_domain"].values()) == pytest.approx(100)
+    assert sum(v["actual_token_percent"] for v in nat["by_domain"].values()) == pytest.approx(100)
+    assert m.cohort_failures(nat, src, True) == []
+    assert set(src["source_states"]) <= m.SETTLED
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "prior_repeat",
+        "extra_attempt",
+        "foreign_seed",
+        "duplicate_row",
+        "swapped_shard",
+        "retry_membership",
+        "missing_old",
+        "unknown_engine",
+        "duplicate_request",
+    ],
+)
+def test_reject_wrong_source_evidence(turns, fake_tail, damage):
+    b, p, n, r = fake_tail
+    n = copy.deepcopy(n)
+    r = copy.deepcopy(r)
+    retry = set(b["retry"])
+    if damage == "prior_repeat":
+        x = next(x for x in p if x["state"] == "committed")
+        n.append(copy.deepcopy(x))
+    elif damage == "extra_attempt":
+        n[0]["attempts"] *= 2
+    elif damage == "foreign_seed":
+        n[0]["generation_seed"] += 1
+    elif damage == "duplicate_row":
+        n.append(n[0])
+    elif damage == "swapped_shard":
+        n[0]["shard"] = "held-out"
+    elif damage == "retry_membership":
+        retry.pop()
+    elif damage == "missing_old":
+        del r[b["mark"]["turn_id"]]
+    elif damage == "unknown_engine":
+        n[0]["attempts"][0]["internal_id"] = ""
+    else:
+        first = n[0]["attempts"][0]
+        second = next(x["attempts"][0] for x in n[1:] if x["shard"] == n[0]["shard"])
+        second["internal_id"] = first["internal_id"]
+    with pytest.raises(ValueError):
+        join_cohort(turns, p, n, retry, r, b["mark"]["turn_id"])
+
+
+def test_unattempted_200th_and_absent_long_cannot_quote(turns, fake_tail):
+    b, p, n, r = fake_tail
+    opening = next(x for x in n if x["user_ordinal"] == 0 and x["turn_id"] not in b["retry"])
+    fam = turns[opening["turn_id"]].family_id
+    rows = [x for x in n if turns[x["turn_id"]].family_id != fam]
+    rec = {k: v for k, v in r.items() if turns[k].family_id != fam}
+    s = join_cohort(turns, p, rows, b["retry"], rec, b["mark"]["turn_id"])
+    assert s["counts"]["attempted_families"] == 199
+    nat = native_totals(turns, rec)
+    nat["long_inputs"] = []
+    f = m.cohort_failures(nat, s, False)
+    assert any("100+100" in x for x in f) and any(">2048" in x for x in f)
+
+
+def test_measured_external_clocks_and_no_invented_returns(fake_tail):
+    base, _, _, r = fake_tail
+    workers, apps, cpu = ev.prior_clocks(base)
+    saved = {k: v for k, v in r.items() if v["origin"] == "v2"}
+    timing = m.timing(
+        workers,
+        saved,
+        first_submit=base["obs"]["timing"]["submit_unix"] - 20000,
+        verified_end=D(base["obs"]["timing"]["verification_finished_unix_ns"]) / 10**9,
+        get_end=base["down"]["to_unix"],
+    )
+    assert set(timing["missing_function_ends"]) == {"v2/shard0-resume", "v2/shard1-collect"}
+    for s in timing["missing_function_ends"]:
+        w = timing["worker_timelines"][s]
+        assert w["function_seconds"] is w["collector_end_unix_ns"] is None
+        assert D(w["observed_activity_seconds_lower_bound"]) <= D(w["interval_seconds"])
+    assert timing["worker_timelines"]["v1/shard0-prove-recovery"]["retained_positions"] == 0
+    assert D(timing["summed_worker_intervals_seconds"]) > D(timing["union_worker_intervals_seconds"])
+    assert list(cpu["billing_rows"]) and all(int(a["tasks"]) == 0 for a in apps.values())
+
+
+def fake_projection_packet(turns, control):
+    b, _, _, rec = control
+    src = joined(turns, control)
+    src["source_order_sha256"] = "FAKE-joined-rows"
+    nat = native_totals(turns, rec)
+    workers, _, _ = ev.prior_clocks(b)
+    begin = D("1796380000.0")
+    for i, s in enumerate(m.SHARDS):
+        key = f"tail/tail-{s}"
+        workers[key] = {
+            "phase": "tail",
+            "slot": "tail-" + s,
+            "shard": s,
+            "call_id": "FAKE-call-" + s,
+            "input_id": "FAKE-input-" + s,
+            "invocation_id": "FAKE-inv-" + s,
+            "lease_id": "FAKE-lease-" + s,
+            "app_id": "FAKE-app",
+            "start_unix": str(begin + i),
+            "interval_end_unix": str(begin + 400 + i),
+            "interval_seconds": "400",
+            "function_end_unix": str(begin + 400 + i),
+            "function_seconds": "400",
+            "clock_basis": "returned_function",
+            "status": "complete",
+        }
+    times = m.timing(workers, rec, first_submit=1796329599, verified_end=begin + 600, get_end=begin + 550)
+    store = {
+        "all_downloaded_volume_bytes": 5000000000,
+        "sum_of_individual_volume_high_water_bytes_including_shared": 5100000000,
+        "shards": {s: {"sampled_peak_private_spool_bytes": 100000000} for s in m.SHARDS},
+    }
+    reserve = m.frozen_reserve(m.BATCH, src["attempted_family_ids"], m.DEFAULT_QUEUES)
+    bill = {
+        "settled": True,
+        "source": "offline-fixture",
+        "published_compute_usd": "51",
+        "paid_equivalent_worker_seconds": "8000",
+        "published_total_usd": "52.5",
+        "published_by_category_usd": {
+            "gpu": "49",
+            "cpu_ram": "2",
+            "egress": "1",
+            "storage": ".5",
+            "unclassified": "0",
+        },
+        "unposted_allowance_usd": "3",
+        "nominal_month_storage_usd": ".5",
+        "readback_and_peek_egress_ceiling_usd": "1.2",
+    }
+    return [
+        nat,
+        src,
+        bill,
+        store,
+        reserve,
+        times,
+        {"verified_once": True},
+        {
+            "v2": "fixture:v2",
+            "tail": "fixture:tail",
+            "combined_manifest": "fixture:seal",
+            "finance_sha256": "fixture:money",
+        },
+    ]
+
+
+def test_qualified_arithmetic_fixture_only(turns, fake_tail):
+    args = fake_projection_packet(turns, fake_tail)
+    result = m.combined_projection(*args)
+    p = args[0]["retained_positions"]
+    assert "OFFLINE FIXTURE" in result["decision"] and result["recommended_additional_hard_cap_usd_now"] == 0
+    assert result["ten_worker_authorized"] is result["dispatch_authorized"] is False
+    assert result["attempted_families"] == 200 and result["fresh_positions"] == p
+    assert result["requested_H200_if_separately_approved"] == 40
+    assert result["zero_yield_families"] == 200 - args[0]["accepted_families"]
+    assert result["on_pace_positions_after_200"] == pytest.approx(416666.6667)
+    assert (
+        len(result["shards"]) == 10
+        and sum(r["remaining_frozen_families"] for r in result["shards"].values()) == 4600
+    )
+    assert result["global_remaining_training_positions"] == 10000000 - p
+    assert D(result["published_compute_usd_per_million"]) == D(51) * 1000000 / p
+    assert result["conditional_review_cap_usd_for_frozen_work"] > 0
+    assert result["estimated_unsupplied_families_after_per_shard_ceiling"] > 0
+    assert "v2/shard1-collect" in result["pilot_throughput"]["missing_function_ends"]
+    args[2]["settled"] = False
+    with pytest.raises(ValueError, match="not qualified"):
+        m.combined_projection(*args)
+    args[2]["settled"] = True
+    args[-1]["v2"] = ev.CAPTURE
+    with pytest.raises(ValueError, match="segregated fixture"):
+        m.combined_projection(*args)
+
+
+def test_real_cli_refuses_synthetic_namespace(tmp_path, capsys):
+    f = tmp_path / "FAKE-paid-tail"
+    f.mkdir()
+    assert m.main(["--runs", str(f)]) == 3
+    r = json.loads(capsys.readouterr().out)
+    assert r["step5_quote"] is None and r["dispatch_authorized"] is False
+    assert "cannot be used for a paid decision" in r["error"]
+
+
+def test_clock_cannot_be_reused_across_manifests(tmp_path):
+    now = m.time.time_ns()
+    tick = m.time.monotonic_ns()
+    ids = {"v2_manifest": "fixture:v2", "combined_manifest": "fixture:combined"}
+    args = SimpleNamespace(clock_report=None, clock_report_sha256=None)
+    clock = m.verification_clock(ids, now, tick, {"to_unix": D(now) / 10**9 - 1}, args)
+    p = tmp_path / "FAKE-clock.json"
+    p.write_text(json.dumps({"independent_verification_clock": clock}))
+    args.clock_report = p
+    args.clock_report_sha256 = m.file_sha(p)
+    assert m.verification_clock(ids, now, tick, {"to_unix": D(now) / 10**9 - 1}, args) == clock
+    with pytest.raises(ValueError, match="unbound"):
+        m.verification_clock(
+            {**ids, "combined_manifest": "other"}, now, tick, {"to_unix": D(now) / 10**9 - 1}, args
+        )
+
+
+def test_read_actual_native_format_without_real_approval(turns):
+    root = (m.HERE.parent / "paid-candidate-tests/test_actual_frozen_200_mixed_n0/download").resolve(
+        strict=True
+    )
+    original = m.read(root / "native-capture.json")
+    origins = {r["record_id"]: ("fixture:segment", root, r) for r in original["records"]}
+    accepted, identity = reopen_capture(root, turns, origins)
+    assert (
+        len(accepted) == 6
+        and sum(r["positions"] for r in accepted.values()) == 48
+        and identity == original["manifest_sha256"]
+    )
+    origins.pop(next(iter(origins)))
+    with pytest.raises(ValueError, match="record set"):
+        reopen_capture(root, turns, origins)
+
+
+def test_producer_mock_merged_manifest_is_measurable_but_never_paid(turns, tmp_path):
+    name = os.environ.get("GLM_METRICS_MOCK_UNION")
+    if not name:
+        pytest.skip("Set GLM_METRICS_MOCK_UNION to the collector's two-mock-call test folder.")
+    case = Path(name).resolve(strict=True)
+    audit = case / "report"
+    plan = case / "inputs"
+    root = case / "isolated-test-tail/capture"
+    auth = m.read(plan / "authority.json")
+    with pytest.raises(ValueError, match="fixture authority"):
+        m.paid_authority(auth)
+    base = m.read_baseline(m.RUNS)
+    qs = [m.load_queue(m.DEFAULT_QUEUES / (s + ".json")) for s in m.SHARDS]
+    summary = m.read(audit / "report.json")
+    accepted, mf, src, runs = m.independent_union(
+        base, qs, turns, plan, audit, audit / "combined-capture", root, auth["capture_id"], summary
+    )
+    nat = m.native_totals(turns, accepted)
+    assert (nat["retained_replies"], nat["retained_positions"]) == (93, 161080)
+    assert len(runs) == 2 and len(src["acknowledged_retries"]) == 32
+    assert [len(src["attempted_family_ids"][s]) for s in m.SHARDS] == [100, 100]
+    assert {turns[tid].source_row for tid in nat["long_inputs"]} == {722314, 1116274}
+    assert len(nat["compatible_successors"]) == 2
+    (tmp_path / "FAKE-combined-native-proof.json").write_text(
+        json.dumps(
+            {
+                "fixture_only": True,
+                "dispatch_authorized": False,
+                "paid_eligibility": False,
+                "step5_quote": None,
+                "mixed_manifest_sha256": mf,
+                "real_V2_positions": 161064,
+                "synthetic_tail_positions": 16,
+                "retained_replies": 93,
+                "observed_retries": 32,
+                "attempted_families": 200,
+            },
+            indent=2,
+        )
+    )
+
+
+@pytest.fixture
+def fake_clocks(tmp_path):
+    t = tmp_path / "FAKE-stopped-tail"
+    t.mkdir()
+
+    def put(rel, obj):
+        f = t / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(obj))
+        return f
+
+    uid = "fixture:tail"
+    aid = "ap-FAKE-tail"
+    vid = "vo-FAKE-tail"
+    plan = "fake-plan"
+    ah = "fake-auth"
+    put("staging.json", {"code_sha256": "fixture:code"})
+    put("control/volume.json", {"id": vid, "capture_id": uid})
+    tt = {"run_id": ev.TAIL_RUN, "from_unix": 1050, "volume_id": vid, "capture_id": uid}
+    apps = {
+        aid: {
+            "state": "stopped",
+            "tasks": 0,
+            "app_id": aid,
+            "created_at": "1970-01-01T00:16:30+00:00",
+            "stopped_at": "1970-01-01T00:17:15+00:00",
+        }
+    }
+    auth = {"capture_id": uid, "issued_unix": 990, "expires_unix": 2000}
+    invs = {}
+    outcomes = {}
+    for i, slot in enumerate(ev.TAIL_SLOTS):
+        shard = m.SHARDS[i]
+        inv = f"fixture:inv:{i}"
+        base = {
+            "capture_id": uid,
+            "app_id": aid,
+            "slot": slot,
+            "call_id": "fc-FAKE-" + str(i),
+            "run_id": ev.TAIL_RUN,
+            "authority_sha256": ah,
+            "plan_sha256": plan,
+            "lease_id": slot,
+            "code_sha256": "fixture:code",
+            "source_volume_id": "vo-SjvlCK2sctxD5aVhfKUOCd",
+            "output_volume_id": vid,
+            "queue_sha256": ev.FROZEN[str(i)],
+        }
+        put(
+            f"control/{slot}/{slot}.call.json",
+            {**base, "issued": 999, "expires": 2000, "target_weights_id": "vo-Ui9FEDKtK5wwSZi6rhqj5V"},
+        )
+        common = {**base, "input_id": "in-FAKE-" + str(i), "started": 1000}
+        put(f"download/leases/{slot}/started.json", {**common, "previous_capture_id": ev.CAPTURE})
+        end = {
+            "invocation_id": inv,
+            "durable_end": True,
+            "capture_id": uid,
+            "source_capture_id": ev.CAPTURE,
+            "handoff_sha256": plan,
+            "shard": shard,
+            "status": "complete",
+            "start_time_ns": 1001 * 10**9,
+            "end_time_ns": 1032 * 10**9,
+        }
+        invs[inv] = end
+        put(f"download/capture/{shard}/invocations/{inv}/end.json", end)
+        receipt = {**common, "finished": 1034, "result": end}
+        put(f"download/leases/{slot}/returned.json", receipt)
+        p = put(f"control/{slot}/{slot}.result.json", receipt)
+        outcomes[slot] = {
+            "call_id": base["call_id"],
+            "app_id": aid,
+            "successful": True,
+            "disposition": "returned",
+            "receipt_sha256": m.file_sha(p),
+        }
+    put("control/stopped.json", {"outcomes": outcomes})
+    return t, tt, invs, plan, auth, ah, apps
+
+
+def test_tail_worker_returns_must_match_host_and_download(fake_clocks):
+    t, tt, invs, plan, auth, ah, apps = fake_clocks
+    clocks = ev.tail_clock(t, tt, invs, plan, auth, ah, apps)
+    assert len(clocks) == 2 and {v["function_seconds"] for v in clocks.values()} == {"34"}
+    with pytest.raises(ValueError, match="foreign detached"):
+        ev.tail_clock(t, tt, invs, plan, auth, "foreign", apps)
+    (t / "control/tail-shard-00/tail-shard-00.result.json").write_text('{"fixture":true}')
+    with pytest.raises(ValueError, match="host closeout"):
+        ev.tail_clock(t, tt, invs, plan, auth, ah, apps)
+
+
+def test_finance_counts_each_scope_hour_and_resource_once():
+    from tail_metrics_financial_join import checked_categories
+
+    groups = {"v1": {"first"}, "cpu": {"probe"}, "v2": {"prior", "v"}, "tail": {"extra", "t"}}
+    rows = [
+        {
+            "object_id": name,
+            "interval_start": "2026-12-04T00:00:00+00:00",
+            "environment": "main",
+            "resource": res,
+            "cost": str(cost),
+        }
+        for name, res, cost in (
+            ("first", "H200", 1),
+            ("probe", "CPU", 2),
+            ("prior", "Memory", 3),
+            ("v", "Volume", 4),
+            ("extra", "H200", 5),
+            ("t", "Network Egress", 6),
+        )
+    ]
+    saved = {k: [r.copy() for r in rows if r["object_id"] in ids] for k, ids in groups.items()}
+    cats = {k: dict.fromkeys(("gpu", "cpu_ram", "storage", "egress", "unclassified"), "0") for k in groups}
+    cats["v1"]["gpu"] = "1"
+    cats["cpu"]["cpu_ram"] = "2"
+    cats["v2"].update(cpu_ram="3", storage="4")
+    cats["tail"].update(gpu="5", egress="6")
+    got = checked_categories(rows, saved, cats, groups, {"v", "t"})
+    assert got == {"gpu": 6, "cpu_ram": 5, "storage": 4, "egress": 6, "unclassified": 0}
+    with pytest.raises(ValueError, match="duplicate hourly"):
+        checked_categories(rows + [rows[0]], saved, cats, groups, {"v", "t"})
+    with pytest.raises(ValueError, match="bucket mismatch"):
+        checked_categories(rows[:-1], saved, cats, groups, {"v", "t"})
+    with pytest.raises(ValueError, match="overlap"):
+        checked_categories(rows, saved, cats, {**groups, "tail": groups["v2"]}, {"v", "t"})
+
+
+def test_pending_tail_clocks_keep_one_returned_worker_and_mark_the_other_missing(fake_clocks):
+    t, tt, runs, plan, auth, ah, apps = fake_clocks
+    s0, s1 = ev.TAIL_SLOTS
+    (t / f"download/leases/{s1}/returned.json").unlink()
+    pending = []
+    clocks = ev.tail_clock(t, tt, runs, plan, auth, ah, apps, partial_reasons=pending)
+    assert set(clocks) == {"tail/" + s0} and any(s1 in x for x in pending)
+
+
+def test_attempt_and_paid_clock_must_overlap():
+    rows = {
+        "order": [
+            {
+                "shard": "shard-00",
+                "v2_attempts": [],
+                "tail_attempts": [
+                    {
+                        "invocation_id": "fake",
+                        "intent_time_ns": 101 * 10**9,
+                        "enqueue_time_ns": 102 * 10**9,
+                        "final_time_ns": 111 * 10**9,
+                    }
+                ],
+            }
+        ]
+    }
+    workers = {
+        "fake": {
+            "invocation_id": "fake",
+            "shard": "shard-00",
+            "phase": "tail",
+            "start_unix": "100",
+            "interval_end_unix": "105",
+        }
+    }
+    with pytest.raises(ValueError, match="outside its paid phase"):
+        m.verify_attempt_clocks(rows, workers)
+
+
+def test_actual_operator_scope_required_even_for_real_uuid():
+    auth = {
+        "approved_by": "operator",
+        "approval_ref": "different",
+        "reservation_id": "known",
+        "reserved_usd": "69",
+        "ten_worker_authorized": False,
+    }
+    with pytest.raises(ValueError, match="separately approved"):
+        m.paid_authority(auth)
+
+
+def test_partial_union_audit_cannot_be_promoted_by_financial_totals():
+    partial = {
+        "qualification": "partial",
+        "issues": ["Financial reconciliation is missing or unsettled"],
+        "financial": None,
+    }
+    assert m.independent_audit_failures(partial)
+    assert m.independent_audit_failures({**partial, "financial": {"settled": True}})
+    assert not m.independent_audit_failures(
+        {"qualification": "qualified", "issues": [], "financial": {"settled": True}}
+    )

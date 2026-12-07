@@ -1,0 +1,121 @@
+{
+  "decode_vs_replay_by_decoder": {
+    "42": {
+      "max_relative_l2": 0.11360591650009155,
+      "mean_cos": 0.9970095157623291,
+      "min_cos": 0.9935559630393982
+    },
+    "43": {
+      "max_relative_l2": 0.11256635189056396,
+      "mean_cos": 0.9968334436416626,
+      "min_cos": 0.9936568140983582
+    },
+    "44": {
+      "max_relative_l2": 0.12122808396816254,
+      "mean_cos": 0.9961585998535156,
+      "min_cos": 0.9926398992538452
+    }
+  },
+  "feature_shape": [
+    70,
+    3,
+    4096
+  ],
+  "gate_scope": "Capture of native vLLM activations; original cross-engine/replay limits separately reported",
+  "generated_tokens": 16,
+  "hf_reference_by_decoder": {
+    "42": {
+      "max_relative_l2": 0.7989282608032227,
+      "mean_cos": 0.8887242078781128,
+      "min_cos": 0.6398771405220032
+    },
+    "43": {
+      "max_relative_l2": 0.8053388595581055,
+      "mean_cos": 0.8848746418952942,
+      "min_cos": 0.6305176019668579
+    },
+    "44": {
+      "max_relative_l2": 0.8981539011001587,
+      "mean_cos": 0.8984957337379456,
+      "min_cos": 0.6849368214607239
+    }
+  },
+  "historical_and_replay_gate_passed": false,
+  "matched_all_input_token_ids": true,
+  "mean_logp_error_by_row_offset": {
+    "-1": 17.241411209106445,
+    "0": 0.0014635429251939058,
+    "1": 23.5772705078125
+  },
+  "native_reference": {
+    "captured_positions_checked": 70,
+    "per_layer_bitwise_equal": {
+      "42": true,
+      "43": true,
+      "44": true
+    },
+    "workers": [
+      {
+        "phase_rows": {
+          "decode": 30,
+          "prefill": 55
+        },
+        "rank": 0,
+        "raw_auxiliary_boundaries": [
+          43,
+          44,
+          45
+        ],
+        "request": "0-a83a662c",
+        "target_norm_verified": true
+      },
+      {
+        "phase_rows": {
+          "decode": 30,
+          "prefill": 55
+        },
+        "rank": 1,
+        "raw_auxiliary_boundaries": [
+          43,
+          44,
+          45
+        ],
+        "request": "0-a83a662c",
+        "target_norm_verified": true
+      },
+      {
+        "phase_rows": {
+          "decode": 30,
+          "prefill": 55
+        },
+        "rank": 2,
+        "raw_auxiliary_boundaries": [
+          43,
+          44,
+          45
+        ],
+        "request": "0-a83a662c",
+        "target_norm_verified": true
+      },
+      {
+        "phase_rows": {
+          "decode": 30,
+          "prefill": 55
+        },
+        "rank": 3,
+        "raw_auxiliary_boundaries": [
+          43,
+          44,
+          45
+        ],
+        "request": "0-a83a662c",
+        "target_norm_verified": true
+      }
+    ]
+  },
+  "passed": true,
+  "prompt_tokens": 55,
+  "teacher_chosen_logp_max_error": 0.007582336664199829,
+  "teacher_top1_match": 16,
+  "training_labels_including_last": 16
+}

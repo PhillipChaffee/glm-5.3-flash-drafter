@@ -1,0 +1,48 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import modal
+from gpu.modal_workers.common import (
+    EXPERIMENT_MOUNT_PATH,
+    build_modal_image,
+    get_experiment_volume,
+)
+
+app = modal.App("glm53-prep-stage4-buckets")
+image = build_modal_image()
+exp_vol = get_experiment_volume()
+
+
+@app.function(image=image, cpu=2, memory=4096, timeout=120, volumes={EXPERIMENT_MOUNT_PATH: exp_vol})
+def prep_buckets() -> dict[str, int]:
+    src = Path(EXPERIMENT_MOUNT_PATH) / "prompts" / "openperfectblend.jsonl"
+    rows = [json.loads(line) for line in src.read_text(encoding="utf-8").splitlines() if line.strip()]
+    code = [r for r in rows if r.get("domain") == "code"]
+    chat = [r for r in rows if r.get("domain") in {"chat", "stem", "math"}]
+    long_ctx = [r for r in rows if len(r["prompt_token_ids"]) >= 4096]
+    # If fewer than 32 native >=4K prompts exist in the pilot slice, extend top longest prompts to 4K+ deterministically
+    if len(long_ctx) < 32:
+        by_len = sorted(rows, key=lambda r: len(r["prompt_token_ids"]), reverse=True)
+        for r in by_len:
+            if len(long_ctx) >= 32:
+                break
+            ids = list(r["prompt_token_ids"])
+            while len(ids) < 4096:
+                ids.extend(ids[: min(len(ids), 4096 - len(ids))])
+            long_ctx.append({**r, "prompt_token_ids": ids[:4096]})
+    out_dir = Path(EXPERIMENT_MOUNT_PATH) / "prompts"
+    counts: dict[str, int] = {}
+    for name, items in (("code", code), ("chat", chat), ("long_context_4k_48k", long_ctx)):
+        p = out_dir / f"{name}.jsonl"
+        p.write_text("\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8")
+        counts[name] = len(items)
+    exp_vol.commit()
+    return counts
+
+
+@app.local_entrypoint()
+def main() -> None:
+    print(json.dumps(prep_buckets.remote(), indent=2))

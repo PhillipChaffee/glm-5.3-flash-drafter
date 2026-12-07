@@ -1,0 +1,582 @@
+"""Offline integration of the actual frozen collector, host evidence join and ledger accounting."""
+
+import importlib.util
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+from pathlib import Path
+from threading import Barrier
+from uuid import uuid4
+
+import pytest
+import torch
+from glm_flash_drafter.budget import BudgetLedger
+from gpu.modal_workers import calibration_capture, calibration_readback
+from gpu.modal_workers.calibration_history import Renderer
+from gpu.modal_workers.calibration_queue import load_queue
+
+import pilot_observations as observations
+import pilot_settlement as settlement
+from audit_pilot_native import RECIPE, SHARDS, audit
+from pilot_limits import STAGES, priced_pilot
+from pilot_receipts import BINDING
+from pilot_settlement import CAP, CATEGORIES, EXPERIMENT, FROZEN, HOLD, RUN, digest, publish, read
+
+HERE = Path(__file__).resolve().parent
+REPO = Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+COLLECTOR = Path(calibration_capture.__file__).resolve().parents[2]
+FIXTURES = HERE.parent / "collector-69640"
+QUEUES = (FIXTURES / "queues").resolve()
+ARCHIVED = next(p for p in (FIXTURES / "rolling-stable/test_actual_frozen_200_mixed_n0",
+                            FIXTURES / "rolling-proof/test_actual_frozen_200_mixed_n0",
+                            FIXTURES / "final-proof/test_actual_frozen_200_mixed_n0")
+                if (p / "report/report.json").is_file() and read(p / "report/report.json")["capture_recipe_sha256"] == RECIPE)
+BATCH = REPO / "artifacts/datasets/open-perfectblend/batch-001"
+CONTROL_RECORD = REPO / "artifacts/runs/glm53-batch001-calibration"
+LEDGER_ORIGINAL = Path(os.environ.get("PILOT_TEST_LEDGER", REPO / "artifacts/runs/glm53-arm-a-combined-capture/budget.json"))
+FIRST, LEFT, RIGHT = observations.FIRST, observations.LEFT, observations.RIGHT
+
+
+def no_connect(*args, **kwargs):
+    raise AssertionError("network access is forbidden in this test")
+
+
+@pytest.fixture(autouse=True)
+def deny_network(monkeypatch):
+    monkeypatch.setattr(socket.socket, "connect", no_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", no_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", no_connect)
+    monkeypatch.setattr(socket, "create_connection", no_connect)
+
+
+def frozen_engine():
+    path = COLLECTOR / "tests/test_calibration_capture.py"
+    spec = importlib.util.spec_from_file_location("_fixed200_local_fixture", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.Engine
+
+
+def write(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    publish(path, payload)
+
+
+def target_binding():
+    recipe = observations.capture_recipe()
+    return {"weights_id": "vo-independent-mock-weight-volume", "target_revision": recipe["target_revision"],
+            "weights_evidence_sha256": recipe["weight_evidence_sha256"], "assets": recipe["assets"]}
+
+
+def stopped(app, phase):
+    return {"app_id": app, "description": RUN + "-" + phase, "state": "stopped", "tasks": "0",
+            "stopped_at": datetime.now(UTC).isoformat()}
+
+
+def sample_marker(root, call, returned):
+    """Sample the actual pre-resume bytes without consulting the later reader or the host gate."""
+    one, = (root / "capture/shard-00/turns").glob("*/attempt-*/accepted.json")
+    body = read(one)
+    inv = returned["result"]["invocation_id"]
+    folder = root / "capture/shard-00"
+    paths = [one, *(one.parent / n for n in ("intent.json", "enqueued.json", "final.json")),
+             folder / "owner.json", *(folder / "invocations" / inv / n for n in ("start.json", "end.json"))]
+    tensor = one.with_name("connector.safetensors")
+    return {"marker_path": one.relative_to(root).as_posix(), "marker_sha256": digest(one),
+            "marker": body, "capture_id": call["capture_id"], "call": call["call"],
+            "lease_id": call["lease_id"], "invocation_id": inv, "turn_id": body["turn_id"],
+            "tensor_path": tensor.relative_to(root).as_posix(), "tensor_sha256": body["file_sha256"],
+            "tensor_bytes": tensor.stat().st_size, "sibling_sha256": {p.relative_to(root).as_posix(): digest(p) for p in paths},
+            "preresume_transfer_bytes": sum(p.stat().st_size for p in paths)}
+
+
+def cli(args, cwd, success=True):
+    # sitecustomize also blocks DNS and socket connects in the independent reader process.
+    guard = cwd / "offline-only-python"
+    guard.mkdir(exist_ok=True)
+    script = guard / "sitecustomize.py"
+    if not script.exists():
+        script.write_text("import socket\n"
+                          "def deny(*a,**kw): raise RuntimeError('offline test: attempted network access')\n"
+                          "socket.socket.connect=socket.socket.connect_ex=socket.getaddrinfo=socket.create_connection=deny\n")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(guard), str(COLLECTOR), str(FIXTURES / "deps"), str(HERE))),
+           "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+           "OMP_NUM_THREADS": "1", "TOKENIZERS_PARALLELISM": "false"}
+    run = subprocess.run([sys.executable, "-B", *map(str, args)], cwd=cwd, env=env,
+                         capture_output=True, text=True, timeout=100)
+    assert (run.returncode == 0) is success, (run.stdout[-3000:], run.stderr[-6000:])
+    return run
+
+
+class PilotFixture:
+    """Only the file-backed provider and synthetic generation differ from the real local collector."""
+
+    def __init__(self, base):
+        self.base = base
+        self.record = base / "record"
+        self.ctl = self.record / "control"
+        self.remote = base / "mock-provider-volume"
+        self.ledger = base / "ledger-copy.json"
+        self.provider = base / "mock-provider.json"
+        self.volume_id = "vo-" + uuid4().hex
+        self.capture_id = str(uuid4())
+        self.apps = {phase: "ap-" + uuid4().hex for phase in ("interrupt", "collect")}
+        self.state = {}
+        self.code = "a" * 64
+        self.record.mkdir()
+        if LEDGER_ORIGINAL.is_file():
+            shutil.copyfile(LEDGER_ORIGINAL, self.ledger)
+        if (not self.ledger.is_file() or read(self.ledger)["reservations"]
+                or read(self.ledger).get("fixed_200_accounting")):
+            # A simultaneous or later real pilot must not be a test prerequisite.
+            historical = base / "mock-prepilot-ledger.json"
+            BudgetLedger(historical, experiment_id=EXPERIMENT, initial_cap_usd=148.59)
+            shutil.copyfile(historical, self.ledger)
+        ledger = BudgetLedger(self.ledger, experiment_id=EXPERIMENT)
+        assert RUN not in read(self.ledger)["reservations"]
+        ledger.reserve_run(RUN, "stage_4", float(priced_pilot().get("reservation_usd", CAP)), experiment_id=EXPERIMENT)
+        write(self.record / "staging.json", {"code_sha256": self.code, "native_recipe_sha256": RECIPE, "queues": FROZEN,
+              "stage_release_sha256": observations.capture_recipe()["release_sha256"], "commit": "8e864acad8e7eb01ef4a21f50eadd7dc2051c868"})
+        write(self.record / "independent-dry-review.json", {"passed": True, "code_sha256": self.code})
+        for n in ("operator-pilot-budget.json", "independent-queue-identity.json"):
+            shutil.copyfile(CONTROL_RECORD / n, self.record / n)
+        write(self.record / "pilot-authorization.json", {
+            "run_id": RUN, "full_wave_authorized": False, "limits": priced_pilot(), "code_sha256": self.code,
+            "queues": FROZEN, "review_sha256": digest(self.record / "independent-dry-review.json"),
+            "operator_budget_sha256": digest(self.record / "operator-pilot-budget.json"), "ledger_sha256": digest(self.ledger)})
+        write(self.ctl / "submit.intent.json", {"run_id": RUN, "no_wave": True, "utc_unix": time.time()})
+        identity = self.remote / "capture/calibration-run.json"
+        write(identity, {"capture_id": self.capture_id})
+        write(self.ctl / "volume.json", {"id": self.volume_id, "capture_id": self.capture_id, "identity_sha256": digest(identity)})
+
+    def phase(self, name, slots):
+        folder = self.ctl / name
+        write(folder / "phase.intent.json", {"approved_run": RUN, "code_sha256": self.code, "volume_id": self.volume_id,
+                                             "slots": slots})
+        write(folder / "app.json", {"app": self.apps[name], "volume_id": self.volume_id, "utc_unix": time.time()})
+
+    def call(self, slot, barrier=None):
+        phase = "interrupt" if slot == FIRST else "collect"
+        folder = self.ctl / phase
+        i = STAGES[slot][0]
+        ticket = {"slot": slot, "run_id": RUN, "volume_id": self.volume_id, "capture_id": self.capture_id,
+                  "queue_sha256": FROZEN[str(i)], "code_sha256": self.code, "lease_id": str(uuid4()),
+                  "app_id": self.apps[phase], "created": time.time(), **target_binding()}
+        call = {"app": ticket["app_id"], "call": "fc-" + uuid4().hex, **ticket}
+        bind = {k: ticket[k] for k in BINDING}
+        bind.update(call_id=call["call"], input_id="in-" + uuid4().hex)
+        write(folder / (slot + ".intent.json"), ticket)
+        write(folder / (slot + ".call.json"), call)
+        start = time.time()
+        lease = self.remote / "leases" / slot
+        write(lease / "started.json", {**bind, "utc_unix": start, "requested_gpus": 4})
+        if barrier:
+            barrier.wait(timeout=15)
+        result = calibration_capture.run_calibration_shard(
+            queue_path=str(QUEUES / (SHARDS[i] + ".json")), output_root=str(self.remote / "capture"),
+            weights_path="unused-offline", assets_path=str(calibration_readback.REFERENCE_ASSETS),
+            commit=lambda: None, deadline=time.monotonic() + 120, interrupt_after=1 if slot == FIRST else None)
+        returned = {**bind, "started": start, "finished": time.time(), "result": result,
+                    "peak_committed_shard_bytes": result["observed_peak_shard_bytes"]}
+        write(lease / "returned.json", returned)
+        write(folder / (slot + ".result.json"), returned)
+        return call, returned
+
+    def run(self, monkeypatch):
+        torch.set_num_threads(1)
+        engine_cls = frozen_engine()
+        turns = [load_queue(QUEUES / (s + ".json")) for s in SHARDS]
+        retain_rows = {turns[0].turns[0].source_row, 1183515, turns[1].families[98][0].source_row,
+                       max(turns[0].turns, key=lambda t: len(t.offline_opening_ids or [])).source_row}
+
+        @contextmanager
+        def engine(weights, assets):
+            folder = self.base / ("private-spool-" + uuid4().hex)
+            folder.mkdir()
+            e = engine_cls(folder, Renderer(assets))
+            e.retain_rows = retain_rows
+            yield e
+
+        monkeypatch.setattr(calibration_capture, "open_engine", engine)
+        self.phase("interrupt", [FIRST])
+        call, returned = self.call(FIRST)
+        self.state[self.apps["interrupt"]] = stopped(self.apps["interrupt"], "interrupt")
+        write(self.ctl / "interrupt/closed.json", {"app": self.apps["interrupt"], "calls_returned": [FIRST], "utc_unix": time.time()})
+        write(self.ctl / "marker-read.intent.json", {"lease_id": call["lease_id"], "cap_bytes": 4 * 2**20})
+        marker = sample_marker(self.remote, call, returned)
+        write(self.ctl / "before-resume-list.json", {**marker, "stopped": self.state.copy()})
+        self.phase("collect", [LEFT, RIGHT])
+        gate = Barrier(2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(self.call, slot, gate) for slot in (LEFT, RIGHT)]
+            for job in jobs:
+                job.result()
+        self.state[self.apps["collect"]] = stopped(self.apps["collect"], "collect")
+        write(self.ctl / "collect/closed.json", {"app": self.apps["collect"], "calls_returned": sorted((LEFT, RIGHT)),
+                                                 "utc_unix": time.time()})
+        write(self.ctl / "terminal-decision.json", {"kind": "workers_returned", "utc_unix": time.time(),
+                                                    "slots": sorted((LEFT, RIGHT)), "ten_worker_calls": 0})
+        self.get()
+        self.export()
+        return self
+
+    def get(self):
+        write(self.ctl / "readback.intent.json", {"volume_id": self.volume_id, "utc_unix": time.time(),
+             "capture_id": self.capture_id, "authorization_sha256": digest(self.record / "pilot-authorization.json"),
+             "stopped_apps": self.state, "get_limit_gib": 32})
+        start = time.time()
+        dst = self.record / "download"
+        shutil.copytree(self.remote, dst)
+        objects = {p.relative_to(dst).as_posix(): {"bytes": p.stat().st_size, "sha256": digest(p)}
+                   for p in dst.rglob("*") if p.is_file()}
+        write(self.record / "volume-readback.json", {"run": RUN, "queues": FROZEN, "volume_id": self.volume_id,
+             "capture_id": self.capture_id, "from_unix": start, "to_unix": time.time(),
+             "bytes": sum(x["bytes"] for x in objects.values()), "objects": objects})
+
+    def export(self):
+        now = datetime.now(UTC)
+        begin = (now - timedelta(days=1)).replace(minute=0, second=0, microsecond=0)
+        interval = now.replace(tzinfo=None, minute=0, second=0, microsecond=0).isoformat()
+        rows = []
+        for name, obj in [*self.apps.items(), ("volume", self.volume_id), ("other", "ap-unrelated")]:
+            values = ({"CPU": ".10", "Memory": ".20", "H200": "1.00", "Network Egress": ".01"}
+                      if name != "volume" else {"Volume": ".02", "Network Egress": ".03"})
+            for resource, cost in values.items():
+                rows.append({"object_id": obj, "description": RUN + "-" + name, "environment": "main",
+                             "interval_start": interval, "resource": resource, "cost": cost})
+        write(self.provider, {"source": "offline-fixture", "run_id": RUN, "volume_id": self.volume_id,
+             "capture_id": self.capture_id, "period_start_utc": begin.isoformat(),
+             "period_end_utc": (begin + timedelta(days=2)).isoformat(), "as_of_utc": now.isoformat(),
+             "apps": list(self.state.values()), "billing_rows": rows})
+
+    def reader(self):
+        return cli(["-m", "gpu.modal_workers.calibration_readback", QUEUES, self.record / "download/capture",
+                    self.record / "reader-report"], self.base)
+
+    def observe(self, *, ok=True, alternate=False):
+        path = HERE / ("pilot_projection.py" if alternate else "pilot_observations.py")
+        run = cli([path, self.record, QUEUES, "--ledger", self.ledger, "--batch", BATCH], self.base, ok)
+        assert run.returncode == (0 if ok else 2), (run.stdout, run.stderr)
+        return run
+
+
+@pytest.fixture(scope="module")
+def paid(tmp_path_factory):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(socket.socket, "connect", no_connect)
+        patch.setattr(socket, "getaddrinfo", no_connect)
+        case = PilotFixture(tmp_path_factory.mktemp("paid")).run(patch)
+        case.reader()
+        yield case
+    assert case.ledger.resolve() != LEDGER_ORIGINAL.resolve()
+
+
+def private_copy(paid, tmp_path):
+    result = object.__new__(PilotFixture)
+    result.__dict__ = dict(paid.__dict__)
+    result.base = tmp_path
+    result.record, result.ledger, result.provider = tmp_path / "record", tmp_path / "ledger-copy.json", tmp_path / "mock-provider.json"
+    result.ctl = result.record / "control"
+    shutil.copytree(paid.record, result.record)
+    shutil.copyfile(paid.ledger, result.ledger)
+    shutil.copyfile(paid.provider, result.provider)
+    return result
+
+
+def test_archived_native_fixture_and_199(paid):
+    native = audit(QUEUES, ARCHIVED / "download", CONTROL_RECORD / "independent-queue-identity.json")
+    assert (native["retained_replies"], native["retained_positions"], native["retained_tensor_bytes"]) == (6, 48, 129165304)
+    assert native["prompt_length_minmax"][1] == 4317
+    assert len(native["compatible_successors"]) == 2
+    partial = read(ARCHIVED / "read-199/report.json")
+    assert partial["counts"]["attempted_families"] == 199 and partial["status"] == "incomplete"
+
+
+def test_cli_end_to_end_and_late_billing(paid, tmp_path):
+    case = private_copy(paid, tmp_path)
+    cmd = [HERE / "pilot_settlement.py", case.record, case.provider, "--ledger", case.ledger]
+    initial_total = D(str(read(case.ledger)["spent_usd"]))
+    cli([HERE / "pilot_observations.py", case.record, QUEUES, "--capture-only"], case.base)
+    cli(cmd, case.base)
+    case.observe()
+    quote = read(case.record / "step-5-projection.json")
+    verified = read(case.record / "verified-observations.json")
+    assert verified["status"] == "qualified" and quote["source"] == "offline-fixture"
+    assert verified["timing"]["collector_pair_overlap_seconds"] is not None
+    assert D(verified["timing"]["collector_pair_overlap_seconds"]) > 0
+    assert len(verified["source_accounting"]["accepted_turn_invocations"]) == 6
+    assert (quote["attempted_families"], quote["fresh_positions"], quote["zero_yield_families"]) == (200, 48, 196)
+    assert quote["expected_positions_all_4800_before_stops"] == 1152
+    assert quote["recommended_additional_hard_cap_usd_now"] == 0
+    assert quote["smaller_100_family_frozen_tranche_if_separately_approved"]["future_whole_families"] == 100
+    assert quote["global_remaining_training_positions"] == 9999952
+    assert [quote["shards"][s]["remaining_to_individual_1m"] for s in SHARDS] == [999960, 999992]
+    assert [quote["shards"][s]["remaining_frozen_families"] for s in SHARDS] == [380, 380]
+    assert [quote["per_domain"][d]["actual_token_percent"] for d in ("code", "math", "stem", "chat")] == [50, 0, 50, 0]
+    assert quote["all_reader_counts"]["length_cutoffs"] == 196 and verified["recovery"]["post_resume_engine_enqueues"] == 0
+    assert D(quote["published_compute_usd_per_million"]) == D("2.60") * 1_000_000 / 48
+    bill = settlement.verify_settlement(case.record, case.ledger)
+    assert {k: D(v) for k, v in bill["published_by_category_usd"].items()} == {
+        "gpu": 2, "cpu_ram": D(".60"), "storage": D(".02"), "egress": D(".05"), "unclassified": 0}
+    assert D(bill["published_total_usd"]) == D("2.67")
+    assert all(r["object_id"] != "ap-unrelated" for r in bill["provider_rows"])
+    assert abs(D(str(read(case.ledger)["spent_usd"])) - initial_total - D("2.67")) < D("1e-12")
+    clock = digest(case.record / "native-audit-clock.json")
+    ledger_sha = digest(case.ledger)
+    cli(cmd, case.base)
+    assert digest(case.ledger) == ledger_sha, "duplicate billing observation changed the ledger"
+    late = read(case.provider)
+    for r in late["billing_rows"]:
+        if r["object_id"] == case.apps["collect"] and r["resource"] == "H200":
+            r["cost"] = "3.00"
+        if r["object_id"] == case.volume_id and r["resource"] == "Network Egress":
+            r["cost"] = ".08"
+    late["as_of_utc"] = datetime.now(UTC).isoformat()
+    write(case.provider, late)
+    cli(cmd, case.base)
+    revised = settlement.verify_settlement(case.record, case.ledger)
+    assert not (case.record / "step-5-projection.json").exists(), "late charge left the old quote current"
+    assert D(revised["published_total_usd"]) == D("4.72") and len(revised["bookings"]) == 2
+    assert D(bill["unposted_allowance_usd"]) - D(revised["unposted_allowance_usd"]) == D("2.05")
+    assert D(revised["unposted_allowance_usd"]) == D(revised["original_reservation_usd"]) - D("4.72") - D(revised["nominal_month_storage_usd"])
+    joined_ledger = read(case.ledger)
+    last = joined_ledger["completed_runs"][-1]
+    assert [D(last[k + "_usd"]) for k in CATEGORIES] == [2, 0, 0, D(".05"), 0]
+    assert set(joined_ledger["reservations"]) == {HOLD}
+    assert BudgetLedger(case.ledger, experiment_id=EXPERIMENT).summary().remaining_usd >= 0
+    sha = digest(case.ledger)
+    cli(cmd, case.base)
+    assert digest(case.ledger) == sha
+    case.observe(alternate=True)
+    assert digest(case.record / "native-audit-clock.json") == clock
+    assert read(case.record / "step-5-projection.json")["billing_sha256"] != quote["billing_sha256"]
+
+
+def test_timeout_and_lost_lease_ack_keep_billed_money_and_allowances(paid, tmp_path):
+    case = private_copy(paid, tmp_path)
+    terminal = read(case.ctl / "terminal-decision.json")
+    write(case.ctl / "terminal-decision.json", {**terminal, "kind": "deliberately_stopped_partial"})
+    dpath = case.record / "volume-readback.json"
+    down = read(dpath)
+    field = "leases/" + RIGHT + "/returned.json"
+    down["bytes"] -= down["objects"].pop(field)["bytes"]
+    (case.record / "download" / field).unlink()
+    (case.ctl / "collect" / (RIGHT + ".result.json")).unlink()
+    write(dpath, down)
+    bill = settlement.settle(case.record, case.provider, case.ledger)
+    assert not bill["settled"] and D(bill["published_total_usd"]) == D("2.67")
+    assert any("runtime uncertain" in reason for reason in bill["pending"]) and len(bill["leases"]) == 3
+    assert bill["leases"][RIGHT]["started"]["input_id"] and bill["leases"][RIGHT]["returned"] is None
+    assert read(case.ledger)["reservations"][HOLD] and not (case.record / "pilot-billing-settled.json").exists()
+    (case.ctl / "collect" / (RIGHT + ".call.json")).unlink()
+    new = settlement.settle(case.record, case.provider, case.ledger)
+    assert not new["settled"] and new["leases"][RIGHT]["call_id"] is None
+    assert any("unresolved submit intent" in p for p in new["pending"])
+    assert D(new["published_total_usd"]) == D("2.67") and len(new["bookings"]) == 1
+    case.observe(ok=False)
+    assert not (case.record / "step-5-projection.json").exists()
+    assert read(case.record / "partial-observations.json")["status"] == "measured_ineligible"
+
+
+def test_observed_clock_rejects_verification_before_download(paid, tmp_path):
+    case = private_copy(paid, tmp_path)
+    observations.observe(case.record, QUEUES, capture_only=True)
+    path = case.record / "native-audit-clock.json"
+    saved = read(path)
+    write(path, {**saved, "from_unix_ns": 1, "to_unix_ns": 2, "monotonic_duration_ns": 1})
+    with pytest.raises(ValueError, match="precedes download"):
+        observations.observe(case.record, QUEUES, capture_only=True)
+
+
+def test_changed_immutable_billing_fields_reject_projection(paid, tmp_path):
+    case = private_copy(paid, tmp_path)
+    settlement.settle(case.record, case.provider, case.ledger)
+    p = case.record / "pilot-billing-latest.json"
+    write(p, {**read(p), "published_compute_usd": ".01"})
+    with pytest.raises((ValueError, FileNotFoundError), match="unaliased file|immutable"):
+        settlement.verify_settlement(case.record, case.ledger)
+
+
+def test_mixing_downloaded_uuid_and_a_different_paid_run_is_rejected(paid, tmp_path):
+    case = private_copy(paid, tmp_path)
+    cap = case.record / "download/capture"
+    shutil.rmtree(cap)
+    shutil.copytree(ARCHIVED / "download-199", cap)
+    # Authentic archived UUID, immutable connector bytes and reader; the other host is deliberately foreign.
+    archived = read(cap / "calibration-run.json")["capture_id"]
+    assert archived != case.capture_id
+    with pytest.raises(ValueError, match="unjournaled|digest, set, or transfer"):
+        observations.observe(case.record, QUEUES, ledger=case.ledger, batch=BATCH)
+    assert not (case.record / "step-5-projection.json").exists()
+
+
+@pytest.mark.parametrize(("snapshot", "count", "inv_count"), [("download-199", 199, 3), ("download", 200, 4)])
+def test_authentic_199_and_unapproved_fourth_invocation_block_quotes(tmp_path, snapshot, count, inv_count):
+    case = PilotFixture(tmp_path)
+    source = ARCHIVED / snapshot
+    shutil.rmtree(case.remote / "capture")
+    shutil.copytree(source, case.remote / "capture", ignore=shutil.ignore_patterns("native-capture.json"))
+    case.capture_id = read(source / "calibration-run.json")["capture_id"]
+    write(case.ctl / "volume.json", {"id": case.volume_id, "capture_id": case.capture_id,
+                                    "identity_sha256": digest(source / "calibration-run.json")})
+    runs = sorted((read(p) for p in source.glob("shard-*/invocations/*/end.json")), key=lambda r: r["start_time_ns"])
+    assert len(runs) == inv_count
+    write(case.ctl / "submit.intent.json", {"run_id": RUN, "no_wave": True, "utc_unix": runs[0]["start_time_ns"]/1e9 - 10})
+    case.phase("interrupt", [FIRST])
+    case.phase("collect", [LEFT, RIGHT])
+    for slot, result in zip((FIRST, LEFT, RIGHT), runs):
+        phase = "interrupt" if slot == FIRST else "collect"
+        ticket = {"slot": slot, "run_id": RUN, "volume_id": case.volume_id, "capture_id": case.capture_id,
+                  "queue_sha256": FROZEN[str(STAGES[slot][0])], "code_sha256": case.code, "lease_id": str(uuid4()),
+                  "app_id": case.apps[phase], "created": result["start_time_ns"]/1e9 - 2, **target_binding()}
+        call = {"app": ticket["app_id"], "call": "fc-" + uuid4().hex, **ticket}
+        folder = case.ctl / phase
+        write(folder / (slot + ".intent.json"), ticket)
+        write(folder / (slot + ".call.json"), call)
+        bind = {k: ticket[k] for k in BINDING}
+        bind.update(call_id=call["call"], input_id="in-" + uuid4().hex)
+        begin = result["start_time_ns"]/1e9 - .001
+        lease = case.remote / "leases" / slot
+        write(lease / "started.json", {**bind, "utc_unix": begin, "requested_gpus": 4})
+        ret = {**bind, "started": begin, "finished": result["end_time_ns"]/1e9 + .001, "result": result,
+               "peak_committed_shard_bytes": result["observed_peak_shard_bytes"]}
+        write(lease / "returned.json", ret)
+        write(folder / (slot + ".result.json"), ret)
+    for phase, app in case.apps.items():
+        case.state[app] = stopped(app, phase)
+    write(case.ctl / "terminal-decision.json", {"kind": "workers_returned", "utc_unix": time.time(), "ten_worker_calls": 0})
+    case.get()
+    case.reader()
+    case.export()
+    bill = settlement.settle(case.record, case.provider, case.ledger)
+    assert D(bill["published_total_usd"]) == D("2.67")
+    case.observe(ok=False)
+    partial = read(case.record / "partial-observations.json")
+    assert partial["source_accounting"]["counts"]["attempted_families"] == count
+    assert "unapproved interruption pattern" in str(partial["eligibility_failures"])
+    reason = "100 + 100" if count == 199 else "extra collector invocation"
+    assert reason in str(partial["eligibility_failures"])
+    assert not (case.record / "verified-observations.json").exists() and not (case.record / "step-5-projection.json").exists()
+
+
+def test_zero_yield_returned_failure_bills_compute_without_a_manifest(tmp_path):
+    case = PilotFixture(tmp_path)
+    case.phase("interrupt", [FIRST])
+    app = case.apps["interrupt"]
+    ticket = {"slot": FIRST, "run_id": RUN, "volume_id": case.volume_id, "capture_id": case.capture_id,
+              "queue_sha256": FROZEN["0"], "code_sha256": case.code, "lease_id": str(uuid4()),
+              "app_id": app, "created": time.time()}
+    folder = case.ctl / "interrupt"
+    call = {"app": app, "call": "fc-" + uuid4().hex, **ticket}
+    write(folder / (FIRST + ".intent.json"), ticket)
+    write(folder / (FIRST + ".call.json"), call)
+    bind = {k: ticket[k] for k in BINDING}
+    bind.update(call_id=call["call"], input_id="in-" + uuid4().hex)
+    start = time.time()
+    write(case.remote / "leases" / FIRST / "started.json", {**bind, "utc_unix": start, "requested_gpus": 4})
+    ret = {**bind, "started": start, "finished": time.time(), "error_type": "TimeoutError", "error": "mock failure"}
+    write(case.remote / "leases" / FIRST / "returned.json", ret)
+    write(folder / (FIRST + ".result.json"), ret)
+    case.state[app] = stopped(app, "interrupt")
+    write(case.ctl / "terminal-decision.json", {"kind": "deliberately_stopped_partial", "utc_unix": time.time(), "ten_worker_calls": 0})
+    case.get()
+    case.reader()
+    case.export()
+    export = read(case.provider)
+    export["billing_rows"] = [r for r in export["billing_rows"] if r["object_id"] != case.apps["collect"]]
+    write(case.provider, export)
+    bill = settlement.settle(case.record, case.provider, case.ledger)
+    assert bill["settled"] and D(bill["published_compute_usd"]) == D("1.30")
+    case.observe(ok=False)
+    partial = read(case.record / "partial-observations.json")
+    assert partial["independent_native"]["retained_positions"] == 0
+    assert partial["source_accounting"]["counts"]["attempted_families"] == 0
+    assert not (case.record / "download/capture/native-capture.json").exists()
+    assert not (case.record / "step-5-projection.json").exists()
+
+
+def test_modified_metadata_and_unbound_native_manifest_are_rejected(paid, tmp_path):
+    case = private_copy(paid, tmp_path)
+    other = case.record / "download/capture/unlisted.json"
+    write(other, {})
+    with pytest.raises(ValueError, match="unjournaled"):
+        observations.transfer(case.record)
+    other.unlink()
+    path = case.record / "reader-report/source-order.json"
+    order = read(path)
+    order.reverse()
+    write(path, order)
+    with pytest.raises(ValueError, match="replay differs"):
+        observations.capture_audit(case.record, QUEUES)
+    assert not (case.record / "step-5-projection.json").exists()
+
+
+def test_pre_resume_evidence_and_second_charge_must_match(paid, tmp_path):
+    case = private_copy(paid, tmp_path)
+    native, src, report, _, down, sub, term = observations.capture_audit(case.record, QUEUES)
+    issues = []
+    workers, overlap = observations.worker_evidence(case.record, down, sub, term, report, src, native, issues)
+    assert not issues and overlap > 0
+    proof = observations.recovered_marker(case.record, workers, down, native, src)
+    tid = proof["turn_id"]
+    src["enqueued_turns_by_invocation"][workers[LEFT]["invocation_id"]].append(tid)
+    with pytest.raises(ValueError, match="re-enqueued"):
+        observations.recovered_marker(case.record, workers, down, native, src)
+    path = case.ctl / "before-resume-list.json"
+    marker = read(path)
+    write(path, {**marker, "marker_path": marker["marker_path"].replace("attempt-0001", "attempt-0002")})
+    with pytest.raises(ValueError, match="original sampled"):
+        observations.recovered_marker(case.record, workers, down, native, src)
+
+
+def test_regressive_rows_missing_gpu_and_unknown_resources(paid, tmp_path):
+    case = private_copy(paid, tmp_path)
+    export = read(case.provider)
+    export["billing_rows"] = [r for r in export["billing_rows"] if not
+                              (r["object_id"] == case.apps["collect"] and r["resource"] == "H200")]
+    row = export["billing_rows"][0]
+    extra = {**row, "resource": "new resource", "cost": ".07"}
+    export["billing_rows"].append(extra)
+    write(case.provider, export)
+    bill = settlement.settle(case.record, case.provider, case.ledger)
+    assert not bill["settled"] and D(bill["published_by_category_usd"]["unclassified"]) == D(".07")
+    assert any("incomplete published compute" in s for s in bill["pending"])
+    sha = digest(case.ledger)
+    extra["cost"] = ".06"
+    write(case.provider, export)
+    with pytest.raises(ValueError, match="reduced a prior bucket"):
+        settlement.settle(case.record, case.provider, case.ledger)
+    assert digest(case.ledger) == sha
+    export["billing_rows"].append(dict(row))
+    write(case.provider, export)
+    with pytest.raises(ValueError, match="duplicate provider billing bucket"):
+        settlement.settle(case.record, case.provider, case.ledger)
+    assert digest(case.ledger) == sha
+
+
+def test_atomic_receipt_recovery_after_ledger_commit(paid, tmp_path, monkeypatch):
+    case = private_copy(paid, tmp_path)
+    real_publish = settlement.publish
+
+    def crash(path, *args, **kwargs):
+        if path.name == "pilot-billing-latest.json":
+            raise OSError("simulated power loss")
+        return real_publish(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(settlement, "publish", crash)
+        with pytest.raises(OSError, match="simulated power loss"):
+            settlement.settle(case.record, case.provider, case.ledger)
+    assert len([r for r in read(case.ledger)["completed_runs"] if r["run_id"] == RUN]) == 1
+    sha = digest(case.ledger)
+    settlement.settle(case.record, case.provider, case.ledger)
+    assert digest(case.ledger) == sha
+    assert settlement.verify_settlement(case.record, case.ledger)["settled"]

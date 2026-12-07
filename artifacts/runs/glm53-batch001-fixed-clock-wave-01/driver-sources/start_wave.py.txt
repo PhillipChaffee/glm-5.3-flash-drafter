@@ -1,0 +1,24 @@
+"""Fresh verified budget, one-shot submission, no training or alternate allocation path."""
+import subprocess
+import json
+import os
+from pathlib import Path
+import wave_paths as w
+from wave_provider import export
+from wave_launch import submit
+
+
+def start():
+    w.check(not w.CONTROL.exists(),"existing launch intent; reattach instead of submitting")
+    statement=export()
+    env={**os.environ,"PYTHONSAFEPATH":"1","PYTHONDONTWRITEBYTECODE":"1","PYTHONPATH":os.pathsep.join(map(str,(w.HERE,w.REPO,w.HERE.parent)))}
+    def funding(mode):
+        return json.loads(subprocess.check_output([str(w.CPU_PY),"-B",str(w.HERE/"wave_funding.py"),mode,str(statement)],cwd=w.REPO,env=env))
+    cap=funding("plan")
+    w.check(cap["reservation_applied"] is False and cap["remaining_gpu_slots"]>=40,"failed preflight")
+    w.publish(w.WAVE/"prelaunch-finance.json",cap)
+    funding("reserve")
+    submit()
+
+
+if __name__=="__main__":start()

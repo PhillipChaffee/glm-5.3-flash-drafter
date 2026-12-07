@@ -1,0 +1,63 @@
+"""Render the unmodified reply history for the held turn, offline and without dispatch."""
+import re
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+root = Path(__file__).resolve().parent
+driver = root / "live-driver"
+sys.path.insert(0, str(driver))
+import cap_contract as c
+import cap_history as h
+
+rb = driver / "control/readback"
+out = c.REPO / "artifacts/runs/glm53-arm-a-native-trainer-qualification/retry-02"
+get = c.json_file(rb/"volume-get.json")
+marker, = get["committed_markers"]
+assert get["result_status"] == "followup_held" and get["run_id"] == c.RUN
+assert c.digest(rb/marker["raw_file"]) == marker["raw_sha256"]
+raw = c.json_file(rb/marker["raw_file"])
+render = h.Renderer(driver/"assets")
+stage = c.frozen_stage()
+reviewed = c.json_file(out/"followup-review.json")
+assert reviewed["raw_file_sha256"] == marker["raw_sha256"]
+original = h.fortran_program_witness
+
+def reviewed_program(content):
+    h.must(c.sha(content.encode()) == reviewed["visible_answer_sha256"], "review is for this reply only")
+    chunks = list(re.finditer(r"(?ms)^```([^\n]*)\n(.*?)^```[ \t]*$", content))
+    h.must([block.group(1) for block in chunks] == ["fortran", ""], "unexpected fence layout")
+    sample = chunks[1]
+    h.must(content[:sample.start()].rstrip().endswith("## Sample output"), "missing sample-output heading")
+    lines = sample.group(2).strip().splitlines()
+    h.must(lines[0] == "Sorted random numbers in [0, 100]:" and re.fullmatch(r"-+", lines[1]),
+           "unexpected output header")
+    h.must(all(re.fullmatch(r"\s*(?:\d+:\s*\d+\.\d+|\.{3})\s*", line) for line in lines[2:]),
+           "sample output contains more than numbered values or an ellipsis")
+    witness = original(content[:sample.start()] + content[sample.end():])
+    h.must(witness == reviewed["recheck_without_example_output_for_witness_only"]["witness"], "program review differs")
+    return {**witness, "example_output_ignored_by_witness_only": True}
+
+try:
+    render.successor(stage, raw)
+except h.Hold as exc:
+    assert str(exc) == "no single Fortran program to extend"
+else:
+    raise AssertionError("original paid driver no longer reproduces the hold")
+with patch.object(h, "fortran_program_witness", reviewed_program):
+    prompt, witness = render.successor(stage, raw)
+ids = raw["generated_ids"]
+split = ids.index(154842)
+visible = render.strict_text(ids[split+1:-1])
+decoded = render.decode(prompt)
+assert visible.strip() in decoded and stage["turns"][1]["user_content"] in decoded
+assert "## Sample output" in decoded and "98.7441" in decoded and len(prompt) <= c.MAX_PROMPT
+receipt = {"scope": "offline input for this single reviewed successor; no generation or training admission",
+           "turn_id": stage["turns"][1]["turn_id"], "source_row": stage["source_row"],
+           "predecessor_raw_sha256": marker["raw_sha256"], "predecessor_tensor_sha256": marker["sha256"],
+           "generation_seed": stage["turns"][1]["generation_seed"], "prompt_len": len(prompt),
+           "reserved_output_tokens": c.MAX_OUT, "engine_context_limit": c.CONTEXT,
+           "full_sample_output_preserved_in_prompt": True, "witness": witness, "submitted": False}
+c.put_json(out/"held-followup-input.json", {**receipt, "prompt_token_ids": prompt})
+c.put_json(out/"held-followup-receipt.json", receipt)
+print("Prepared but did not dispatch:",len(prompt),"prompt IDs, preserved the entire generated history and sample output.")

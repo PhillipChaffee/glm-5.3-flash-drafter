@@ -1,0 +1,28 @@
+"""Fund the operator-approved replacement from the v1 envelope. Default: read-only price check."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pilot_budget_rollover import V1_ROOT, V2_ROOT
+from pilot_replacement_transaction import HERE, transaction
+from pilot_settlement import require
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    for key in ("v1_record","v2_record","live_ledger","v1_fresh_provider_export","cpu_billing_receipt"):
+        parser.add_argument(key,type=Path)
+    parser.add_argument("--apply",action="store_true",help="commit under the parent ledger lock and emit the handoff")
+    args=parser.parse_args()
+    v1,v2=args.v1_record.resolve(strict=True),args.v2_record.resolve(strict=True)
+    require(v1.name==V1_ROOT and v2.name==V2_ROOT and v1.parent==v2.parent,"mismatched v1/v2 namespaces")
+    result=transaction("fund-v2",v2,args.live_ledger,HERE/"replacement",args.v1_fresh_provider_export,
+                       apply=args.apply,cpu_receipt=args.cpu_billing_receipt)
+    print(json.dumps({**result,"applied":args.apply,"handoff":str(v2/"funding-handoff.json") if args.apply else None},indent=2))
+
+
+if __name__=="__main__":
+    main()

@@ -1,0 +1,60 @@
+"""Drive the paid wrapper into the real collector with fixture model outputs, real files and real release queues."""
+from contextlib import nullcontext,ExitStack
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+import uuid
+
+HERE=Path(__file__).resolve().parent
+SOURCE=Path(sys.argv[1]).resolve()
+sys.path[:0]=[str(HERE),str(SOURCE),str(HERE/"live-driver")]
+sys.path.append("/tmp/opencode-scratch/combined-regen-capture/selection-research-16278/reserve-001/render/.uv-cache/archive-v0/iT4va-RwY9GZmlQN/lib/python3.13/site-packages")
+from gpu.modal_workers import calibration_capture as collector
+from gpu.modal_workers.calibration_history import Renderer
+from gpu.modal_workers.calibration_contract import capture_recipe,canonical,sha
+import cap_contract as c
+import pilot_remote as remote
+from pilot_recovery_gate import accepted_checkpoint
+from pilot_limits import STAGES,STARTUP_SECONDS
+import torch
+torch.set_num_threads(2)
+tests=importlib.util.spec_from_file_location("host_fixture_engine",SOURCE/"tests/test_calibration_capture.py")
+module=importlib.util.module_from_spec(tests);sys.modules[tests.name]=module;tests.loader.exec_module(module)
+with tempfile.TemporaryDirectory(dir=HERE) as tmp,ExitStack() as scoped:
+    root=Path(tmp).resolve();capture=root/"capture";capture.mkdir();ident=str(uuid.uuid4());(capture/"calibration-run.json").write_text(json.dumps({"capture_id":ident}))
+    assets=root/"assets";shutil.copytree(HERE/"live-driver/assets",assets);shutil.copyfile(HERE/"evidence/target-weight-metadata.json",assets/"target-weight-metadata.json")
+    spool=root/"private";spool.mkdir();queues=HERE/"host-test-queues";queue=queues/"shard-00.json"
+    volume=NS(object_id="vol-local",hydrate=lambda:None,reload=lambda:None,commit=lambda:None)
+    volume.listdir=lambda directory,recursive:[NS(path=str(p.relative_to(root)),size=p.stat().st_size,type=NS(name="FILE")) for p in (root/directory).rglob("*") if p.is_file()]
+    volume.read_file=lambda name:iter([(root/name).read_bytes()])
+    modal=NS(Volume=NS(from_name=lambda *_,**kw:volume),current_function_call_id=lambda:"fc-local",current_input_id=lambda:"in-local")
+    for key,value in (("ROOT",root),("CAPTURE",capture),("QUEUES",queues),("ASSETS",assets),("WEIGHTS",root/"weights")):
+        scoped.enter_context(patch.object(remote,key,value))
+    scoped.enter_context(patch.dict(sys.modules,{"modal":modal}))
+    engine=module.Engine(spool,Renderer(assets));scoped.enter_context(patch.object(collector,"open_engine",lambda *args:nullcontext(engine)))
+    stage="shard0-prove-recovery";start=time.time();ticket={"slot":stage,"created":start,"expires":start+STARTUP_SECONDS+STAGES[stage][1],
+            "queue_sha256":remote.digest(queue),"assets":c.ASSETS,"weights_evidence_sha256":c.WEIGHT_EVIDENCE,"weights_id":c.WEIGHTS_ID,
+            "target_revision":c.MODEL_REV,"volume_name":"local","volume_id":volume.object_id,"run_id":"local","code_sha256":"fixture",
+            "lease_id":str(uuid.uuid4()),"capture_id":ident,"app_id":"ap-local"}
+    out=remote.allocation(ticket)
+    assert "result" in out,out
+    assert out["result"]["status"]=="interrupted" and out["result"]["accepted_this_invocation"]==1 and out["input_id"]=="in-local",out
+    proof=accepted_checkpoint(volume,json.loads(queue.read_bytes()),ticket["queue_sha256"],{**ticket,"call":"fc-local"},out,sha(canonical(capture_recipe())))
+    assert proof["capture_id"]==ident and proof["invocation_id"]==out["result"]["invocation_id"]
+    assert (root/"leases"/stage/"returned.json").is_file() and not (capture/"leases").exists()
+    if len(sys.argv)>2:
+        dest=Path(sys.argv[2]).resolve()
+        dest.mkdir(exist_ok=False)
+        shutil.copytree(capture,dest/"capture")
+        shutil.copytree(root/"leases",dest/"leases")
+        (dest/"wrapper-output.json").write_text(json.dumps(out,indent=2,sort_keys=True)+"\n")
+    print(json.dumps({"scope":"actual host wrapper and actual collector with fake GPU/Modal only","status":out["result"]["status"],
+                      "accepted":out["result"]["accepted_this_invocation"],"verified_prefix":proof["turn_id"],"original_tensor_sha256":proof["tensor_sha256"],
+                      "observed_peak_shard_bytes":out["peak_committed_shard_bytes"],"user_files_staged_without_heldouts":True,"paid_calls":0}))

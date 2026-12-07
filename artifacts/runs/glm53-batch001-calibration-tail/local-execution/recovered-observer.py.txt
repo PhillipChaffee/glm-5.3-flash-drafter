@@ -1,0 +1,87 @@
+"""Finish the original bounded readback with all Modal RPCs on the client-owned event loop."""
+import argparse
+import asyncio
+from datetime import UTC,datetime
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+from modal._utils.async_utils import synchronize_api
+from modal.client import _Client
+from modal.types import InputStatus
+from modal_proto import api_pb2
+import tail_host as h
+import tail_get
+import tail_watch
+import after_tail
+import export_tail_charges
+import past_app
+
+
+@synchronize_api
+async def on_client_loop(awaitable):
+    client=await _Client.from_env()
+    h.check(client._cancellation_context_event_loop is asyncio.get_running_loop(),"observer is not on the provider client's owning loop")
+    return await awaitable
+
+
+class ProviderLoop:
+    run=staticmethod(on_client_loop)
+    gather=staticmethod(asyncio.gather)
+
+
+async def prove_terminal(app,calls):
+    state=await asyncio.wait_for(tail_watch.lifecycle(app["app_id"]),15)
+    h.check(state["provider_state"]=="APP_STATE_STOPPED" and state["running_tasks"]==0,"paid App has not stopped")
+    client=await _Client.from_env()
+    rows={}
+    for slot,ticket in calls.items():
+        directory=h.CTL/slot
+        result_path=directory/(slot+".result.json");result=h.read(result_path);outcome=h.read(directory/"outcome.json")
+        graph=await asyncio.wait_for(client.stub.FunctionGetCallGraph(api_pb2.FunctionGetCallGraphRequest(function_call_id=ticket["call_id"])),15)
+        events=[x for x in graph.inputs if x.function_call_id==ticket["call_id"] and x.input_id==result["input_id"].split(":")[0]]
+        h.check(len(events)==1 and InputStatus(events[0].status).name=="SUCCESS" and outcome["receipt_sha256"]==h.digest(result_path) and
+                ticket["call_id"]==outcome["call_id"]==result["call_id"] and outcome["disposition"]=="returned" and outcome["successful"] is True,
+                "must recover only from provider-confirmed returned inputs")
+        rows[slot]={"call_id":ticket["call_id"],"input_id":events[0].input_id,"provider":"SUCCESS","collector":result["result"]["status"],
+                    "result_sha256":outcome["receipt_sha256"]}
+    return state,rows
+
+
+def yield_stalled_observer(pid):
+    app,calls=tail_watch.named_inputs()
+    h.check(set(calls)==set(h.SLOTS),"missing one original paid call")
+    state,rows=on_client_loop(prove_terminal(app,calls))
+    expected=f"{h.SDK} -B {h.HERE}/after_tail.py finish"
+    actual=subprocess.check_output(["ps","-p",str(pid),"-o","command="],text=True).strip()
+    h.check(actual.replace("/private/tmp/","/tmp/")==expected.replace("/private/tmp/","/tmp/"),"unrelated process; leave it alone")
+    h.check(not (h.CTL/"get.intent.json").exists() and not (h.OUTPUT/"download").exists() and
+            not (h.CTL/"provider-stop.json").exists(),"readback already started; do not replace it")
+    holders=subprocess.check_output(["lsof","-t",str(h.OUTPUT/".tail-transition.lock")],text=True).split()
+    h.check(holders==[str(pid)],"unexpected owner of the original observer lock")
+    h.put(h.OUTPUT/"local-execution/readback-recovery.json",{"provider":state,"original_inputs":rows,"previous_observer_pid":pid,
+          "get_started_before_recovery":False,"new_gpu_calls":0,"observer_source_sha256":h.digest(Path(__file__).resolve()),
+          "verified_at":datetime.now(UTC).isoformat()})
+    os.kill(pid,signal.SIGTERM)
+    print("Released only the old local observer; both provider inputs had already returned. No volume bytes had been requested.",flush=True)
+
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument("step",choices=("replace","finish","measure"))
+    p.add_argument("--old-pid",type=int);a=p.parse_args()
+    # The same SDK owns sync Volume.list/hydrate and each asynchronous status or block read.
+    for module in (tail_get,tail_watch,past_app):module.asyncio=ProviderLoop
+    if a.step=="replace":
+        h.check(a.old_pid is not None,"missing original local PID")
+        yield_stalled_observer(a.old_pid)
+    elif a.step=="finish":
+        tail_watch.observe()
+        h.check(tail_get.get(),"late provider input graph; keep the saved transfer")
+        after_tail.measure()
+    else:
+        after_tail.measure()
+
+
+if __name__=="__main__":main()

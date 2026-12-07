@@ -1,0 +1,32 @@
+"""Bind the reviewed replacement package to the existing aggregate budget transfer. Never raises a cap."""
+from decimal import Decimal as D
+from datetime import UTC,datetime
+import fcntl
+import json
+from pathlib import Path
+from pilot_controller import RECORD, REPO, LEDGER, RUN, CTL, QUEUES, code_identity, digest, read, write_once, check, authorized
+from pilot_limits import priced_pilot
+
+def publish():
+    lock=(LEDGER.parent/".qualification-budget.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    path=RECORD/"pilot-authorization.json";check(not CTL.exists(),"previous v2 input/unknown delivery; do not resubmit")
+    stage=read(RECORD/"staging.json");reviews=read(RECORD/"independent-dry-review.json");limits=priced_pilot()
+    check(reviews["passed"] and reviews["code_sha256"]==stage["code_sha256"]==code_identity() and stage["limits"]==limits,"replacement is not the reviewed build")
+    cpu=read(RECORD/"read-only-target-probe/mounted-target.json");check(cpu["verified_target"] and cpu["weight_shards_verified"]==62 and cpu["source_commit"]==stage["commit"],"mount precheck failed")
+    check(all(stage["queues"][str(i)]==digest(QUEUES/f"shard-{i:02d}.json") for i in (0,1)),"frozen replacement queue changed")
+    op=read(RECORD/"replacement-scope.json");check(op["ten_worker_approval"] is False and op["maximum_total_gpu_calls_all_attempts"]==4,"extra paid scope not allowed")
+    ledger=read(LEDGER);reservation=ledger["reservations"][RUN]
+    check(D(str(reservation["estimated_usd"]))==D(limits["reservation_usd"])<=D("106.30") and D(str(ledger["cap_usd"]))==D("148.59"),"wrong actual reservation")
+    handoff=RECORD/"funding-handoff.json";check(handoff.is_file(),"parent funding handoff not applied")
+    note={"run_id":RUN,"scope":"200 training families; shards 0 and 1 only","full_wave_authorized":False,
+          "operator_budget_sha256":digest(RECORD/"operator-pilot-budget.json"),"replacement_scope_sha256":digest(RECORD/"replacement-scope.json"),
+          "code_sha256":stage["code_sha256"],"review_sha256":digest(RECORD/"independent-dry-review.json"),
+          "ledger_sha256":digest(LEDGER),"funding_receipt_sha256":digest(handoff),"cpu_mount_sha256":digest(RECORD/"read-only-target-probe/mounted-target.json"),
+          "queues":stage["queues"],"limits":limits,"retention_days":30,"retention_owner":"project experiment owner",
+          "instruction":"Explicitly authorized replacement after a zero-attempt pre-model failure; aggregate pilot cap remains $108."}
+    if path.exists():
+        existing=read(path);check(all(existing.get(k)==v for k,v in note.items()),"existing authorization differs")
+    else:
+        note["issued_utc"]=datetime.now(UTC).isoformat();write_once(path,note)
+    authorized();print("Replacement authorized on verified mounted target. No GPU call from this command.")
+if __name__=="__main__":publish()

@@ -1,0 +1,193 @@
+"""Two-worker pilot controller. A verified checkout and an explicit pilot reservation are prerequisites."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import datetime as dt
+from decimal import Decimal as D
+import hashlib
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+from pilot_limits import STAGES, STARTUP_SECONDS, TAIL_SECONDS, SHARD_VOLUME_GIB, priced_pilot
+
+HERE=Path(__file__).resolve().parent
+REPO=Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+RECORD=REPO/"artifacts/runs/glm53-batch001-calibration"
+CODE=HERE/"pilot-code"
+QUEUES=HERE/"pilot-queues"
+SOURCES=HERE/"live-driver"
+sys.path.insert(0,str(SOURCES))
+import cap_contract as spec
+from cap_launch import alarm
+RUN="batch001-first200-native-calibration-v1"
+VOLUME="glm53-batch001-first200-native-calibration-v1"
+LEDGER=spec.HIST/"budget.json"
+CTL=RECORD/"control"
+LIB=Path("/Users/phillipchaffee/.local/share/uv/tools/modal/bin/python")
+CLI="/Users/phillipchaffee/.local/bin/modal"
+
+def check(ok,reason):
+    if not ok:
+        raise ValueError(reason)
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+def write_once(path,obj):
+    if path.exists():raise FileExistsError(path)
+    tmp=path.with_suffix(path.suffix+".staging")
+    with tmp.open("x") as f:
+        json.dump(obj,f,sort_keys=True,allow_nan=False);f.flush();os.fsync(f.fileno())
+    os.link(tmp,path)
+    tmp.unlink()
+
+def digest(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+def code_identity():
+    sources={str(p.relative_to(CODE)):digest(p) for p in sorted(CODE.rglob("*.py"))}
+    check("gpu/modal_workers/calibration_capture.py" in sources and "gpu/modal_workers/native_capture.py" in sources,"no verified pilot collector")
+    for name in ("pilot_limits.py","pilot_remote.py"):
+        sources[name]=digest(HERE/name)
+    return hashlib.sha256(spec.canonical(sources)).hexdigest()
+
+def format_lease(slot, volume, evidence):
+    now=time.time()
+    shard,seconds,_=STAGES[slot]
+    return {"slot":slot,"run_id":RUN,"volume_name":VOLUME,"volume_id":volume.object_id,
+            "weights_id":spec.WEIGHTS_ID,"target_revision":spec.MODEL_REV,"assets":spec.ASSETS,
+            "created":now,"expires":now+STARTUP_SECONDS+seconds,"queue_sha256":evidence["queues"][str(shard)],"code_sha256":evidence["code_sha256"]}
+
+def authorized():
+    f=RECORD/"pilot-authorization.json"
+    a=read(f);ledger=read(LEDGER)
+    check(a["run_id"]==RUN and a["scope"]=="200 training families; shards 0 and 1 only" and a["full_wave_authorized"] is False,"wrong pilot scope")
+    check(a["code_sha256"]==code_identity() and a["limits"]==priced_pilot(),"code or limits changed")
+    check(a["queues"]=={str(i):digest(QUEUES/f"shard-{i:02d}.json") for i in (0,1)},"queue hash changed")
+    check(digest(LEDGER)==a["ledger_sha256"] and set(ledger["reservations"])=={RUN} and D(str(ledger["reservations"][RUN]["estimated_usd"]))==D(a["limits"]["proposed_hard_cap_usd"]),"missing exact exclusive pilot reservation")
+    check(read(REPO/"artifacts/runs/glm53-arm-a-native-trainer-qualification/successor-01/successor-qualification.json")["qualified"] is True,"successor not qualified")
+    check(read(RECORD/"independent-dry-review.json")["passed"] is True and digest(RECORD/"independent-dry-review.json")==a["review_sha256"],"pilot review not confirmed")
+    return a
+
+def open_volumes(modal, create):
+    v=modal.Volume.from_name(VOLUME,version=2,environment_name="main",create_if_missing=create)
+    v.hydrate()
+    w=modal.Volume.from_name(spec.WEIGHTS_VOLUME,environment_name="main",create_if_missing=False)
+    w.hydrate();check(w.object_id==spec.WEIGHTS_ID,"wrong weights")
+    return v,w
+
+def phase(modal,volume,weights,name,slots):
+    from pilot_remote import allocation
+    valid={"interrupt":["shard0-prove-recovery"],"collect":["shard0-resume","shard1-collect"]}
+    check(valid.get(name)==slots,"only the planned recovery and two-shard pilot phases may run")
+    auth=authorized()
+    phase_path=CTL/name
+    phase_path.mkdir(exist_ok=False)
+    seconds=max(STAGES[s][1] for s in slots)
+    check(all(STAGES[s][1]==seconds for s in slots) and len(slots)<=2,"invalid calibration worker pool")
+    payload={"slots":slots,"approved_run":RUN,"volume_id":volume.object_id,"code_sha256":auth["code_sha256"],"utc":dt.datetime.now(dt.UTC).isoformat()}
+    write_once(phase_path/"phase.intent.json",payload)
+    app=modal.App(RUN+"-"+name,include_source=False)
+    image=modal.Image.from_id(spec.IMAGE)
+    for package in ("glm_flash_drafter","gpu"):
+        image=image.add_local_dir(CODE/package,"/root/"+package,copy=False)
+    image=image.add_local_dir(QUEUES,"/root/pilot-queues",copy=False)
+    for n,h in spec.ASSETS.items():
+        check(digest(SOURCES/"assets"/n)==h,"changed target asset")
+        image=image.add_local_file(SOURCES/"assets"/n,"/root/target-assets/"+n,copy=False)
+    for name0 in ("pilot_limits.py","pilot_remote.py"):
+        image=image.add_local_file(HERE/name0,"/root/"+name0,copy=False)
+    evidence=HERE/"evidence/target-weight-metadata.json"
+    check(digest(evidence)==spec.WEIGHT_EVIDENCE,"changed weight provenance")
+    image=image.add_local_file(evidence,"/root/weight-evidence.json",copy=False)
+    worker=app.function(image=image,gpu="H200:4",cpu=(8,8),memory=(96*1024,96*1024),
+         max_containers=len(slots),min_containers=0,buffer_containers=0,scaledown_window=2,
+         single_use_containers=True,retries=0,timeout=seconds,startup_timeout=STARTUP_SECONDS,
+         serialized=True,include_source=False,volumes={"/weights":weights.read_only(),"/calibration":volume},
+         env={"PYTHONPATH":"/root","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","HF_HUB_DISABLE_TELEMETRY":"1",
+              "TOKENIZERS_PARALLELISM":"false","VLLM_DEEP_GEMM_WARMUP":"skip"})(allocation)
+    calls={};results={}
+    started=time.time()
+    with alarm(STARTUP_SECONDS+seconds+TAIL_SECONDS),app.run(environment_name="main",detach=False):
+        write_once(phase_path/"app.json",{"app":app.app_id,"volume_id":volume.object_id,"utc_unix":time.time()})
+        try:
+            for slot in slots:
+                check(time.time()-started < STARTUP_SECONDS - 20,"excess app launch delay")
+                ticket=format_lease(slot,volume,auth)
+                write_once(phase_path/(slot+".intent.json"),ticket)
+                handle=worker.spawn(ticket);calls[slot]=handle
+                write_once(phase_path/(slot+".call.json"),{"app":app.app_id,"call":handle.object_id,**ticket})
+            with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+                waits={pool.submit(h.get,timeout=max(1,started+STARTUP_SECONDS+seconds+10-time.time())):s for s,h in calls.items()}
+                for future in as_completed(waits):
+                    slot=waits[future];res=future.result()
+                    check(res["slot"]==slot,"worker returned another slot")
+                    write_once(phase_path/(slot+".result.json"),res);results[slot]=res
+        finally:
+            for slot,handle in calls.items():
+                if slot not in results:handle.cancel(terminate_containers=True)
+    write_once(phase_path/"closed.json",{"app":app.app_id,"calls_returned":sorted(results),"utc_unix":time.time()})
+    return results
+
+def submit():
+    authorized()
+    check(version("modal")=="1.5.3","unexpected SDK")
+    import modal
+    CTL.mkdir(exist_ok=False)
+    write_once(CTL/"submit.intent.json",{"run_id":RUN,"no_wave":True,"utc_unix":time.time()})
+    with alarm(STARTUP_SECONDS):
+        volume,weights=open_volumes(modal,True)
+        check(not volume.listdir("/"),"pilot volume already contains data")
+    write_once(CTL/"volume.json",{"name":VOLUME,"id":volume.object_id})
+    first=phase(modal,volume,weights,"interrupt",["shard0-prove-recovery"])
+    one=first["shard0-prove-recovery"]
+    check("error" not in one and is_interrupted(one["result"]),"real controlled interruption did not yield recovery evidence")
+    write_once(CTL/"before-resume-list.json",{"files":[{"path":f.path,"bytes":f.size} for f in volume.listdir("shard-00",recursive=True) if f.type.name=="FILE"]})
+    out=phase(modal,volume,weights,"collect",["shard0-resume","shard1-collect"])
+    write_once(CTL/"stopped-after-two-shards.json",{"slots":sorted(out),"utc_unix":time.time(),"ten_worker_calls":0})
+
+def is_interrupted(result):
+    return result.get("status")=="interrupted"
+
+def download():
+    import modal
+    volume,_=open_volumes(modal,False)
+    vid=read(CTL/"volume.json")["id"];check(volume.object_id==vid,"wrong volume")
+    for named in ("interrupt","collect"):
+        folder=CTL/named
+        if folder.exists():check((folder/"closed.json").is_file(),"confirm producer termination before get")
+    check((CTL/"interrupt/closed.json").is_file(),"no finished pilot call")
+    dest=RECORD/"download"
+    dest.mkdir(exist_ok=False)
+    write_once(CTL/"readback.intent.json",{"volume_id":vid,"utc_unix":time.time()})
+    objects={};total=0;t0=time.time()
+    files=[f for f in volume.listdir("/",recursive=True) if f.type.name=="FILE"]
+    check(len(files)<16000 and sum(f.size for f in files)<=(2*SHARD_VOLUME_GIB)*2**30,"unbounded download")
+    with alarm(7200):
+        for f in files:
+            rel=f.path.removeprefix("/");p=PurePosixPath(rel)
+            check(p.as_posix()==rel and not p.is_absolute() and not any(s in {".","..",""} for s in p.parts)
+                  and "\\" not in rel and p.parts[0] in ("leases","shard-00","shard-01"),"unexpected remote path")
+            local=dest/rel;local.parent.mkdir(parents=True,exist_ok=True)
+            sha=hashlib.sha256();n=0
+            with local.open("xb") as stream:
+                for chunk in volume.read_file(f.path):
+                    n+=len(chunk);check(n<=f.size,"download exceeded listed size");sha.update(chunk);stream.write(chunk)
+                stream.flush();os.fsync(stream.fileno())
+            check(n==f.size,"partial download")
+            objects[rel]={"bytes":n,"sha256":sha.hexdigest()}
+            total+=n
+    write_once(RECORD/"volume-readback.json",{"run":RUN,"volume_id":vid,"from_unix":t0,"to_unix":time.time(),"bytes":total,"objects":objects})
+
+if __name__=="__main__":
+    arg=argparse.ArgumentParser();arg.add_argument("mode",choices=("plan","submit","get"))
+    mode=arg.parse_args().mode
+    if mode=="plan": print(json.dumps(priced_pilot(),indent=2))
+    elif mode=="submit":submit()
+    else:download()

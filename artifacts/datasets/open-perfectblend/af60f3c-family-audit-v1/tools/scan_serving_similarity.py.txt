@@ -1,0 +1,105 @@
+"""Screen every user turn and verified parent text against actual historical serving prompts."""
+from collections import Counter,defaultdict
+from hashlib import sha256,file_digest
+from pathlib import Path
+import argparse,csv,json,re,unicodedata
+import ahocorasick
+import duckdb
+
+RX=re.compile(r"\w+|[^\w\s]")
+
+
+def signature(t):
+    return " ".join(RX.findall(unicodedata.normalize("NFC",t).lower()))
+
+
+class Matcher:
+    def __init__(self,refs):
+        self.refs=defaultdict(set)
+        for id,t in refs:
+            if t and t.strip():self.refs[signature(t)].add(id)
+        self.words={s:s.split() for s in self.refs}
+        self.grams={s:set(" ".join(w[i:i+5]) for i in range(len(w)-4)) for s,w in self.words.items() if len(w)>=18}
+        keys=defaultdict(set)
+        for s,w in self.words.items():
+            if s not in self.grams:continue
+            for pos in {0,(len(w)-8)//4,(len(w)-8)//2,(3*(len(w)-8))//4,len(w)-8}:
+                keys[" "+" ".join(w[pos:pos+8])+" "].add(s)
+        self.ac=ahocorasick.Automaton()
+        for cue,vals in keys.items():self.ac.add_word(cue,tuple(sorted(vals)))
+        self.ac.make_automaton()
+
+    def hits(self,txt):
+        if txt is None or not txt.strip():return []
+        s=signature(txt);wrapped=" "+s+" ";result={}
+        if s in self.refs:
+            for id in self.refs[s]:result[id]="serving_exact_token_sequence"
+        cand={v for _,vals in self.ac.iter(wrapped) for v in vals}
+        gs=None
+        for t in cand:
+            if t==s:continue
+            if " "+t+" " in wrapped:reason="serving_embedded_input"
+            else:
+                if gs is None:
+                    words=s.split();gs=set(" ".join(words[i:i+5]) for i in range(len(words)-4))
+                g=self.grams[t];overlap=len(g&gs)
+                if len(g)<12 or overlap<12 or overlap/len(g)<.86:continue
+                reason="serving_high_shingle_containment"
+            for id in self.refs[t]:result.setdefault(id,reason)
+        return sorted((id,reason) for id,reason in result.items())
+
+
+def main():
+    p=argparse.ArgumentParser()
+    for n in ('version','work','dest'):p.add_argument(n,type=Path)
+    ar=p.parse_args();v,w,out=[x.resolve() for x in (ar.version,ar.work,ar.dest)];out.mkdir(exist_ok=True,parents=True)
+    d=duckdb.connect(config={'threads':2,'memory_limit':'3GB'});reg=w/'history/serving_prompt_registry.parquet'
+    rows=d.execute('SELECT benchmark_id,prompt_text,visible_user_text FROM read_parquet(?) ORDER BY benchmark_id',[str(reg)]).fetchall()
+    refs=[(f'historical:{id}:{variant}',txt) for id,source,seen in rows for variant,txt in
+          ([("source",source)] if source==seen else [("source",source),("served-segment",seen)])]
+    m=Matcher(refs)
+    fixture=" ".join("score%d"%i for i in range(70))
+    test=Matcher([('fixture',fixture)])
+    assert test.hits(fixture)==[('fixture','serving_exact_token_sequence')]
+    assert test.hits("please inspect "+fixture+" and solve")==[('fixture','serving_embedded_input')]
+    assert test.hits(fixture.replace('score23 ','1024 '))==[('fixture','serving_high_shingle_containment')]
+    assert test.hits("please inspect the following question and solve using math")==[]
+    manifest=json.loads((v/'source_manifest.json').read_text());d.execute('CREATE TEMP TABLE filebase(filename VARCHAR,base BIGINT)')
+    d.executemany('INSERT INTO filebase VALUES (?,?)',[(str(v/'source'/Path(f['path']).name),f['first_source_row']) for f in manifest['shards']])
+    d.execute('''CREATE TEMP TABLE turn_texts AS SELECT source_row,u.user_ordinal,m.value AS txt FROM (SELECT base+file_row_number AS source_row,conversations
+        FROM read_parquet(?,filename=true,file_row_number=true) JOIN filebase USING(filename)) raw JOIN read_parquet(?) u USING(source_row),
+        LATERAL (SELECT raw.conversations[u.source_message_index+1] AS m) WHERE m."from"='human' ''',[str(v/'source/*.parquet'),str(v/'user_turns.parquet')])
+    def scan(query,typ):
+        cur=d.execute(query);file=out/f'{typ}.tsv';n=0;hit=0
+        with file.open('w') as fp:
+            writer=csv.writer(fp,delimiter='\t',lineterminator='\n');writer.writerow(['unit_key','benchmark_id','reason'])
+            while batch:=cur.fetchmany(4096):
+                for key,t in batch:
+                    n+=1
+                    for id,reason in m.hits(t):
+                        writer.writerow([key,id,reason]);hit+=1
+        return n,hit,file
+    nt,ht,file=scan("SELECT row_number() OVER (ORDER BY txt) AS id,txt FROM (SELECT DISTINCT txt FROM turn_texts) z ORDER BY id",'turnhits')
+    d.execute("""CREATE TEMP TABLE unique_text AS SELECT row_number() OVER (ORDER BY txt) AS id,txt FROM (SELECT DISTINCT txt FROM turn_texts)""")
+    d.execute("""COPY (SELECT DISTINCT source_row,user_ordinal,h.benchmark_id,h.reason FROM turn_texts t JOIN unique_text u USING(txt)
+        JOIN read_csv(?,header=true,delim='\\t',columns={'unit_key':'BIGINT','benchmark_id':'VARCHAR','reason':'VARCHAR'}) h ON h.unit_key=u.id
+        ORDER BY source_row,user_ordinal,benchmark_id,reason) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",[str(file),str(out/'serving_similarity_hits.parquet')])
+    # Include original_question, verified UltraInteract parent, and verified question body inside its fixed task wrapper.
+    d.execute("""CREATE TEMP TABLE parent_texts AS SELECT a.parent_key,parent_text FROM read_parquet(?) a SEMI JOIN read_parquet(?) b USING(parent_key)
+       UNION SELECT problem_text_key,problem_text FROM read_parquet(?) a SEMI JOIN read_parquet(?) b USING(parent_key)""",
+       [str(w/'lineage/lineage_parent_texts.parquet'),str(w/'lineage/lineage_links.parquet'),str(w/'lineage/lineage_math_body_aliases.parquet'),str(w/'lineage/lineage_links.parquet')])
+    assert not d.execute('SELECT count(*) FROM (SELECT parent_key FROM parent_texts GROUP BY 1 HAVING count(DISTINCT parent_text)!=1)').fetchone()[0]
+    np,hp,file2=scan('SELECT parent_key,parent_text FROM parent_texts ORDER BY parent_key','parenthits')
+    d.execute("""COPY (SELECT DISTINCT unit_key AS parent_key,benchmark_id,reason FROM read_csv(?,header=true,delim='\\t',
+       columns={'unit_key':'VARCHAR','benchmark_id':'VARCHAR','reason':'VARCHAR'}) ORDER BY parent_key,benchmark_id,reason) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)""",
+       [str(file2),str(out/'serving_similarity_parent_hits.parquet')])
+    turnrows=d.execute('SELECT count(*),count(DISTINCT source_row) FROM read_parquet(?)',[str(out/'serving_similarity_hits.parquet')]).fetchone()
+    assert d.execute('SELECT count(*) FROM turn_texts').fetchone()[0]==1884616
+    rc={'input_turns':1884616,'distinct_turn_texts_screened':nt,'known_parent_or_aliased_body_texts_scanned':np,'registry_occurrences':len(rows),
+       'distinct_normalized_registry_texts':len(m.refs),'hit_rows':turnrows[0],'distinct_source_rows_hit':turnrows[1],'parent_evidence_pairs':hp,
+       'method':'Uses NFC/small-case token sequence with all numbers, punctuation and code operators preserved as tokens; exact checks include short inputs. Embedded/near candidates require >=18 benchmark tokens and at least one of five 8-token anchors. Confirm a verbatim normalized embedding or >=86% of distinct 5-token reference shingles (>=12 matches). High-containment matches stay quarantined; never merge. Paraphrases without anchors are not covered.',
+       'controls':['verbatim','embedded benchmark','single numeric substitution captured only as near candidate','unrelated generic instruction not flagged'],
+       'registry_sha256':file_digest(reg.open('rb'),'sha256').hexdigest()}
+    (out/'serving_similarity_receipt.json').write_text(json.dumps(rc,indent=2,sort_keys=True)+'\n');print(json.dumps(rc,indent=2))
+
+if __name__=='__main__':main()

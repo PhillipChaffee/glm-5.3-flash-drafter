@@ -1,0 +1,34 @@
+"""Price historical dedicated Volumes separately from App billing and the ledger's storage estimate."""
+from decimal import Decimal as D
+from pathlib import Path
+import json
+
+def read(path):return json.loads(path.read_bytes())
+
+def prior_volume_exposure(repo,rows):
+    base=repo/"artifacts/runs/glm53-arm-a-native-trainer-qualification"
+    old=read(base/"evidence/volume-glm53-arm-a-combined-capture.json")
+    volumes={old["volume_id"]:(sum(r["bytes"] for r in old["entries"] if r["kind"]=="FILE"),4*sum(r["bytes"] for r in old["readback"].values()))}
+    first=read(base/"live-billing.json")
+    volumes[first["volume_id"]]=(first["volume_bytes"],first["actual_downloaded_bytes"])
+    for k in ("retry-02","successor-01"):
+        b=read(base/k/"billing-settled.json")
+        volumes[b["volume_id"]]=(b["volume_logical_bytes"],b["downloaded_bytes"])
+    selected=[x for x in rows if x.get("object_id") in volumes]
+    billed_egress=D(0);storage=D(0);other=D(0)
+    for row in selected:
+        d=D(row["cost"])
+        if not d.is_finite() or d<0:raise ValueError("provider credit needs manual reconciliation")
+        kind=row.get("resource","").lower()
+        if "egress" in kind or "transfer" in kind:billed_egress+=d
+        elif "storage" in kind or "volume" in kind:storage+=d
+        else:other+=d
+    worst_get=sum(D(bytes_read)/D(2**30)*5*D(".04") for _,bytes_read in volumes.values())
+    full_month=sum(D(size)/D(2**30)*D(".09") for size,_ in volumes.values())
+    return {"volume_ids":sorted(volumes),"provider_rows":selected,"posted_egress":str(billed_egress),
+            "posted_volume_storage":str(storage),"other_posted":str(other),"historical_transfer_bound":str(worst_get),
+            "unposted_transfer_allowance":str(max(D(0),worst_get-billed_egress)),"logical_storage_by_month":str(full_month)}
+
+def required_headroom(reservation,v,ledger_monthly):
+    storage_gap=max(D(0),max(D(v["posted_volume_storage"]),D(v["logical_storage_by_month"]))-D(str(ledger_monthly)))
+    return reservation + D(v["posted_egress"])+D(v["other_posted"])+D(v["unposted_transfer_allowance"])+storage_gap

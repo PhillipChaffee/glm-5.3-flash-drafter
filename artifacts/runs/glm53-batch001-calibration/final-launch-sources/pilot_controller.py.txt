@@ -1,0 +1,326 @@
+"""Two-worker pilot controller. A verified checkout and an explicit pilot reservation are prerequisites."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import datetime as dt
+from contextlib import contextmanager
+from decimal import Decimal as D
+import hashlib
+import fcntl
+import io
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pilot_receipts import BINDING
+from pilot_recovery_gate import accepted_checkpoint
+
+from pilot_limits import STAGES, STARTUP_SECONDS, TAIL_SECONDS, SHARD_VOLUME_GIB, priced_pilot
+
+HERE=Path(__file__).resolve().parent
+REPO=Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+RECORD=REPO/"artifacts/runs/glm53-batch001-calibration"
+CODE=HERE/"pilot-code"
+QUEUES=HERE/"pilot-queues"
+SOURCES=HERE/"live-driver"
+sys.path.insert(0,str(SOURCES))
+import cap_contract as spec
+from cap_launch import alarm
+RUN="batch001-first200-native-calibration-v1"
+VOLUME="glm53-batch001-first200-native-calibration-v1"
+LEDGER=spec.HIST/"budget.json"
+CTL=RECORD/"control"
+LIB=Path("/Users/phillipchaffee/.local/share/uv/tools/modal/bin/python")
+CLI="/Users/phillipchaffee/.local/bin/modal"
+
+def check(ok,reason):
+    if not ok:
+        raise ValueError(reason)
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+def write_once(path,obj):
+    if path.exists():raise FileExistsError(path)
+    tmp=path.with_suffix(path.suffix+".staging")
+    with tmp.open("x") as f:
+        json.dump(obj,f,sort_keys=True,allow_nan=False);f.flush();os.fsync(f.fileno())
+    os.link(tmp,path)
+    tmp.unlink()
+
+def digest(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+def code_identity():
+    sources={str(p.relative_to(CODE)):digest(p) for p in sorted(CODE.rglob("*.py"))}
+    check("gpu/modal_workers/calibration_capture.py" in sources and "gpu/modal_workers/native_capture.py" in sources,"no verified pilot collector")
+    for name in ("pilot_limits.py","pilot_remote.py","pilot_controller.py","pilot_reservation.py","env_pilot.py","pilot_receipts.py","pilot_recovery_gate.py","execute_funded_pilot.py","pilot_prior_costs.py","check_first_connector.py"):
+        sources[name]=digest(HERE/name)
+    for name in ("cap_contract.py","cap_launch.py"):
+        sources["support/"+name]=digest(SOURCES/name)
+    sources["weight-evidence"]=digest(HERE/"evidence/target-weight-metadata.json")
+    return hashlib.sha256(spec.canonical(sources)).hexdigest()
+
+def format_lease(slot, volume, evidence):
+    now=time.time()
+    shard,seconds,_=STAGES[slot]
+    return {"slot":slot,"run_id":RUN,"volume_name":VOLUME,"volume_id":volume.object_id,
+            "capture_id":read(CTL/"volume.json")["capture_id"],"lease_id":str(uuid.uuid4()),
+            "weights_id":spec.WEIGHTS_ID,"weights_evidence_sha256":spec.WEIGHT_EVIDENCE,"target_revision":spec.MODEL_REV,"assets":spec.ASSETS,
+            "created":now,"expires":now+STARTUP_SECONDS+seconds,"queue_sha256":evidence["queues"][str(shard)],"code_sha256":evidence["code_sha256"]}
+
+def authorized():
+    f=RECORD/"pilot-authorization.json"
+    a=read(f);ledger=read(LEDGER)
+    operator=read(RECORD/"operator-pilot-budget.json")
+    check(a["run_id"]==RUN and a["scope"]=="200 training families; shards 0 and 1 only" and a["full_wave_authorized"] is False and
+          a["operator_budget_sha256"]==digest(RECORD/"operator-pilot-budget.json") and operator["limit_usd"]==108 and
+          operator["ten_worker_approval"] is False and D(str(ledger["cap_usd"]))==D(operator["new_cumulative_ceiling_usd"]),"wrong approved pilot scope or cap")
+    check(a["code_sha256"]==code_identity() and a["limits"]==priced_pilot(),"code or limits changed")
+    check(a["queues"]=={str(i):digest(QUEUES/f"shard-{i:02d}.json") for i in (0,1)},"queue hash changed")
+    check(digest(LEDGER)==a["ledger_sha256"] and set(ledger["reservations"])=={RUN} and D(str(ledger["reservations"][RUN]["estimated_usd"]))==D(a["limits"]["reservation_usd"]),"missing exact exclusive pilot reservation")
+    check(read(REPO/"artifacts/runs/glm53-arm-a-native-trainer-qualification/successor-01/successor-qualification.json")["qualified"] is True,"successor not qualified")
+    check(read(RECORD/"independent-dry-review.json")["passed"] is True and digest(RECORD/"independent-dry-review.json")==a["review_sha256"],"pilot review not confirmed")
+    return a
+
+def open_volumes(modal, create):
+    v=modal.Volume.from_name(VOLUME,version=2,environment_name="main",create_if_missing=create)
+    v.hydrate()
+    w=modal.Volume.from_name(spec.WEIGHTS_VOLUME,environment_name="main",create_if_missing=False)
+    w.hydrate();check(w.object_id==spec.WEIGHTS_ID,"wrong weights")
+    return v,w
+
+def phase(modal,volume,weights,name,slots):
+    from pilot_remote import allocation
+    valid={"interrupt":["shard0-prove-recovery"],"collect":["shard0-resume","shard1-collect"]}
+    check(valid.get(name)==slots,"only the planned recovery and two-shard pilot phases may run")
+    auth=authorized()
+    phase_path=CTL/name
+    phase_path.mkdir(exist_ok=False)
+    seconds=max(STAGES[s][1] for s in slots)
+    check(all(STAGES[s][1]==seconds for s in slots) and len(slots)<=2,"invalid calibration worker pool")
+    payload={"slots":slots,"approved_run":RUN,"volume_id":volume.object_id,"code_sha256":auth["code_sha256"],"utc":dt.datetime.now(dt.UTC).isoformat()}
+    write_once(phase_path/"phase.intent.json",payload)
+    app=modal.App(RUN+"-"+name,include_source=False)
+    image=modal.Image.from_id(spec.IMAGE)
+    for package in ("glm_flash_drafter","gpu"):
+        image=image.add_local_dir(CODE/package,"/root/"+package,copy=False)
+    for shard in sorted({STAGES[s][0] for s in slots}):
+        fname=f"shard-{shard:02d}.json";image=image.add_local_file(QUEUES/fname,"/root/pilot-queues/"+fname,copy=False)
+    for n,h in spec.ASSETS.items():
+        check(digest(SOURCES/"assets"/n)==h,"changed target asset")
+        image=image.add_local_file(SOURCES/"assets"/n,"/root/target-assets/"+n,copy=False)
+    for name0 in ("pilot_limits.py","pilot_remote.py"):
+        image=image.add_local_file(HERE/name0,"/root/"+name0,copy=False)
+    evidence=HERE/"evidence/target-weight-metadata.json"
+    check(digest(evidence)==spec.WEIGHT_EVIDENCE,"changed weight provenance")
+    image=image.add_local_file(evidence,"/root/target-assets/target-weight-metadata.json",copy=False)
+    worker=app.function(image=image,gpu="H200:4",cpu=(8,8),memory=(96*1024,96*1024),
+         max_containers=len(slots),min_containers=0,buffer_containers=0,scaledown_window=2,
+         single_use_containers=True,retries=0,timeout=seconds,startup_timeout=STARTUP_SECONDS,
+         serialized=True,include_source=False,volumes={"/weights":weights.read_only(),"/calibration":volume},
+         env={"PYTHONPATH":"/root","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","HF_HUB_DISABLE_TELEMETRY":"1",
+              "TOKENIZERS_PARALLELISM":"false","VLLM_DEEP_GEMM_WARMUP":"skip"})(allocation)
+    calls={};results={}
+    started=time.time()
+    with alarm(STARTUP_SECONDS+seconds+TAIL_SECONDS),app.run(environment_name="main",detach=False):
+        write_once(phase_path/"app.json",{"app":app.app_id,"volume_id":volume.object_id,"utc_unix":time.time()})
+        try:
+            for slot in slots:
+                check(time.time()-started < STARTUP_SECONDS - 20,"excess app launch delay")
+                ticket={**format_lease(slot,volume,auth),"app_id":app.app_id}
+                write_once(phase_path/(slot+".intent.json"),ticket)
+                handle=worker.spawn(ticket);calls[slot]=handle
+                write_once(phase_path/(slot+".call.json"),{"app":app.app_id,"call":handle.object_id,**ticket})
+            pool=ThreadPoolExecutor(max_workers=len(calls))
+            try:
+                waits={pool.submit(h.get,timeout=max(1,started+STARTUP_SECONDS+seconds+10-time.time())):s for s,h in calls.items()}
+                for future in as_completed(waits):
+                    slot=waits[future];res=future.result()
+                    ticket=read(phase_path/(slot+".intent.json"))
+                    check(all(res.get(k)==ticket[k] for k in BINDING)
+                          and res.get("call_id")==calls[slot].object_id and bool(res.get("input_id")),
+                          "returned lease identity differs")
+                    write_once(phase_path/(slot+".result.json"),res);results[slot]=res
+            finally:
+                pool.shutdown(wait=False,cancel_futures=True)
+        finally:
+            for slot,handle in calls.items():
+                if slot not in results:handle.cancel(terminate_containers=True)
+    write_once(phase_path/"closed.json",{"app":app.app_id,"calls_returned":sorted(results),"utc_unix":time.time()})
+    return results
+
+def _submit():
+    authorized()
+    check(version("modal")=="1.5.3","unexpected SDK")
+    import modal
+    CTL.mkdir(exist_ok=False)
+    write_once(CTL/"submit.intent.json",{"run_id":RUN,"no_wave":True,"utc_unix":time.time()})
+    with alarm(STARTUP_SECONDS):
+        volume,weights=open_volumes(modal,True)
+        check(not volume.listdir("/"),"pilot volume already contains data")
+    identity={"capture_id":str(uuid.uuid4())}
+    identity_data=spec.canonical(identity)+b"\n"
+    with volume.batch_upload(force=False) as batch:batch.put_file(io.BytesIO(identity_data),"capture/calibration-run.json")
+    write_once(CTL/"volume.json",{"name":VOLUME,"id":volume.object_id,**identity,"identity_sha256":hashlib.sha256(identity_data).hexdigest()})
+    first=phase(modal,volume,weights,"interrupt",["shard0-prove-recovery"])
+    one=first["shard0-prove-recovery"]
+    check("error" not in one and is_interrupted(one["result"]) and one["result"]["accepted_this_invocation"]==1,
+          "first lease did not report one durably committed example before interruption")
+    print("First lease returned one accepted record; recheck stopped workers before resuming.",flush=True)
+
+def provider_stopped():
+    apps={read(p)["app"] for p in CTL.glob("*/app.json")}
+    check(bool(apps),"no provider apps to verify")
+    ls=json.loads(subprocess.check_output([CLI,"app","list","--json"],timeout=25))
+    states={row["app_id"]:row for row in ls if row["app_id"] in apps}
+    check(set(states)==apps and all(r["state"]=="stopped" and int(r["tasks"])==0 for r in states.values()),"not all preceding pilot writers stopped")
+    return states
+
+def _close_partial():
+    """Preserve a deliberately stopped pilot after a bounded failure; never starts a worker."""
+    check(not (CTL/"terminal-decision.json").exists(),"pilot already terminal")
+    auth=authorized()
+    stopped=provider_stopped()
+    for folder in (CTL/"interrupt",CTL/"collect"):
+        if not folder.exists():continue
+        app=read(folder/"app.json")["app"];check(app in stopped,"an app is unresolved")
+        slots=read(folder/"phase.intent.json")["slots"]
+        called=[]
+        for slot in slots:
+            intent=folder/(slot+".intent.json")
+            if not intent.exists():continue
+            ack=folder/(slot+".call.json")
+            check(ack.is_file(),"ambiguous submit without call receipt: recover provider input before accepting further work")
+            v=read(ack);check(v["app"]==app and v["app_id"]==app and v["lease_id"]==read(intent)["lease_id"],"unreconciled phase")
+            called.append(slot)
+        if not (folder/"closed.json").exists():
+            write_once(folder/"closed.json",{"app":app,"calls_returned":[],"claimed_slots":called,"partial":True,"provider":stopped[app],"utc_unix":time.time()})
+    write_once(CTL/"terminal-decision.json",{"kind":"deliberately_stopped_partial","requires_independent_readback":True,
+               "code_sha256":auth["code_sha256"],"stopped_apps":stopped,"utc_unix":time.time(),"ten_worker_calls":0})
+
+def _resume():
+    authorized();check(version("modal")=="1.5.3","unexpected SDK")
+    import modal
+    prior=read(CTL/"interrupt/closed.json");slot="shard0-prove-recovery"
+    check(prior["calls_returned"]==[slot],"missing completed interruption")
+    check(not (CTL/"terminal-decision.json").exists(),"terminal decision is immutable")
+    vol,weights=open_volumes(modal,False)
+    check(vol.object_id==read(CTL/"volume.json")["id"],"wrong volume")
+    stopped=provider_stopped()
+    ticket=read(CTL/"interrupt"/(slot+".call.json"));one=read(CTL/"interrupt"/(slot+".result.json"))
+    check(one["call_id"]==ticket["call"] and one["lease_id"]==ticket["lease_id"] and one["capture_id"]==ticket["capture_id"]
+          and one["volume_id"]==vol.object_id and is_interrupted(one["result"]) and one["result"]["accepted_this_invocation"]==1,
+          "no recoverable committed interruption")
+    if not (CTL/"before-resume-list.json").exists():
+        write_once(CTL/"marker-read.intent.json",{"lease_id":ticket["lease_id"],"cap_bytes":4*2**20})
+        root_blob=bytearray()
+        for chunk in vol.read_file("capture/calibration-run.json"):
+            check(len(root_blob)+len(chunk)<1024,"oversize capture UUID");root_blob.extend(chunk)
+        check(hashlib.sha256(root_blob).hexdigest()==read(CTL/"volume.json")["identity_sha256"] and
+              json.loads(root_blob)=={"capture_id":ticket["capture_id"]},"capture UUID on the volume changed before restart")
+        local_snapshot=RECORD/"independent-first";local_snapshot.mkdir(exist_ok=False)
+        first_evidence=accepted_checkpoint(vol,read(QUEUES/"shard-00.json"),ticket["queue_sha256"],ticket,one,read(RECORD/"staging.json")["native_recipe_sha256"],local_snapshot)
+        proof=verify_first_native(vol,local_snapshot,first_evidence)
+        first_evidence.update(first_native_proof=proof,first_native_read_sha256=digest(local_snapshot/"independent-first-reader.json"))
+        write_once(CTL/"before-resume-list.json",{**first_evidence,"stopped":stopped})
+    else:
+        raise ValueError("previous host stopped after the checkpoint read; do not spend on a cached recovery proof")
+    out=phase(modal,vol,weights,"collect",["shard0-resume","shard1-collect"])
+    final=("workers_returned" if all("error" not in u for u in out.values()) else "stopped_partial_after_errors")
+    write_once(CTL/"terminal-decision.json",{"slots":sorted(out),"kind":final,"utc_unix":time.time(),"ten_worker_calls":0})
+
+def is_interrupted(result):
+    return result.get("status")=="interrupted"
+
+def verify_first_native(volume,snapshot,mark):
+    check(0<mark["tensor_bytes"]<=spec.MAX_FILE,"first original tensor exceeds read budget")
+    write_once(CTL/"first-tensor-read.intent.json",{"capture_id":mark["capture_id"],"call":mark["call"],"lease_id":mark["lease_id"],
+               "max_bytes":mark["tensor_bytes"],"original_sha256":mark["tensor_sha256"]})
+    data=snapshot/"sample";data.mkdir();sha=hashlib.sha256();n=0
+    with alarm(600),(data/"first.safetensors").open("xb") as f:
+        for chunk in volume.read_file(mark["tensor_path"]):
+            n+=len(chunk);check(n<=mark["tensor_bytes"],"first connector too large");sha.update(chunk);f.write(chunk)
+        f.flush();os.fsync(f.fileno())
+    check(n==mark["tensor_bytes"] and sha.hexdigest()==mark["tensor_sha256"],"first connector did not survive quiescent independent readback")
+    write_once(snapshot/"proof.json",mark)
+    env={**os.environ,"PYTHONSAFEPATH":"1","PYTHONPATH":str(CODE),"PYTHONDONTWRITEBYTECODE":"1","CUDA_VISIBLE_DEVICES":"","OMP_NUM_THREADS":"2"}
+    run_first_oracle(snapshot,env)
+    proof=read(snapshot/"independent-first-reader.json")
+    check(proof["passed"] and proof["turn_id"]==mark["turn_id"] and proof["capture_id"]==mark["capture_id"] and proof["call"]==mark["call"] and proof["tensor_sha256"]==sha.hexdigest(),
+          "first reader did not qualify this turn")
+    return proof
+
+def run_first_oracle(snapshot,env):
+    subprocess.run([HERE/"cpu-env/bin/python","-B",HERE/"check_first_connector.py",snapshot,HERE/"frozen-weights"],cwd=HERE,env=env,check=True,timeout=900)
+
+def _download():
+    auth=authorized();check(version("modal")=="1.5.3","unexpected SDK")
+    import modal
+    volume,_=open_volumes(modal,False)
+    vid=read(CTL/"volume.json")["id"];check(volume.object_id==vid,"wrong volume")
+    decision=read(CTL/"terminal-decision.json")
+    check(decision["kind"] in ("workers_returned","stopped_partial_after_errors","deliberately_stopped_partial") and decision["ten_worker_calls"]==0,"no terminal decision")
+    stopped=provider_stopped()
+    for named in ("interrupt","collect"):
+        folder=CTL/named
+        if folder.exists():check((folder/"closed.json").is_file(),"confirm producer termination before get")
+    check((CTL/"interrupt/closed.json").is_file(),"no finished pilot call")
+    dest=RECORD/"download"
+    dest.mkdir(exist_ok=False)
+    write_once(CTL/"readback.intent.json",{"volume_id":vid,"utc_unix":time.time(),"capture_id":read(CTL/"volume.json")["capture_id"],
+               "authorization_sha256":digest(RECORD/"pilot-authorization.json"),"stopped_apps":stopped,"get_limit_gib":2*SHARD_VOLUME_GIB})
+    objects={};total=0;t0=time.time()
+    files=[f for f in volume.listdir("/",recursive=True) if f.type.name=="FILE"]
+    check(len(files)<16000 and sum(f.size for f in files)<=(2*SHARD_VOLUME_GIB)*2**30,"unbounded download")
+    with alarm(7200):
+        for f in files:
+            rel=f.path.removeprefix("/");p=PurePosixPath(rel)
+            allowed=rel=="capture/calibration-run.json" or (len(p.parts)>=3 and p.parts[:2] in (("capture","shard-00"),("capture","shard-01"))) or (len(p.parts)==3 and p.parts[0]=="leases" and p.parts[1] in STAGES and p.name in ("started.json","returned.json"))
+            check(p.as_posix()==rel and not p.is_absolute() and not any(s in {".","..",""} for s in p.parts)
+                  and "\\" not in rel and allowed,"unexpected remote path")
+            local=dest/rel;local.parent.mkdir(parents=True,exist_ok=True)
+            sha=hashlib.sha256();n=0
+            with local.open("xb") as stream:
+                for chunk in volume.read_file(f.path):
+                    n+=len(chunk);check(n<=f.size,"download exceeded listed size");sha.update(chunk);stream.write(chunk)
+                stream.flush();os.fsync(stream.fileno())
+            check(n==f.size,"partial download")
+            objects[rel]={"bytes":n,"sha256":sha.hexdigest()}
+            total+=n
+    identity=read(CTL/"volume.json")
+    check(objects["capture/calibration-run.json"]["sha256"]==identity["identity_sha256"] and read(dest/"capture/calibration-run.json")=={"capture_id":identity["capture_id"]},"downloaded capture ID changed")
+    if (CTL/"before-resume-list.json").is_file():
+        m=read(CTL/"before-resume-list.json")
+        check(objects[m["marker_path"]]["sha256"]==m["marker_sha256"] and objects[m["tensor_path"]]["sha256"]==m["tensor_sha256"] and
+              all(objects[n]["sha256"]==h for n,h in m["sibling_sha256"].items()),"prior checkpoint lost/changed on restart")
+    write_once(RECORD/"volume-readback.json",{"run":RUN,"volume_id":vid,"capture_id":identity["capture_id"],"queues":auth["queues"],"from_unix":t0,"to_unix":time.time(),"bytes":total,"objects":objects})
+
+@contextmanager
+def transition():
+    with (RECORD/".pilot-state-transition.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        yield
+
+def submit():
+    with transition(): return _submit()
+def resume():
+    with transition(): return _resume()
+def close_partial():
+    with transition(): return _close_partial()
+def download():
+    with transition(): return _download()
+
+if __name__=="__main__":
+    arg=argparse.ArgumentParser();arg.add_argument("mode",choices=("plan","submit","resume","close-partial","get"))
+    mode=arg.parse_args().mode
+    if mode=="plan": print(json.dumps(priced_pilot(),indent=2))
+    elif mode=="submit":submit()
+    elif mode=="resume":resume()
+    elif mode=="close-partial":close_partial()
+    else:download()

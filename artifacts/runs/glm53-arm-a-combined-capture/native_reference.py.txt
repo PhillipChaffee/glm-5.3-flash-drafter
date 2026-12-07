@@ -1,0 +1,76 @@
+"""Read raw GLM target activations directly; never read the connector's cached features here."""
+from contextlib import ExitStack
+from pathlib import Path
+
+
+class NativeCaptureOracle:
+    def arm_a_begin_live_reference(self, folder):
+        import torch
+        from vllm.distributed import tensor_model_parallel_all_gather
+        from vllm.v1.worker.gpu.spec_decode.extract_hidden_states import ExtractHiddenStatesSpeculator
+        runner=self.model_runner
+        text=runner.get_model().get_language_model().model
+        assert runner.model_config.enforce_eager and not runner.cache_config.enable_prefix_caching
+        assert isinstance(runner.speculator,ExtractHiddenStatesSpeculator)
+        assert tuple(text.aux_hidden_state_layers)==(43,44,45)
+        assert runner.load_config.load_format!="dummy"
+        self._ref_folder=Path(folder);self._ref_parts=[];self._ref_request=None
+        self._ref_scope=ExitStack(); tmp={}; counts={"prefill":0,"decode":0}
+        self._ref_counts=counts
+        def remember(i,full):
+            assert full.ndim==3 and tuple(full.shape[1:])==(4,4096), (i,tuple(full.shape))
+            mean=full.detach().mean(dim=1)
+            if text.is_sequence_parallel:
+                mean=tensor_model_parallel_all_gather(mean,dim=0)
+            tmp[i]=mean
+        def decoder_post(layer,args,state):
+            remember(layer.layer_idx,layer.hc_post(*state))
+        def final_post(op,args,streams):
+            remember(44,streams)
+        def norm_input(norm,args):
+            tmp["norm"]=args[0].detach().clone()
+        for i in (42,43):
+            assert text.layers[i].layer_idx==i
+            self._ref_scope.enter_context(text.layers[i].register_forward_hook(decoder_post))
+        self._ref_scope.enter_context(text.layers[44].mhc_post_op.register_forward_hook(final_post))
+        self._ref_scope.enter_context(text.norm.register_forward_pre_hook(norm_input))
+        orig=runner.execute_model
+        assert "execute_model" not in vars(runner)
+        @torch.inference_mode()
+        def observe(*args,**kw):
+            tmp.clear();ret=orig(*args,**kw)
+            if not tmp:return ret
+            st=runner.execute_model_state
+            if st is None:return ret
+            batch=st.input_batch
+            assert batch.num_reqs==1 and batch.pcp is None
+            rid=batch.req_ids[0]
+            assert self._ref_request is None or self._ref_request==rid
+            self._ref_request=rid
+            n=batch.num_tokens; phase="prefill" if bool(batch.is_prefilling_np[0]) else "decode"
+            assert all(k in tmp for k in (42,43,44,"norm")) and len(st.aux_hidden_states)==3
+            assert torch.equal(tmp["norm"][:n],tmp[44][:n]),"Raw final mean != input to final RMSNorm"
+            for j,i in enumerate((42,43,44)):
+                assert torch.equal(tmp[i][:n],st.aux_hidden_states[j][:n]),f"Native auxiliary slot does not match completed decoder {i}"
+            counts[phase]+=n
+            if self.rank==0:
+                features=torch.stack([tmp[i][:n] for i in (42,43,44)],dim=1).to("cpu").clone()
+                self._ref_parts.append((features,batch.positions[:n].cpu().clone().flatten(),
+                                        batch.input_ids[:n].cpu().clone().flatten()))
+            tmp.clear()
+            return ret
+        runner.execute_model=observe
+        self._ref_scope.callback(delattr,runner,"execute_model")
+        return self.rank
+
+    def arm_a_end_live_reference(self):
+        import torch
+        from safetensors.torch import save_file
+        self._ref_scope.close()
+        counts=self._ref_counts; assert counts["prefill"]>0 and counts["decode"]>0,counts
+        if self.rank==0:
+            feats,pos,ids=map(torch.cat,zip(*self._ref_parts,strict=True))
+            save_file({"states":feats,"position":pos,"ids":ids},str(self._ref_folder/"reference.safetensors"))
+        self._ref_parts.clear()
+        return {"rank":self.rank,"request":self._ref_request,"phase_rows":counts,"target_norm_verified":True,
+                "raw_auxiliary_boundaries":[43,44,45]}

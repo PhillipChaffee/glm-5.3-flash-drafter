@@ -1,0 +1,17 @@
+# Replacement host verdict: PASS, conditional on the parent funding handoff
+
+**2026-12-04 UTC.** This verdict covers the fixed 200-family V2 package at commit `f00c70920f88158a3098a019098b8e821582b0da`, stage digest `93c51b3c359485cd601bd59d12344663f91b8f96641393e550f6fa8a9dbb44e2`. I reproduced that digest and verified all 46 staged Python sources against the Git archive, both queue hashes, and all five logs in `final-staged-offline-proof.json`.
+
+| Boundary | Verified |
+|---|---|
+| Scope and isolation | V1 recorded one stopped GPU call, zero enqueues and $0.05720432 posted. The stored CPU probe used no GPU and verified the staged weight-check source and 62 shards on the intended Volume. V2 has a distinct run, control directory and Volume name; it requires an empty output Volume and creates a fresh capture UUID. One 1,800-second interruption plus two 7,025-second collect calls gives **four GPU calls across V1/V2**, at most two simultaneous, zero function retries. No ten-worker dispatch. |
+| First native GET | Before launching the pair, the host requires the first App stopped, authenticates the marker and its source turn, bounds the download, verifies the original tensor hash, and runs the local native reader and teacher check. A cached proof cannot launch the pair (`pilot_controller.py:219-272`). I ran the actual V2 verifier offline on the historical control: 5,123 reply positions, 97 prompt positions excluded, all three top-1 probes matched. The real V2 connector must pass independently. |
+| Final readback | I exercised the actual download handler with raw directory entries: six directories were preserved, including empty `turns` directories. It rejected a traversal entry without publishing a readback receipt (`pilot_controller.py:288-321`). |
+| Price | The V2 bound is **$106.10556327**, including the extra full connector GET and its SDK retries. The proposed V2 reservation is **$106.30**, inside the already-approved **$108 aggregate / $148.59 cumulative** limits only when the parent allocation below is applied. |
+
+**Two pre-dispatch bindings remain.**
+
+1. The funding owner must apply the parent transfer exactly once, reconcile V1 and the CPU probe ($0.00004407 posted; $0.05 allowance), retain outstanding storage/transfer liabilities, and verify both ceilings with $106.30 assigned to the V2 run. The old V1 balance is a zero-timeout hold, not additional allocation authority. `pilot_reservation.py:10-31` binds a pre-existing reservation, and `pilot_controller.py:77-100` checks the handoff and ledger hashes; neither independently proves the transfer arithmetic. Use the verified parent transaction as the handoff.
+2. Bind **this** verdict, `collector-replacement-verdict.md`, and the staged proof to V2’s `independent-dry-review.json`. At review time, `record_final_reviews.py:13-24` still pinned the V1 verdict and named the `ca098ea` gate log. Those are not replacement review evidence. V2 had no handoff or published authorization, and `authorized()` refused before launch.
+
+No additional operator approval is needed. This review made no remote calls, reservations, or code edits.

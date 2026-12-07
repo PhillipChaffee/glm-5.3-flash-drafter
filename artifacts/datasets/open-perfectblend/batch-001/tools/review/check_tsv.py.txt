@@ -1,0 +1,23 @@
+"""Validate a semantic review against its assigned prompt IDs."""
+import argparse,csv,hashlib
+from pathlib import Path
+from collections import Counter
+
+def read_rows(path):
+    rows={}
+    with path.open(encoding='utf8') as f:
+        reader=csv.DictReader(f,delimiter='\t')
+        if reader.fieldnames!=['id','label','topic']:raise ValueError(f'Bad header: {path}')
+        for r in reader:
+            if None in r or not r['id'].isdecimal():raise ValueError(f'Bad record: {path}')
+            key=int(r['id'])
+            if key in rows or r['label'] not in set('CMSG LIEHU'.replace(' ','')) or not r['topic'].strip():
+                raise ValueError(f'Invalid decision: {path}:{key}')
+            rows[key]=(r['label'],r['topic'])
+    return rows
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('tsv',type=Path);p.add_argument('low',type=int);p.add_argument('high',type=int)
+    a=p.parse_args();r=read_rows(a.tsv);missing=sorted(set(range(a.low,a.high+1))-set(r));extra=sorted(set(r)-set(range(a.low,a.high+1)))
+    if missing or extra:raise ValueError(f'Missing {missing}; extra {extra}')
+    print(len(r),'complete',dict(Counter(x[0] for x in r.values())),hashlib.file_digest(a.tsv.open('rb'),'sha256').hexdigest())

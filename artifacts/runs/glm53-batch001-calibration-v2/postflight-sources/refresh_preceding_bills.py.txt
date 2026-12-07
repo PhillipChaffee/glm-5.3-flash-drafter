@@ -1,0 +1,55 @@
+"""Export the failed GPU input and the CPU probe at a shared time; no remote compute or ledger writes."""
+import json
+import subprocess
+from datetime import datetime,UTC,timedelta
+from decimal import Decimal as D
+from pathlib import Path
+from past_app import check_saved_stop
+HERE=Path(__file__).resolve().parent
+REPO=Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+V1=REPO/"artifacts/runs/glm53-batch001-calibration"
+V2=REPO/"artifacts/runs/glm53-batch001-calibration-v2"
+CLI="/Users/phillipchaffee/.local/bin/modal"
+def read(p):return json.loads(p.read_bytes())
+def get(*args):return json.loads(subprocess.check_output([CLI,*args,"--json"],timeout=30))
+
+def fresh():
+    old=read(V1/"pilot-billing-settled.json");cpu=read(V2/"read-only-target-probe/billing.json")
+    cpu_id=cpu["app"];app,=old["app_ids"];vol=old["volume_id"]
+    start=datetime(2026,12,2,tzinfo=UTC);end=(datetime.now(UTC)+timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0)
+    rows=get("billing","report","--start",start.date().isoformat(),"--end",end.date().isoformat(),"-r","h","--show-resources")
+    states=get("app","list");current=datetime.now(UTC)
+    saved={app:old["apps"][app],cpu_id:cpu["apps"][0]};valid={};life={}
+    for aid,prior in saved.items():
+        found=[a for a in states if a["app_id"]==aid]
+        if found:
+            assert found==[prior] and prior["state"]=="stopped" and int(prior["tasks"])==0
+        life[aid]=check_saved_stop(prior)
+        valid[aid]=prior
+    assert not any(a.get("description","").startswith(("batch001-first200-native-calibration-v2-","glm53-first200-readonly-target-cpu-v1")) and a.get("app_id") not in saved for a in states)
+    auth=read(V1/"pilot-authorization.json");included={x["object_id"] for x in auth["scoped_prior_charge_rows"]}|set(auth["historical_volume_exposure"]["volume_ids"])|{app,vol,cpu_id}
+    v2_apps={read(f)["app"] for f in (V2/"control").glob("*/app.json")}
+    for aid in v2_apps:
+        found=[a for a in states if a["app_id"]==aid]
+        if found:valid[aid]=found[0]
+        else:
+            previous=read(V2/"control/readback.intent.json")["stopped_apps"][aid];life[aid]=check_saved_stop(previous);valid[aid]=previous
+    if (V2/"control/volume.json").exists():included.add(read(V2/"control/volume.json")["id"])
+    included.update(v2_apps)
+    funds={"source":"modal-billing-report","run_id":old["run_id"],"capture_id":old["capture_id"],"volume_id":vol,
+           "as_of_utc":current.isoformat(),"period_start_utc":start.isoformat(),"period_end_utc":end.isoformat(),
+           "apps":list(valid.values()),"billing_rows":[v for v in rows if v["object_id"] in included or v.get("description","").startswith("batch001-first200-native-calibration-")],
+           "lifecycle_rechecks":[life[app]]}
+    directory=V1/"provider-exports";f=directory/(current.strftime("%Y%m%dT%H%M%S%fZ")+"-full-id.json")
+    with f.open("x") as handle:json.dump(funds,handle,indent=2,sort_keys=True);handle.write("\n")
+    cr=[v for v in rows if v["object_id"]==cpu_id or v.get("description")=="glm53-first200-readonly-target-cpu-v1"]
+    assert all(x["object_id"]==cpu_id and x["resource"] in ("CPU","Memory","Network Egress") for x in cr)
+    total=sum((D(x["cost"]) for x in cr),D(0));assert total<=D(".05")
+    updated=cpu|{"apps":[valid[cpu_id]],"billing_rows":cr,"published_total_usd":str(total),"as_of_utc":current.isoformat(),
+                 "period_start_utc":start.isoformat(),"period_end_utc":end.isoformat(),"lifecycle_rechecks":[life[cpu_id]]}
+    dest=V2/"read-only-target-probe/billing.json";history=dest.parent/"exports";history.mkdir(exist_ok=True)
+    with (history/(current.strftime("%Y%m%dT%H%M%S%fZ")+".json")).open("x") as out:json.dump(updated,out,indent=2,sort_keys=True)
+    tmp=dest.with_suffix(".next");tmp.write_text(json.dumps(updated,indent=2,sort_keys=True)+"\n");tmp.replace(dest)
+    (HERE/"previous-export-path.txt").write_text(str(f)+"\n")
+    print(f,flush=True)
+if __name__=="__main__":fresh()

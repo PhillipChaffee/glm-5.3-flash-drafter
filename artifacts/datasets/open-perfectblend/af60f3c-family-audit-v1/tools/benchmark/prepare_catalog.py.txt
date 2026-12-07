@@ -1,0 +1,83 @@
+"""Verify every source message against both structural indexes and stage unique exact texts."""
+
+import argparse
+import json
+import os
+import tempfile
+from pathlib import Path
+
+from io_util import CATALOG, HERE, RECEIPT, db, dump, require, sha_file
+
+
+def prepare(catalog):
+    catalog = catalog.resolve()
+    receipt_path = catalog / "receipt.json"
+    require(sha_file(receipt_path) == RECEIPT, "structural receipt digest mismatch")
+    receipt = json.loads(receipt_path.read_text())
+    for name, pin in receipt["files"].items():
+        p = catalog / name
+        require((p.stat().st_size, sha_file(p)) == (pin["bytes"], pin["sha256"]), name)
+    manifest = json.loads((catalog / "source_manifest.json").read_text())
+    source_rows, user_turns = (str(catalog / name) for name in ("source_rows.parquet", "user_turns.parquet"))
+    conn = db()
+    checks = []
+    with tempfile.TemporaryDirectory(prefix=".verified-shards-", dir=HERE) as tmp:
+        for shard in manifest["shards"]:
+            base, n, sid = (shard[k] for k in ("first_source_row", "rows", "shard"))
+            src = catalog / "source" / Path(shard["path"]).name
+            part = Path(tmp) / f"{sid}.parquet"
+            # Enumerate humans from the raw nested record, independently of the turn index.
+            conn.execute("""
+                COPY (SELECT (? + file_row_number)::BIGINT AS source_row,
+                       (k-1)::SMALLINT AS user_ordinal, m.pos AS source_message_index,
+                       m.body AS body, unhex(sha256(m.body)) AS user_text_sha256
+                FROM read_parquet(?, file_row_number=true),
+                unnest(list_filter(list_transform(conversations, lambda msg,i: struct_pack(
+                    pos:=(i-1)::SMALLINT, role:=msg."from", body:=if(msg."from"='human',msg.value,NULL))),
+                    lambda msg:msg.role='human')) WITH ORDINALITY AS u(m,k))
+                TO ? (FORMAT PARQUET, COMPRESSION ZSTD)
+            """, [base, str(src), str(part)])
+            row_check = conn.execute("""
+                WITH raw AS (SELECT file_row_number AS r, len(list_filter(conversations,lambda m:m."from"='human')) AS n
+                             FROM read_parquet(?,file_row_number=true)),
+                idx AS (SELECT * FROM read_parquet(?) WHERE source_shard=?)
+                SELECT count(*),countif(raw.r IS NULL OR source_row IS NULL OR source_row IS DISTINCT FROM ?+r
+                       OR n IS DISTINCT FROM user_turns) FROM raw FULL JOIN idx ON raw.r=idx.row_in_shard
+            """, [str(src), source_rows, sid, base]).fetchone()
+            require(row_check == (n, 0), f"source row read-back mismatch in shard {sid}: {row_check}")
+            check = conn.execute("""
+                WITH raw AS (SELECT * FROM read_parquet(?)),
+                idx AS (SELECT * FROM read_parquet(?) WHERE source_row>=? AND source_row<?)
+                SELECT count(*),countif(raw.source_row IS NULL OR idx.source_row IS NULL
+                       OR raw.source_message_index IS DISTINCT FROM idx.source_message_index
+                       OR raw.user_text_sha256 IS DISTINCT FROM idx.user_text_sha256
+                       OR length(body) IS DISTINCT FROM user_chars OR octet_length(encode(body)) IS DISTINCT FROM user_utf8_bytes),
+                       countif(raw.user_ordinal>0),sum(octet_length(encode(body))),countif(body IS NULL),
+                       countif(blank_user_text),max(raw.user_ordinal)
+                FROM raw FULL JOIN idx USING (source_row,user_ordinal)
+            """, [str(part), user_turns, base, base+n]).fetchone()
+            turns, mismatch, later, nbytes, nulls, blank, max_ordinal = check
+            require(mismatch == 0 and nulls == 0, f"turn read-back mismatch in shard {sid}: {check}")
+            checks.append({"shard": sid, "source_rows": n, "user_messages": turns, "later_user_messages": later,
+                           "utf8_bytes": nbytes, "null_texts": nulls, "blank_texts": blank, "max_user_ordinal": max_ordinal,
+                           "source_row_mismatches": row_check[1], "turn_locator_or_content_mismatches": mismatch})
+        stage = HERE / ".catalog_texts.tmp"
+        conn.execute("""
+            COPY (SELECT user_text_sha256, body, count(*)::BIGINT AS occurrences FROM read_parquet(?)
+                  GROUP BY user_text_sha256,body ORDER BY user_text_sha256) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)
+        """, [str(Path(tmp) / "*.parquet"), str(stage)])
+        unique, nhashes, total = conn.execute("SELECT count(*), count(DISTINCT user_text_sha256),sum(occurrences) FROM read_parquet(?)", [str(stage)]).fetchone()
+        require(unique == nhashes and total == 1884616 and sum(c["source_rows"] for c in checks) == 1420909
+                and sum(c["user_messages"] for c in checks) == total, "missing turns or hash collision")
+        os.replace(stage, HERE / "catalog_texts.parquet")
+    conn.close()
+    dump(HERE / "catalog_coverage.json", {"structural_receipt_sha256": RECEIPT, "catalog": str(catalog),
+         "structural_payloads_verified": receipt["files"], "unique_exact_user_texts": unique, "user_messages": total,
+         "file_sha256": sha_file(HERE / "catalog_texts.parquet"), "shards": checks})
+    print("Verified all ordered user slots / distinct exact UTF-8 texts:", total, unique, flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog", type=Path, default=CATALOG)
+    prepare(parser.parse_args().catalog)

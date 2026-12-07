@@ -1,0 +1,137 @@
+"""If published, verify the separated, user-only downstream source packages against raw user-turn identities."""
+
+from collections import Counter, defaultdict, deque
+
+from frozen_inputs import STRUCT_SHA, file_sha, query_dicts, read_json, require, sha
+from queue_readback import queue_layout, train_order, turn_seed
+
+
+def admission_schedule(qroot, d, selected, groups, assignment):
+    base=qroot/"admission";table=base/"training_order.parquet"; policy=base/"policy.json"
+    rec=read_json(policy)
+    require(file_sha(table)==rec["table_sha256"] and rec["input_families"]==4800 and
+            rec["status"]=="offline projection, not accepted replies","admission plan inputs or claimed state differ")
+    schedule=query_dicts(d,"SELECT * FROM read_parquet(?) ORDER BY admission_order",[str(table)])
+    require(len(schedule)==4800,"wrong number of planned training admissions")
+    doms=("code","math","stem","chat"); w=(4,3,2,1)
+    lanes=defaultdict(deque); vectors={}; fixed={}
+    for n,a in sorted(assignment.items(),key=lambda item:item[1]["queue_order"]):
+        if a["split"]!="train":continue
+        sh=a["logical_shard"];q=a["queue_order"];order=train_order(sh,q); s=selected[n]
+        counts=Counter(t["domain"] for t in groups[n]); vectors[n]=tuple(counts[k] for k in doms)
+        if order<200:fixed[order]=n
+        else:lanes[sh,s["opener_domain"]].append(n)
+    running=[0]*4;owner_count=Counter();plan={}
+    for i,row in enumerate(schedule):
+        if i<200:
+            n=fixed[i]
+        else:
+            sh=min((s for s in range(10) if any(lanes[s,k] for k in doms)),key=lambda s:(owner_count[s],s))
+            def projected_score(n):
+                vector=[a+b for a,b in zip(running,vectors[n])]
+                total=sum(vector)
+                return (sum((10*v-weight*total)**2 for v,weight in zip(vector,w)),
+                        assignment[n]["queue_order"],selected[n]["family_id"])
+            n=min((lanes[sh,k][0] for k in doms if lanes[sh,k]),key=projected_score)
+            lanes[sh,selected[n]["opener_domain"]].popleft()
+        a=assignment[n];sh=a["logical_shard"];q=a["queue_order"]
+        require((row["family_id"],row["source_row"],row["logical_shard"],row["admission_order"],row["shard_admission_order"],
+                 row["queue_order"],row["train_order"],row["calibration"])==
+                (selected[n]["family_id"],n,sh,i,owner_count[sh],q,train_order(sh,q),i<200),"post-calibration train-only admission plan differs from declared recipe")
+        plan[n]=(i,owner_count[sh]);owner_count[sh]+=1
+        running=[a+b for a,b in zip(running,vectors[n])]
+    require(set(plan)=={n for n,s in selected.items() if s["split"]=="train"} and set(owner_count.values())=={480},
+            "admission plan contains a held-out family or repeats a training family")
+    return plan,[table,policy]
+
+
+def read_handoff(batch, d, selected, groups, openings, owners, uidx):
+    roots = [batch] + [p for p in batch.iterdir() if p.is_dir() and not p.name.startswith(".") and
+                       not any(t in p.name.lower() for t in ("review", "annotation", "blind", "case", "example", "synthetic"))]
+    found = [p for p in roots if (p / "handoff_readback.json").is_file()]
+    if not found:
+        return [], {"status":"not_present", "scope":"Only the verified queue and source-table split boundaries apply."}
+    require(len(found)==1, "ambiguous source handoff publications")
+    root=found[0]
+    receipt=root/"handoff_readback.json"
+    manifest=read_json(receipt)
+    for tbl in ("selection","turns","opening_tokens"):
+        name=tbl+".parquet"
+        require(manifest["inputs"].get(name)==file_sha(batch/name), "separated source package used a different "+tbl)
+    require(manifest["inputs"].get("receipt.json")==STRUCT_SHA, "source handoff structural input mismatch")
+    qroot=queue_layout(batch); assignment={}
+    if qroot and (af:=qroot/"all_assignments.parquet").is_file():
+        require(manifest["inputs"].get("all_assignments.parquet")==file_sha(af),"handoff source used a different all-family assignment index")
+        assignment={r["source_row"]:r for r in query_dicts(d,"SELECT * FROM read_parquet(?)",[str(af)])}
+    queues=[("train",i,f"train/shard-{i:02}.parquet") for i in range(10)]
+    queues.extend([("val",None,"validation/heldout.parquet"),("test",None,"sealed-test/heldout.parquet")])
+    names={p for _,_,p in queues}
+    cal_rel="calibration/first-200.parquet"
+    need_cal=len(owners)>=200
+    if need_cal:
+        names.add(cal_rel)
+    require(set(manifest["parts"])==names and names=={str(p.relative_to(root)) for loc in ("train","validation","sealed-test","calibration") for p in (root/loc).rglob("*.parquet")},
+            "unexpected or missing source package split/shard files")
+    expected={(n,r["user_ordinal"]):r for n,g in groups.items() for r in g}
+    seen=set();used=[receipt]; calibration={}
+    plan={}
+    if need_cal:
+        require(qroot is not None and assignment,"separate train admission plan has no verified queue-family assignments")
+        plan,planfiles=admission_schedule(qroot,d,selected,groups,assignment)
+        used.extend(planfiles)
+    for split,shard,rel in queues:
+        path=root/rel
+        require(file_sha(path)==manifest["parts"][rel], "corrupt source handoff: "+rel)
+        used.append(path)
+        rows=query_dicts(d, "SELECT * FROM read_parquet(?)",[str(path)])
+        require(rows,"empty source handoff shard")
+        for row in rows:
+            n,i=row["source_row"],row["user_ordinal"]
+            key=n,i
+            require(key in expected and key not in seen, "extra or repeated turn in source handoff")
+            seen.add(key)
+            s=selected[n];t=expected[key];u=uidx[key]
+            require(row["family_id"]==s["family_id"] and row["split"]==s["split"]==split and row["domain"]==t["domain"],
+                    "source handoff crossed family, domain or split")
+            require((row["logical_shard"]==shard and owners.get(n)==shard) if split=="train" else row["logical_shard"] in (-1,None),
+                    "source handoff crossed training shard or assigned held-out family to training")
+            if assignment:
+                a=assignment[n]
+                require(a["split"]==split and a["logical_shard"]==row["logical_shard"] and a["queue_order"]==row["queue_order"],
+                        "source-package assignment differs from physical queue")
+            require(row["logical_turn_id"]==f"{s['family_id']}:t{i}" and row["source_message_index"]==u["source_message_index"] and
+                    sha(row["user_content"].encode())==u["text_hash"]==bytes(row["user_text_sha256"]).hex(),
+                    "source handoff source text, user role address or logical ID mismatch")
+            require(row["parent_user_ordinal"]==(i-1 if i else None) and row["recheck_after_regeneration"] is bool(i),
+                    "source handoff predecessor or recheck gate mismatch")
+            require(row["offline_opening_ids"]==(None if i else openings[n]["opening_ids"]) and
+                    row["offline_opening_length"]==(None if i else openings[n]["prompt_len"]), "source handoff changed opening or fabricated follow-up token input")
+            if need_cal or "generation_seed" in row:
+                ix=train_order(shard,row["queue_order"]) if split=="train" else None
+                require(row["generation_seed"]==turn_seed(s["family_id"],i) and row["dispatch_authorized"] is False and
+                        row["requires_accepted_predecessor"] is bool(i) and row["train_order"]==ix and
+                        row["requires_long_context_qualification"] is (None if i else (openings[n]["prompt_len"]>8192)),
+                        "user-only handoff recipe, queue order, dispatch or prerequisite differs")
+                if ix is not None and ix<200:
+                    calibration[key]=row
+            if need_cal or "admission_order" in row:
+                require((row["admission_order"],row["shard_admission_order"])==plan.get(n,(None,None)),
+                        "user-only handoff admitted-order projection differs or includes held-out data")
+            require(set(row) <= {"family_id","source_row","user_ordinal","source_message_index","domain","split","logical_shard",
+                                 "queue_order","user_content","user_text_sha256","parent_user_ordinal","recheck_after_regeneration",
+                                 "offline_opening_ids","offline_opening_length","logical_turn_id","generation_seed","dispatch_authorized",
+                                 "requires_accepted_predecessor","requires_long_context_qualification","train_order",
+                                 "admission_order","shard_admission_order"},
+                    "unverified content field in user-only source package")
+    require(seen==set(expected),"source handoff omitted selected prefix turns")
+    if need_cal:
+        p=root/cal_rel
+        require(file_sha(p)==manifest["parts"][cal_rel],"user-only calibration digest differs")
+        rows=query_dicts(d,"SELECT * FROM read_parquet(?)",[str(p)])
+        require(len({n for n,i in calibration})==200 and len(rows)==len(calibration) and
+                {(r["source_row"],r["user_ordinal"]):r for r in rows}==calibration,
+                "user-only calibration differs from first 200 training families")
+        used.append(p)
+    return used, {"status":"verified","split_files":len(queues),"source_bound_user_messages":len(seen),
+                  "train_only_planned_admission_order_recomputed":len(plan),"heldout_in_admission_plan":0,
+                  "source_role":"human","historical_assistant_outputs_exported":0,"future_input_lengths_fabricated":0}

@@ -1,0 +1,34 @@
+"""Prepare blinded follow-up review inputs, preserving the full original source history only for review."""
+import argparse
+from hashlib import sha256,file_digest
+import json
+from pathlib import Path
+import duckdb
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('version',type=Path);p.add_argument('candidates',type=Path);p.add_argument('out',type=Path);p.add_argument('--start',type=int,default=1)
+    a=p.parse_args();v,c,o=a.version.resolve(),a.candidates.resolve(),a.out.resolve();o.mkdir(exist_ok=True,parents=True);b=o/'blind';b.mkdir(exist_ok=True)
+    assert not (o/'followup_receipt.json').exists()
+    d=duckdb.connect(config={'threads':3,'memory_limit':'3GB'});manifest=json.loads((v/'source_manifest.json').read_text());d.execute('CREATE TEMP TABLE bases(filename VARCHAR,base BIGINT)')
+    d.executemany('INSERT INTO bases VALUES (?,?)',[(str(v/'source'/Path(sh['path']).name),sh['first_source_row']) for sh in manifest['shards']])
+    d.execute("""CREATE TEMP TABLE cases AS SELECT c.family_id,c.source_row,u.user_ordinal,u.source_message_index,u.user_text_sha256,
+        u.user_chars,c.review_id AS opening_review_id, ?-1+row_number() OVER (ORDER BY sha256('batch-001-fu:42:'||c.family_id||':'||u.user_ordinal),c.family_id,u.user_ordinal) AS review_id
+        FROM read_parquet(?) c JOIN read_parquet(?) u USING(source_row) WHERE u.user_ordinal>0""",
+        [a.start,str(c),str(v/'user_turns.parquet')])
+    d.execute('COPY (SELECT * FROM cases ORDER BY review_id) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)',[str(o/'followup_cases.parquet')])
+    q=d.execute("""SELECT z.review_id,z.source_message_index,z.user_text_sha256,r.conversations FROM cases z JOIN
+        (SELECT base+file_row_number AS source_row,conversations FROM read_parquet(?,filename=true,file_row_number=true) JOIN bases USING(filename)) r
+        USING(source_row) ORDER BY review_id""",[str(v/'source/*.parquet')])
+    h=sha256();n=0
+    while rows:=q.fetchmany(100):
+        for id,ix,digest,msgs in rows:
+            assert msgs[ix]['from']=='human' and sha256(msgs[ix]['value'].encode()).digest()==digest and ix>=2
+            raw={'id':id,'request':msgs[ix]['value'],'history':[{'role':'user' if m['from']=='human' else 'historical_assistant','text':m['value']} for m in msgs[:ix]]}
+            bb=(json.dumps(raw,ensure_ascii=False,separators=(',',':'))+'\n').encode();(b/f'{id:05d}.json').write_bytes(bb);h.update(bb);n+=1
+    assert n==d.execute('SELECT coalesce(sum(user_turns-1),0) FROM read_parquet(?)',[str(c)]).fetchone()[0]
+    receipt={'count':n,'first_id':a.start,'last_id':a.start+n-1,'blind_digest':h.hexdigest(),
+             'index_sha256':file_digest((o/'followup_cases.parquet').open('rb'),'sha256').hexdigest(),
+             'opening_index_sha256':file_digest(c.open('rb'),'sha256').hexdigest(),
+             'warning':'Original assistant messages are supplied only for source review; never use these as generation history.'}
+    (o/'followup_receipt.json').write_text(json.dumps(receipt,sort_keys=True,indent=2)+'\n');print(json.dumps(receipt))
+if __name__=='__main__':main()

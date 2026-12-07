@@ -1,0 +1,179 @@
+# Approved replacement: parent funding handoff
+
+The operator approved replacing the failed startup in the archived interactive Q&A, SHA-256 `2fd4c26682919d4d467a48360233d4131d3cc76f7a1f401c116942a6558f2475`. That approval permits one old call plus at most three new GPU calls, at most two concurrent workers, and one short CPU mount check. The joint cap is $108. The cumulative cap is $148.59. The Q&A production path needs **no signing key**. The parent operates the transaction and the launcher.
+
+## Run the funding command
+
+The default command is read-only. It opens no lockfile, creates no directory or receipt, does not book money, and cannot contact Modal.
+
+```sh
+S=/tmp/opencode-scratch/combined-regen-capture/stage-five-prep-67799
+R=/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/runs
+V1="$R/glm53-batch001-calibration"
+V2="$R/glm53-batch001-calibration-v2"
+LEDGER="$R/glm53-arm-a-combined-capture/budget.json"
+CPU="$V2/read-only-target-probe/billing.json"
+# Set EXPORT to the host's newly saved provider export.
+"$S/cpu-env/bin/python" -B "$S/pilot_fund_replacement.py" "$V1" "$V2" "$LEDGER" "$EXPORT" "$CPU"
+```
+
+After inspecting the preview, the parent adds `--apply` to that same command. Apply rechecks the vote, live ledger, actual source bytes, corrected CPU probe, independent review, provider rows, and both ceilings while it holds `.qualification-budget.lock`. Conflicting ownership or insufficient funding stops the transaction.
+
+`funding-handoff.json` is an immutable accounting receipt, not a launch command. The parent-owned issuer writes `pilot-authorization.json` after it binds the handoff digest **and the new live parent-ledger digest**. The accounting command never creates that authorization. Never run the old signed prototype as a substitute.
+
+## Inputs
+
+| Input | Exact requirement |
+| --- | --- |
+| Trusted scope | Both record directories contain exact copies of the archived replacement Q&A and original operator vote. The live ledger must contain the original matching cap approval. |
+| Corrected producer | `V2/staging.json` and `V2/independent-dry-review.json` must agree on commit `f00c70920f88158a3098a019098b8e821582b0da`, queue hashes, producer identity, and recipe. The review needs `passed:true`, `full_wave_approved:false`, `commit`, `queues`, `code_sha256`, and `native_recipe_sha256`. The code independently recomputes the reviewed package/host identity from `$S/replacement`. |
+| CPU identity | Uses the actual `read-only-target-probe/{intent,app,call,mounted-target,closed}.json`. Checks the pinned zero-GPU, one-input, 120-second launcher, read-only SDK mount, corrected engine bytes, seven pinned metadata digests, target Volume, and 62 weight shards. The kernel's `read_only_vfs` flag is not the SDK permission proof. |
+| CPU bill | `V2/read-only-target-probe/billing.json`, the existing schema with `source`, `scope`, `as_of_utc`, UTC reporting range, `apps`, `billing_rows`, `app`, `call`, `no_gpu`, `published_total_usd`, and `conservative_cpu_allowance_usd`. Rows must reconcile to the stated total. No rows means retain all five cents. |
+| Fresh provider export | `source:"modal-billing-report"`, `as_of_utc`, `period_start_utc`, `period_end_utc`, `apps`, `billing_rows`. Full workspace hourly UTC resource rows since Dec 2, including historical spend and the stopped v1 App, work. Optional `run_id`, `volume_id`, and `capture_id` must identify v1. Exports and CPU bill must be at most 15 minutes old. |
+| V1-scoped export alternative | If the v1 export omits all historical objects, also supply `V2/historical-headroom.json` with `source`, `as_of_utc`, `period_start_utc`, `period_end_utc`, `queried_object_ids`, and `billing_rows`. IDs must equal the historical App IDs in v1 `scoped_prior_charge_rows` plus all `historical_volume_exposure.volume_ids`. A ledger snapshot alone does not establish current charges. |
+
+No historical row may disappear or decrease. New historical charges and outstanding historical egress/retention reduce available funding. New v1 and CPU rows book as actuals by resource. The old v1 files and receipts remain immutable.
+
+## Budget and transaction recovery
+
+| Item | Amount |
+| --- | ---: |
+| New hard timeouts | 1,800 s first, 7,025 s resume, 7,025 s shard 1 |
+| Compute, including the three startup/tail allowances | $95.63722480 |
+| Repriced compute + retention + five-attempt reads + $1 other, including the separately counted UUID | $106.1055634595174670219421387 |
+| New v2 reservation | **$106.30** |
+| CPU entire envelope | $0.05, split between actual posted rows and the remaining hold |
+| Example CPU receipt, 00:27:45 UTC | $0.00004407 posted; $0.04995593 held |
+| Example predecessor liability, before later deltas | $0.05720432 posted; approximately $1.253478354 retained for unposted charges |
+
+The candidate transaction must fit **the original v1 hold as well as both caps**. It preserves unrelated reservations. The parent ledger atomically records the resource deltas and swaps the large v1 hold for the bounded v1 hold, CPU residual, and v2 reservation. There is never a second funded budget.
+
+On apply, `V2/accounting/codec/` contains hash-bound postflight modules for v2 only. `V2/accounting/view.json` is an isolated accounting projection, not spendable funds. `V2/accounting/transaction-status.json` is the current status. The parent ledger owns the immutable handoff contents and the initial view. If the process stops after ledger replacement but before handoff publication, repeat the identical funding command with `--apply` and fresh evidence. It finishes publication without reserving or charging again. A conflicting receipt or prior v2 control claim blocks a new funding operation.
+
+## After capture
+
+The producer's authority continues to bind the actual parent ledger. Postflight settlement must target **the isolated view**. Do not run the v1 settlement script against the shared parent ledger.
+
+```sh
+CODEC="$V2/accounting/codec"
+VIEW="$V2/accounting/view.json"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1
+export PYTHONPATH="$CODEC:$S/replacement/pilot-code:/tmp/opencode-scratch/combined-regen-capture/collector-69640/deps"
+PY="$S/cpu-env/bin/python"
+"$PY" -B "$CODEC/pilot_settlement.py" "$V2" "$V2_PROVIDER_EXPORT" --ledger "$VIEW"
+# Run the independent reader and observations with the replacement's frozen queues and collector as documented.
+"$PY" -B "$CODEC/pilot_observations.py" "$V2" "$S/replacement/pilot-queues" \
+  --ledger "$VIEW" --batch "$R/../datasets/open-perfectblend/batch-001"
+```
+
+For parent reconciliation, use the source tool from scratch, **not** the isolated codec on `PYTHONPATH`:
+
+```sh
+PYTHONPATH="$S" "$PY" -B "$S/pilot_replacement_transaction.py" reconcile \
+  --v2-record "$V2" --ledger "$LEDGER" --host "$S/replacement" --provider "$FULL_FRESH_WORKSPACE_EXPORT" --apply
+```
+
+The reconciliation export must also cover the v2 App and Volume rows through the child statement. The parent imports positive child deltas once, retains outstanding costs, and records `V2/accounting/combined-finance.json`, including failed v1 cost, actual CPU cost, v2 cost, and zero v1 credit. A qualified, current v2-only quote can also produce `V2/step-5-combined.json`. Pending work or a partial v2 still gets billed. An over-cap realized bill is recorded and reported as a stop, never as funding authority.
+
+## Local proof
+
+`test_pilot_replacement_transaction.py` passed **13 tests** against disposable copies. Cases include read-only CLI preview, real Q&A and CPU receipt format, locked apply, stale/foreign claims, cap rejection, a crash after parent commit, late v1/CPU charges, a real-format v2 failed settlement, and an idempotent import into the copied parent ledger. A test-only review is used when the final independent review is not yet present. No provider request, paid call, real reservation, real ledger write, or operator-file edit occurred.
+
+```sh
+cd "$S"
+PYTHONPATH="$S/collector-ca098ea:$S" PYTHONDONTWRITEBYTECODE=1 \
+  "$S/cpu-env/bin/python" -B -m pytest -p no:cacheprovider -q test_pilot_replacement_transaction.py
+```
+
+## Historical prototype, superseded by the Q&A approval
+
+The following is the earlier no-authority assessment and signed **offline test prototype**. It is retained as evidence of the v1 failure and the earlier sizing decision. The Q&A path above is the production interface.
+
+The $108 approval does not authorize another submission. The approved bundle allowed up to three GPU calls, with no automatic retry. V1 used one call. A fresh interrupt and a new pair would bring the lifetime count to four. Get an explicit operator decision that names the new attempt, the additional calls, and the unchanged joint dollar and cumulative ceilings.
+
+The unchanged $107.75 reservation also fails the conservative headroom calculation below. No new approval, reservation, Volume, capture, provider query, or launch was made here. All rollover writes in the tests went to new temporary directories.
+
+## V1 evidence
+
+I checked the archived `pilot-billing-settled.json`, original tickets and provider IDs, stopped App, final get receipt, each downloaded file hash, native reader report, and copied ledger. The failed call returned `Aliased file: /weights/weights/target/chat_template.jinja`. The archive contains no collect phase.
+
+| Item | Bound value |
+| --- | --- |
+| Run / record directory | `batch001-first200-native-calibration-v1` / `artifacts/runs/glm53-batch001-calibration` |
+| Capture UUID / output Volume | `f0fab5df-cfe4-4183-9f56-6ccf2022cdce` / `vo-jPDNJhxnCpxipOJizEjEqi` |
+| App / function call | `ap-2ectR7fxeJuevKkZNHtnG8` / `fc-01M8YSD15D1E9VWPGR3Q6V76RS` |
+| Source work | Zero attempted families, enqueues, retained replies, or positions. No native manifest. |
+| Download | 4,907 bytes. No pre-resume UUID, journal, or connector GET. |
+| Provider as of 2026-12-03 20:29:45 UTC | $0.05409725 GPU + $0.00310707 CPU/RAM = **$0.05720432 posted**. No posted Volume or egress row. |
+| Existing ledger | $40.60981605 cumulative posted. The current v1 `-unposted-charges` hold is approximately $107.69279527. It is not free cash or a second allocation. |
+
+The prior claim, ledger rows, UUID, control intents, downloaded bytes, and billing archive remain intact. The proposal keeps v1 as the financial predecessor and assigns it zero training credit.
+
+## What the bounds permit
+
+This is a planning estimate from the named archived export. It is not a final invoice or a promise that an attempt can finish.
+
+| Calculation | USD |
+| --- | ---: |
+| V1 posted compute | 0.057204320 |
+| Conservative maximum compute for this one stopped App | 0.310681760 |
+| Unposted compute allowance | 0.253477440 |
+| Unposted v1 transfer: `4907 / 2^30 × 5 × $0.04` | 0.000000914 |
+| Additional v1 allowance for other late charges | 1.000000000 |
+| V1 hold retained for unposted charges | **1.253478354** |
+| V1 one-month storage, already provided in ledger | 0.000000411 |
+| Prior unrelated Volume allowance outside the pilot | 0.063905299 |
+| Additional headroom under the shared $108 ceiling | 106.689316915 |
+| Additional headroom under the cumulative $148.59 ceiling | **106.634059026** |
+| Default $107.75 proposal shortfall | **1.115940974** |
+
+The provider reported the dedicated App created at 12:26:41 and stopped at 12:26:57 Pacific. There was one four-H200 call. The calculation allows two seconds of timestamp rounding and the full 35-second tail: `53 × $0.00586192 = $0.310681760`. Only the published $0.05720432 is booked. The rest is an allowance, not invented usage.
+
+The maximum uses the smaller of two independent limits. The joint limit subtracts v1 posted spend, its remaining hold, and its retention from $108. The experiment limit subtracts all booked spend, monthly storage, prior Volume exposure, and the v1 hold from $148.59. An existing unrelated reservation blocks the proposal. Any new v1 bucket delta before handoff needs normal v1 reconciliation and a fresh review. A removed bucket, credit, or unknown resource requires investigation.
+
+One **unapproved** example keeps the 1,800-second interrupt limit and reduces both collection timeouts from 7,155 to 7,045 seconds. The independently recomputed worst-case cost is $106.340040260. A $106.50 reservation leaves about $0.134059 of cumulative headroom above the retained allowances. This assumes the same resource rates, storage, individual time limits, one first connector GET, one final get, and the five-attempt egress bounds. Shorter timeouts can leave the fixed 200 incomplete. If current checks or a prudent margin do not fit, keep the pilot stopped or ask for a different explicit decision.
+
+## Separate accounting for a possible v2
+
+`pilot_budget_rollover.py` has a read-only planning CLI. Its Python helpers return candidate ledger objects in memory or create an isolated offline accounting copy. It contains no controller, provider client, paid submission mechanism, or command to apply a rollover to a live ledger. The actual `$107.69279527` hold remains where it was.
+
+| Helper | Contract |
+| --- | --- |
+| `plan(v1_record, ledger, export, proposed=None)` | Recheck the immutable failure, current provider rows, both ceilings and visible reservations. Report `not_authorized` even if a proposal fits. |
+| `build_v2_codec(source, new_dir, source_hashes, hash_of_source_hashes, limits)` | Create new read-only copies of the six accounting/receipt/limit files. Bind `RUN` to v2, pin reviewed limits, and add the v2 scope guard. Refuse an existing destination. |
+| `simulate_funding(v1_record, ledger, export, signed_decision, public_key, trusted_key_sha256, limits)` | Verify explicit authority, proposal hash, known v1 liabilities and repriced bounds. Return a candidate atomic parent-ledger image plus a separate v2 accounting view. Repeated identical input does not reserve twice. |
+| `verify_v2_namespace(...)` / `verify_v2_bundle(...)` | Require a distinct sibling `glm53-batch001-calibration-v2` directory, new UUID, named v2 Volume, new provider IDs, v2 authorization, reviewed code and accounting hashes. Bind the corrected mount proof and reject reused predecessor evidence. |
+| `reconcile_parent(parent_image, v1_record, latest_v1_export, v2_accounting_view, v2_bill)` | Import child bookings once and replace, rather than add, the child's reservations. Reconcile positive late v1 buckets under separate adjustment IDs. Preserve settled rows and reject stale or regressing evidence. |
+| `combined_forecast(v2_record, v2_bill, reconciled_finances)` | Require the qualified v2 native observations, hash-bound v2 forecast, and a v1 export at least as recent as the v2 bill. Count only v2 positions. Report v1 cost, v2 cost, total cost, and all-in dollars per million separately. |
+
+The parent budget is the only source of funds. Do not add the isolated view's apparent headroom to the parent. Do not hand the view to a launcher. It exists because the old v1 accounting format had a single settlement slot and required its run to be the only active reservation. The separate v2 adapter checks its own run instead of overwriting that slot.
+
+The authority proof in the tests uses an ephemeral Ed25519 key. No real operator key or signature was read or generated. A future trusted integration must independently pin the actual approver's public key. Never treat a self-generated key or test signature as approval. The signed payload covers v1 and v2 names, fixed queues, corrected code/review, alias-fix proof, budget review, v1 bill/export, v2 limits, and the lifetime count of four. V1's signed or unsigned authority is not interchangeable with this decision.
+
+The v2 accounting copy checks `PILOT_V2_APPROVAL`, `PILOT_V2_TRUSTED_PUBLIC_KEY`, and `PILOT_V2_TRUSTED_KEY_SHA256` whenever it opens the run. Those are inputs to an independently reviewed accounting adapter, not a way to authorize new work. The trust anchor must come from the budget owner through a separate channel.
+
+An authorized production handoff would still need a reviewed, single-writer transaction under the existing budget lock. It must compare the live ledger/export hashes immediately before replacing the reservation. Refresh prior unrelated App/Volume billing and the rate and corrected-mount evidence at that point. Require no conflicting claim. The reviewed v1 postflight must finish first. After handoff, route positive v1 late charges through the joint envelope; the old writer must not recreate its original large hold. The offline prototype does not install or run this handoff.
+
+## Reproduce locally
+
+From the assigned scratch, use the final collector snapshot and CPU dependencies. The first command prints the plan from archived files. The others use temporary ledger copies and test-only v2 IDs and signatures.
+
+```sh
+S=/tmp/opencode-scratch/combined-regen-capture/stage-five-prep-67799
+F=/tmp/opencode-scratch/combined-regen-capture/collector-69640
+R=/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/runs
+cd "$S"
+export PYTHONPATH="$S/collector-ca098ea:$F/deps:$S" PYTHONDONTWRITEBYTECODE=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=1
+V1="$R/glm53-batch001-calibration"
+"$S/cpu-env/bin/python" -B pilot_budget_rollover.py "$V1" \
+  "$R/glm53-arm-a-combined-capture/budget.json" "$V1/provider-exports/20261203T202945192161Z.json"
+"$S/cpu-env/bin/python" -B -m pytest -p no:cacheprovider -q --tb=short test_pilot_budget_rollover.py
+"$S/cpu-env/bin/python" -B -m pytest -p no:cacheprovider -q --tb=short test_pilot_accounting.py
+```
+
+Four rollover tests passed in 14.48 seconds. All 28 first-reader and accounting tests passed in 54.93 seconds. The independent late-billing control adds a mocked $0.04 GPU increment to v1 after v2 settlement. Repeating the same refresh leaves the parent image and totals unchanged. The tests also reject a changed signature, v1 approval in place of v2 approval, a foreign UUID, an extra reservation, and a regressing charge bucket.
+
+The 200-family positive test runs the real local collector and reader with a fake engine. The temporary v2 postflight binds the new UUID, signed test scope and mock bill. It counts 48 synthetic positions, 200 attempted families, and zero v1 positions. The all-in formula is `(v2 published + v1 published) × 1,000,000 / 48`. The synthetic fixture provides no production yield estimate. Another test uses a zero-output v2 and verifies no scale quote. The real CPU teacher rejects toy native probabilities; the fixture never credits them as a successful real teacher check.
+
+See [pilot-accounting-report.md](pilot-accounting-report.md) for the first-reader proof, byte accounting, and provider export fields.

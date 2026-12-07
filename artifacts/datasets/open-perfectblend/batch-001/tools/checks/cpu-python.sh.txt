@@ -1,0 +1,12 @@
+#!/bin/sh
+# Use the already installed CPU libraries without uv, pip, model downloads, or bytecode writes.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+cache="$HOME/.cache/uv/archive-v0"
+export PYTHONDONTWRITEBYTECODE=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
+export TMPDIR="$here" CUDA_VISIBLE_DEVICES="" PYTHONNOUSERSITE=1 OPB_CPU_REEXEC=1
+if [ -n "${OPB_PYTHON:-}" ]; then
+    exec "$OPB_PYTHON" -B "$@"
+fi
+export PYTHONPATH="$cache/UwZpeJd_AkLmHdAM5ZDFJ:$cache/DA53hLiuIYZjllRu:$cache/rG8YXmDAWr5vPdht"
+exec "$cache/oxDqDilhsr5W6hDpiEH8b/bin/python" -B "$@"

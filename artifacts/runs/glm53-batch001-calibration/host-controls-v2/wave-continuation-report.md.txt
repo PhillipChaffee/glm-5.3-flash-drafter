@@ -1,0 +1,73 @@
+# Step 5: offline continuation from the fixed pilot
+
+`{"dispatch_authorized":false}`
+
+The coordinator can now stage all ten training shards from the frozen release and carry forward verified pilot replies without changing their ownership. The handoff contains the original user turns, opening token IDs, accepted history, and next eligible inputs. It binds the native files for a later trainer manifest. The ten-worker wave still requires separate approval.
+
+Local commit: `54f0268d10b4e178c6618f178be0bd881b0619e8`, based on `449ed73b74eadd3648585b9575c92ca9c253220d`. Worktree: `/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/native-wave-continuation-offline`. The commit adds `gpu/modal_workers/native_wave_inputs.py`, `gpu/modal_workers/native_wave_imports.py`, and `tests/test_native_wave_inputs.py`. All 43 Python files in the frozen `collector-449ed73/{gpu,glm_flash_drafter}` package matched the base commit byte for byte. Keep that package pinned for the current pilot. There was no cloud call, spend, PR, generation, or training in this session.
+
+## Stage a snapshot
+
+Use Python 3.12+ with local DuckDB, tokenizers, Jinja2, CPU PyTorch, and safetensors. Run from the new worktree. Supply the pilot UUID from the controller's original receipt. Use a fresh output directory and a quiescent local download. If the two owners came down separately, supply both roots on the same command.
+
+The checked `BATCH_ROOT` was `/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/datasets/open-perfectblend/batch-001`. The local check used `cpu-env/bin/python` beside this report with `PYTHONPATH=/tmp/opencode-scratch/combined-regen-capture/collector-69640/deps`. macOS denied network access to the fixture test, CLI, and gate processes.
+
+```sh
+python -m gpu.modal_workers.native_wave_inputs \
+  "$BATCH_ROOT" "$NEW_OUTPUT_DIR" "$PINNED_PILOT_QUEUES" "$PILOT_DOWNLOAD" \
+  --pilot-capture-id "$EXPECTED_PILOT_UUID"
+```
+
+Keep the receipt SHA-256 printed by the command. `wave-inputs.json` contains the global family admission order, both recipes, pilot completion status, counts, and ten shard file hashes. Each `wave-shard-NN.json` contains whole families in local admission order and the source IDs for all their turns. All eleven files and the CLI receipt explicitly set `dispatch_authorized:false`. Even a shard renamed `shard-00.json` fails the fixed pilot loader's digest check.
+
+The adapter authenticated `release.json` (`349584e4184a6ce7c1cb4e05dcdfb7263678466550ff9feb7bf0a6060f210c7d`) and all 164 payload sizes and hashes. It joined training source rows with the review and admission tables. It compared the first 200 families to the two pinned pilot queues. The admission table SHA-256 is `56e304368e0ca7299bcd929577eab8bbc79affa535ae367ea187560d9fa60959`. The generation and native capture recipe hashes are `8dc00b1713341ba0ef190802cd6952614a5249c675ec59614a873326f40f16d0` and `64ca641ce0c4995bc65239410cd2208e51ed584beb8abcd04bb079761b52b81b`.
+
+## Read the inputs and retained files
+
+```python
+from gpu.modal_workers.native_wave_inputs import load_wave_shard
+from gpu.modal_workers.native_wave_imports import unique_native_files
+
+shards = [load_wave_shard(output, i, receipt_sha256=receipt_sha256) for i in range(10)]
+source_turns = [t for s in shards for family in s.families for t in family.turns]
+pilot_files = [ref for s in shards if s.pilot for ref in s.pilot.native_files()]
+ordered_files = unique_native_files(pilot_files, training=source_turns)
+next_inputs = list(shards[0].next_inputs())  # Pairs of frozen Turn and qualified Prompt.
+```
+
+`reconcile_native_shards` independently replays each materialized owner. It checks the original journal, prompt history and tensor. If an origin already has a native manifest, the adapter also checks its seal. A missing manifest stays missing. The handoff stores source seeds, original engine prompt/output IDs, accepted marker hashes, parent markers, invocation and request IDs, and the native record. The output IDs include retained reasoning and the terminal label.
+
+`ref.resolve_connector(original_root)` checks ownership, the saved manifest identity when present, the acceptance and journal hashes, and the tensor. `unique_native_files` requires independently verified inputs. It checks frozen training membership, source address, task, shard, recipe and ordered parent markers. It rejects duplicate source turns even under different capture IDs or file names. It returns native record-ID order. Source admission order remains available separately.
+
+Holds and rejected branches preserve their accepted prefix. An ambiguous attempt, an unmarked recoverable tensor, or a missing pilot owner withholds that shard's next window. Reconcile the original owner and prepare a new snapshot. Each snapshot describes one point in time. Do not reuse its next window after an attempt or import overlapping snapshots as separate owners.
+
+## Executed fixture result
+
+These counts come from the supplied fake-engine, connector-format fixture. They give no production credit or price estimate. Each shard contains 480 frozen training families.
+
+| Shard | Reviewed turns | Families with eligible work | Remaining possible turns | Accepted replies | Credited positions | Positions to 1M |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 00 | 601 | 380 | 473 | 5 | 40 | 999,960 |
+| 01 | 583 | 380 | 465 | 1 | 8 | 999,992 |
+| 02 | 587 | 480 | 587 | 0 | 0 | 1,000,000 |
+| 03 | 582 | 480 | 582 | 0 | 0 | 1,000,000 |
+| 04 | 588 | 480 | 588 | 0 | 0 | 1,000,000 |
+| 05 | 585 | 480 | 585 | 0 | 0 | 1,000,000 |
+| 06 | 588 | 480 | 588 | 0 | 0 | 1,000,000 |
+| 07 | 597 | 480 | 597 | 0 | 0 | 1,000,000 |
+| 08 | 582 | 480 | 582 | 0 | 0 | 1,000,000 |
+| 09 | 598 | 480 | 598 | 0 | 0 | 1,000,000 |
+| Total | 5,891 | 4,600 | 5,645 | 6 | 48 | 9,999,952 |
+
+Of the fixture's 246 pilot turns, six committed, one was held, and 196 stopped at length. One descendant had a held ancestor and 42 had a rejected ancestor. All 200 pilot families settled. Three families committed every turn. Shards 00 and 01 next select global admission orders 1,000 and 1,001. Shards 02 through 09 next select 200 through 207, respectively.
+
+- [Staged fixture receipt](../wave-continuation-40904/release-handoff/wave-inputs.json): `6a2c73f1222a136d4ac93ad1ac0694d2a7dcb385a4f76a60585cdf8ef52d29b1`. A [second process](../wave-continuation-40904/read-handoff.json) reopened all six original tensors, totaling 129,165,304 bytes. The original fixture manifest remains `d0bf2af13b2c6c4ef565f3b0879dbb98d7b68bb27c11ce833a00f973c9dae558`.
+- With two partial roots, both input orders produced receipt `0268d87ab416ca94308d959ebc64b88cd6047ac51648f53f71b9f397e48a8c99`: two attempted families, 16 positions, `pilot_complete:false`. For source row 1,183,515, the next turn reproduced all 36 original successor prompt IDs and the original opening marker. The source still owned the opening.
+- The boundary test started at 999,875 positions, continued the already-started family at 1,000,020, and stopped at 1,000,085. It did not select another opening. Negative tests covered cross-root replay, changed or missing parent markers, duplicate invocations, wrong capture/queue, changed admission and connector bytes, and a replaced handoff receipt.
+- [83 CPU tests passed](../wave-continuation-40904/handoff-tests.log), including all ten new tests with `GLM_CALIBRATION_BATCH`, `GLM_PILOT_QUEUES`, and `GLM_PILOT_FIXTURE` set. The fixture paths are `../collector-69640/queues` and `../collector-69640/final-proof/test_actual_frozen_200_mixed_n0/download`. The fixture-only UUID is `0ad64480-6c7e-4825-99a0-65429e2ec420`. `python -m glm_flash_drafter` verified the pinned reference checksums. The [network-disabled gates](../wave-continuation-40904/handoff-gates.log) passed 18 of 21. OSV lacked local advisory and license data. Vulture reported the two unchanged variables at `glm_flash_drafter/offline_eval.py:56-57`.
+
+## What the launch decision still needs
+
+Use the actual fixed-200 capture UUID and its verified snapshot for the decision. Match per-shard credited positions, receipt hashes, and remaining family counts to the controller's calibration observations. `pilot_complete:true` establishes attempted-family and settlement counts only. Use the live recovery evidence, measured task mix, throughput, final compute charges, storage high-water marks, and transfer terms for the quote. The coordinator's `pilot_projection.py:64-171` computes per-shard supply gaps and scenarios from qualified observations.
+
+The authorized caller will still need a wave writer with its own identity and journal. It must reconcile new outcomes with the imported prefix before selecting each new window. For the final trainer manifest, keep the origin proofs, copy verified connector bytes into one root with distinct relative paths, then use the existing native sealer and reader. This adapter supplies bound file references and checks the global join; it does not publish a combined training manifest. Neither the production storage budget nor live ten-worker recovery was tested here. Stop for the user's wave decision after calibration.

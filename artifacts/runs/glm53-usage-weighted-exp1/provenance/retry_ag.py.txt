@@ -1,0 +1,245 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict
+import collections
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import time
+import traceback
+
+import modal
+
+from glm_flash_drafter.budget import (
+    BudgetLedger, CPU_CORE_HOURLY_RATE_USD, RAM_GIB_HOURLY_RATE_USD, MODAL_TOPOLOGIES,
+    StageTopology, SECONDS_PER_HOUR, VOLUME_V2_MONTHLY_RATE_PER_GIB_USD,
+)
+from glm_flash_drafter.features import CANONICAL_ARMS, FeatureSet, FeatureSlot
+from gpu.modal_workers.common import atomic_write_json
+
+EXP = "glm53-usage-weighted-exp1"
+IMAGE_ID = "im-fCBjQGbNaxANP6uXkwNCfE"
+CPU, MEM = 8, 49152
+TRAIN_CPU, TRAIN_MEM = 4, 49152
+PREP_MAX_S, TRAIN_MAX_S = 1800, 10000
+PREP_BOUND, TRAIN_BOUND = 6.50, 16
+CPU_STAGE = "usage_weighted_cpu"
+PRIOR = Path("/prior")
+OUT = Path("/experiment")
+CACHE = OUT / "paired_features"
+IMAGE = modal.Image.from_id(IMAGE_ID).add_local_python_source("gpu","glm_flash_drafter")
+if modal.is_local():
+    IMAGE = IMAGE.add_local_file(Path.cwd()/"gpu/requirements-gpu.in","/root/gpu/requirements-gpu.in")
+PRIOR_VOL = modal.Volume.from_name("glm53-layer-stream-exp1-cache",version=2).read_only()
+WEIGHTS = modal.Volume.from_name("glm-serve-weights").read_only()
+DEST = modal.Volume.from_name(EXP+"-cache",version=2,create_if_missing=True)
+app = modal.App(EXP+"-train-ag")
+def digest(path):
+    with path.open("rb") as fp: return hashlib.file_digest(fp,"sha256").hexdigest()
+def size(directory):
+    return sum(f.stat().st_size for f in directory.rglob("*") if f.is_file()) if directory.exists() else 0
+
+
+@app.function(image=IMAGE, cpu=CPU, memory=MEM, timeout=PREP_MAX_S, volumes={"/prior":PRIOR_VOL,"/experiment":DEST}, retries=0, scaledown_window=2)
+def prepare():
+    start=time.monotonic()
+    import torch
+    from glm_flash_drafter.feature_cache import CacheManifestV3, FeatureCacheReader, FeatureCacheWriter
+    from glm_flash_drafter.regeneration import assign_prompt_family_splits
+    from glm_flash_drafter.usage_weighted_mean import USAGE_SHARES
+    from gpu.modal_workers.usage_weighted_cache import COMPLETED_STREAMS, PAIRED_SLOTS, write_paired_sample
+    tmp=OUT/"preparing_paired_features"
+    before=size(tmp)+size(CACHE)
+    result={}
+    try:
+        assert not tmp.exists() and not CACHE.exists()
+        src=PRIOR/"cache"
+        must_match={"manifest.json":"15d5cc59b546388301362dbab53df158627d08c939607af672957c5dc67899f7",
+                    "samples.idx":"a6a16baa1ed234a9d701108f1bc761513d2210b1a719a7196465d0112aa84b01",
+                    "samples_meta.jsonl":"7225b786c217fd0499056fd7a523980409b4e45c33e8a05b90052a80e2d499a2"}
+        assert all(digest(src/f)==sha for f,sha in must_match.items())
+        jr=PRIOR/"regen/journal.jsonl"
+        assert digest(jr)=="b03748e913575b2a00f67d6c90150b381d043f398ad767003a8a78e1414065f4"
+        journal=[r for l in jr.read_text().splitlines() if (r:=json.loads(l))["finish_reason"]=="stop"]
+        family=lambda r:r['turn_id'].split(':',1)[0]
+        splits=assign_prompt_family_splits([family(r) for r in journal],seed=42)
+        source_meta=json.loads((src/"manifest.json").read_text())
+        assert len(journal)==107 and source_meta["teacher_slot_id"]=="M45" and source_meta["dtype"]=="bfloat16" and source_meta["hidden_size"]==4096
+        assert source_meta["target_revision"]=="46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
+        counts=collections.Counter()
+        manifest=CacheManifestV3(3,source_meta["target_revision"],PAIRED_SLOTS,"M45",4096,"bfloat16",
+                                 {"source":"glm53-layer-stream-exp1-cache/cache","source_manifest":must_match["manifest.json"],
+                                  "usage_shares":json.dumps(dict(USAGE_SHARES)),"experiment_id":EXP})
+        reader=FeatureCacheReader(src,COMPLETED_STREAMS)
+        writer=FeatureCacheWriter(tmp,manifest,max_shard_bytes=1024**3)
+        try:
+            for i in range(105):
+                sample=reader.read_sample(i); rec=journal[i]
+                n=rec['prompt_len']; m=rec['completion_len']
+                assert sample.record_id==rec['turn_id'] and sample.family==family(rec) and sample.split==splits[sample.family]
+                assert sample.token_ids==tuple(rec['prompt_token_ids']+rec['completion_token_ids'])
+                assert sample.attention_mask==(1,)*(n+m) and sample.loss_mask==(0,)*n+(1,)*m
+                write_paired_sample(sample,writer,4096)
+                counts["positions"]+=n+m;counts[sample.split]+=1
+                if i%10==0: print(f"paired features {i+1}/105",flush=True)
+            assert counts["val"]==11 and counts["positions"]==419920
+        finally: reader.close();writer.close()
+        tmp.rename(CACHE)
+        result.update(ok=True,counts=dict(counts),layers=sorted(USAGE_SHARES),slots=[s.slot_id for s in PAIRED_SLOTS],source_sha=must_match)
+    except Exception:
+        result.update(ok=False,error=traceback.format_exc())
+    result.update(bytes_added=max(0,size(tmp)+size(CACHE)-before),seconds=time.monotonic()-start)
+    atomic_write_json(OUT/"prepare_result.json",result);DEST.commit();return result
+
+
+def export_trained_arm(arm,name):
+    import torch
+    from safetensors.torch import save_file
+    from safetensors import safe_open
+    raw=CANONICAL_ARMS[arm]
+    src=OUT/"checkpoints"/name
+    reference=PRIOR/"vllm_drafters"/arm
+    model=OUT/"vllm_drafters"/name
+    if model.exists(): raise FileExistsError(model)
+    meta=json.loads((src/"resume_metadata.json").read_text())
+    assert meta["feature_slot_ids"]==[FeatureSlot(i,"usage_weighted_mean").slot_id for i in raw.decoder_indices]
+    cfg=json.loads((reference/"config.json").read_text())
+    assert cfg["dflash_config"]["target_layer_ids"]==list(raw.decoder_indices) and cfg["confidence_head_with_markov"]
+    cfg["glm53_usage_weighted_decoders"]=list(raw.decoder_indices)
+    state=torch.load(src/"checkpoint.pt",map_location="cpu",weights_only=True,mmap=True)["model_state_dict"]
+    skip={"embed_tokens.weight","lm_head.weight","teacher_norm.weight"}
+    remap={"markov_w1.weight":"markov_head.markov_w1.weight","markov_w2.weight":"markov_head.markov_w2.weight",
+           "confidence_head.weight":"confidence_head.proj.weight","confidence_head.bias":"confidence_head.proj.bias"}
+    tensors={remap.get(key,key):v.detach().to(torch.float32 if key.startswith("confidence_head.") else torch.bfloat16).contiguous()
+             for key,v in state.items() if key not in skip}
+    with safe_open(reference/"model.safetensors",framework="pt",device="cpu") as f:
+        assert set(tensors)==set(f.keys())
+        for k,v in tensors.items():
+            s=f.get_slice(k); assert s.get_shape()==list(v.shape) and {"BF16":torch.bfloat16,"F32":torch.float32}[s.get_dtype()]==v.dtype,k
+        assert not torch.equal(tensors["fc.weight"],f.get_tensor("fc.weight"))
+    model.mkdir(parents=True)
+    save_file(tensors,str(model/"model.safetensors"));atomic_write_json(model/"config.json",cfg)
+    with safe_open(model/"model.safetensors",framework="pt",device="cpu") as f:
+        for k,v in tensors.items(): assert torch.equal(f.get_tensor(k),v),k
+    return {"path":str(model),"sha256":digest(model/"model.safetensors"),"verified_tensors":len(tensors)}
+
+
+@app.function(image=IMAGE,gpu="H200",cpu=(TRAIN_CPU,TRAIN_CPU),memory=(TRAIN_MEM,TRAIN_MEM),timeout=TRAIN_MAX_S,
+              startup_timeout=240,retries=0,max_containers=2,single_use_containers=True,
+              volumes={"/prior":PRIOR_VOL,"/experiment":DEST,"/weights":WEIGHTS},scaledown_window=2)
+def train_and_compare(arm,expected):
+    start=time.monotonic()
+    import torch
+    from glm_flash_drafter.objectives import paired_family_bootstrap
+    from gpu.modal_workers import stage3_train as train
+    from gpu.modal_workers.stage3_specs import serialize_feature_set
+    raw=CANONICAL_ARMS[arm]; name=arm+"_weighted"
+    weighted=FeatureSet(name, tuple(FeatureSlot(i,"usage_weighted_mean") for i in raw.decoder_indices))
+    checkpoint=OUT/"checkpoints"/name; exported=OUT/"vllm_drafters"/name
+    result={"arm":arm,"weighted_arm":name}
+    before=size(checkpoint)+size(exported)
+    try:
+        assert not checkpoint.exists() and not exported.exists()
+        assert "H200" in torch.cuda.get_device_name(0)
+        torch.set_num_threads(TRAIN_CPU)
+        train._EXPERIMENT_VOLUME=DEST
+        args={"cache_dir":str(CACHE),"stage":"stage_3_h200","pre_fc_slot_norm":"none"}
+        assert arm in ("A","G") and expected["source_replay_receipt"]==f"offline_{arm}_v1.json"
+        old=expected["report"]; control=expected["measured_control"]; result["control"]=control
+        assert control["eligible_anchor_count"]==old["eligible_anchor_count"]==5482 and control["censored_block_count"]==old["censored_block_count"]==7
+        assert set(control["family_s_tau"])==set(old["family_s_tau"])
+        assert all(math.isfinite(x) for x in (control["s_tau"],*control["family_s_tau"].values(),*control["survival_by_pos"],*control["mean_overlap_by_pos"]))
+        result["raw_replay_delta"]=control["s_tau"]-old["s_tau"]
+        result["source_replay_receipt"]=expected["source_replay_receipt"]
+        init=train._apply_matched_shared_init
+        def checked_init(runtime,feature_set,base_seed):
+            trunk,fc=init(runtime,feature_set,base_seed)
+            if trunk!=expected["trunk_hashes"] or any(fc[y.slot_id]!=expected["fc_block_hashes"][x.slot_id] for x,y in zip(raw.slots,feature_set.slots,strict=True)):
+                raise ValueError(f"{arm} unmatched initial weights")
+            return trunk,fc
+        train._apply_matched_shared_init=checked_init
+        step_once=train._run_optimizer_step
+        def first_step(*a,**kwargs):
+            loss=step_once(*a,**kwargs)
+            if not math.isfinite(loss): raise ValueError(f"Nonfinite first training loss in {name}")
+            atomic_write_json(OUT/f"{name}_v2_started.json",{"arm":name,"optimizer_steps_completed":1,"initialization_matched":True,"step_loss":loss})
+            DEST.commit();train._run_optimizer_step=step_once
+            print(f"{name}: completed first optimizer step with matched weights",flush=True)
+            return loss
+        train._run_optimizer_step=first_step
+        print(f"{arm}: training {name}; historical drift recorded for audit, using saved contemporary raw control",flush=True)
+        tr=train._execute_stage3_train_arm(arm_name=name,serialized_slots=serialize_feature_set(weighted),checkpoints_root=str(OUT/"checkpoints"),
+                run_id=name,seed=42,learning_rate=0.0003,batch_size=16,grad_accum_steps=1,total_tokens=250000,checkpoint_every_steps=500,**args)
+        print(f"{arm}: completed {tr['step']} optimizer steps, {tr['tokens_seen']} valid tokens",flush=True)
+        assert tr["step"]==1956 and tr["tokens_seen"]==250001 and tr["teacher_norm_frozen"]
+        assert tr["trunk_hashes"]==expected["trunk_hashes"]
+        for left,right in zip(raw.slots,weighted.slots,strict=True):
+            assert expected["fc_block_hashes"][left.slot_id]==tr["fc_block_hashes"][right.slot_id],left.slot_id
+        result.update(training={k:v for k,v in tr.items() if k!="receipt"},initialization_matched=True)
+        wr=train._execute_stage3_offline_eval_arm(arm_name=name,serialized_slots=serialize_feature_set(weighted),checkpoints_root=str(OUT/"checkpoints"),**args)
+        treatment=wr["report"]; assert treatment['eligible_anchor_count']==5482 and treatment['censored_block_count']==7
+        assert set(control["family_s_tau"])==set(treatment["family_s_tau"])
+        family_delta={f:treatment["family_s_tau"][f]-q for f,q in control["family_s_tau"].items()}
+        result.update(weighted=treatment,point_delta=treatment["s_tau"]-control["s_tau"],family_delta=asdict(paired_family_bootstrap(family_delta)),
+                      export=export_trained_arm(arm,name),ok=True)
+    except Exception:
+        result.update(ok=False,error=traceback.format_exc())
+    result.update(seconds=time.monotonic()-start,bytes_added=max(0,size(checkpoint)+size(exported)-before))
+    atomic_write_json(OUT/f"offline_{arm}_v2.json",result); DEST.commit();return result
+
+
+@app.local_entrypoint()
+def main(out_dir: str, prior_dir: str):
+    root=Path(out_dir); old=Path(prior_dir)
+    raw_master=json.loads((root/"budget.json").read_text())
+    master=BudgetLedger(root/"budget.json",experiment_id=EXP)
+    assert master.summary().cap_usd==125. and set(raw_master['reservations'])<={'offline_B_v1'}
+    assert master.summary().remaining_usd>=48.
+    assert not (root/"retry_ag_allocation.json").exists() and not (root/"replay_diagnosis/reservation.json").exists()
+    bound=18.
+    rate=4.9896+TRAIN_CPU*CPU_CORE_HOURLY_RATE_USD+TRAIN_MEM/1024*RAM_GIB_HOURLY_RATE_USD
+    assert (TRAIN_MAX_S+245)*rate/3600+20*.09<bound
+    # The still-running B controller has cached master-ledger state. Keep this single-writer
+    # allocation disjoint until B has settled; later stages require the consolidated ledger.
+    hold={"parent":EXP,"allocated_usd":2*bound,"only_calls":["offline_A_v2","offline_G_v2"],"parent_snapshot":master.summary().to_dict(),
+          "scope":"part of $125, not additional budget","pricing":"https://modal.com/pricing","h200_usd_hour":4.9896}
+    with (root/"retry_ag_allocation.json").open("x") as fp: json.dump(hold,fp,indent=2)
+    ledger=BudgetLedger(root/"retry_ag_budget.json",experiment_id=EXP,initial_cap_usd=2*bound)
+    MODAL_TOPOLOGIES["stage_3_h200"]=StageTopology("stage_3_h200","1xH200",1,4.9896)
+    def write_cost(payload,run,stage,cpu,mem):
+        hours=payload['seconds']/3600; gpu=0 if stage==CPU_STAGE else MODAL_TOPOLOGIES[stage].hourly_rate_usd*hours
+        h=hours*(cpu*CPU_CORE_HOURLY_RATE_USD+mem/1024*RAM_GIB_HOURLY_RATE_USD)
+        gib=payload['bytes_added']/2**30
+        ledger.record_actual(run,payload['seconds'],gpu,h,gib,experiment_id=EXP)
+        atomic_write_json(root/(run+".json"),payload|{"compute_usd":gpu+h,"storage_gib_added":gib})
+        assert ledger.summary().remaining_usd>=0
+    prep=json.loads((root/"prepare_v1.json").read_text())
+    if not prep['ok']: raise RuntimeError(prep['error'])
+    print("Paired feature preparation passed",prep['counts'],flush=True)
+    arms="AG"; names={k:"offline_"+k+"_v2" for k in arms}
+    data=json.loads((old/"stage3_arm_rankings.json").read_text())["arm_reports"]
+    ledger.reserve_wave(list(names.values()),"stage_3_h200",bound,experiment_id=EXP)
+    calls={}
+    for arm in arms:
+        init=json.loads((old/f"stage3_train_r2_{arm}.json").read_text())
+        prior_receipt=root/f"offline_{arm}_v1.json"; replay=json.loads(prior_receipt.read_text())
+        assert not replay["ok"] and "Raw control replay differs" in replay.get('error','') and "training" not in replay
+        expected={"report":data[arm],"trunk_hashes":init["trunk_hashes"],"fc_block_hashes":init["fc_block_hashes"],
+                  "measured_control":replay["control"],"source_replay_receipt":prior_receipt.name}
+        calls[arm]=train_and_compare.spawn(arm,expected)
+        atomic_write_json(root/"retry_ag_calls.json",{"app":app.app_id,"calls":{a:c.object_id for a,c in calls.items()}})
+        print(f"Submitted {arm}_weighted: {calls[arm].object_id} app={app.app_id}",flush=True)
+    failed=[]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs={pool.submit(c.get):a for a,c in calls.items()}
+        for f in as_completed(jobs):
+            arm=jobs[f]
+            try:
+                reply=f.result();write_cost(reply,names[arm],"stage_3_h200",TRAIN_CPU,TRAIN_MEM)
+                if not reply['ok']:failed.append((arm,reply['error']))
+                print("Offline result",arm,reply["ok"],reply.get("point_delta"),flush=True)
+            except Exception as exc:failed.append((arm,str(exc)))
+    if failed: raise RuntimeError(failed)
+    print("A and G trained, evaluated and exported; suballocation",ledger.summary().to_dict(),flush=True)

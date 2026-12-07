@@ -1,0 +1,117 @@
+"""Pin local evidence, including the exact files read from the serving volume."""
+
+import hashlib
+import json
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+REV = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+CATALOG = f"artifacts/datasets/open-perfectblend/{REV}-structural-v1"
+RECEIPT_SHA = "177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad"
+SIBLING = REPO.parent / "layer-stream-selection-research/artifacts/runs/glm53-layer-stream-exp1"
+WEIGHTED = REPO.parent / "usage-weighted-streams"
+COMBINED = REPO / "artifacts/runs/glm53-arm-a-combined-capture"
+PREP = Path("/private/var/folders/6t/m48lnqmd4j915ntr9jh0n48c0000gn/T/opencode")
+POOL = Path("/tmp/opencode-scratch/usage-weighted-streams/combined-arm-a-27092/prompt_pool.jsonl")
+CACHE = Path("/tmp/opencode-scratch/glm-5.3-flash-drafter/usage-weights-97142")
+VOL = "modal://glm53-layer-stream-exp1-cache"
+BUCKETS = {
+    "chat": "0deecf93e579704cf8f51de5ea455c972124a09eaa946e6c1f547458375cde85",
+    "code": "8bfb6e7285d8bb593b6fb11c017d4d01a0329cfdd43ab565e3ca93d2bd5e2333",
+    "long_context_4k_48k": "37f7c0fb61d452cb7b8184ee42d4ea20466868d4191d6d824230ba8ad9e818bb",
+}
+
+# Each local file below is a copy of evidence, not runnable project code.
+FILES = {
+    "prompt_pool.jsonl": (POOL, "448099150f3293ab2d1154d213aa210df09edf2e035230b4cad350d8f0961a8c"),
+    "journal.jsonl": (CACHE / "journal.jsonl", "b03748e913575b2a00f67d6c90150b381d043f398ad767003a8a78e1414065f4"),
+    "samples_meta.jsonl": (CACHE / "samples_meta.jsonl", "7225b786c217fd0499056fd7a523980409b4e45c33e8a05b90052a80e2d499a2"),
+    "serving_result.json": (SIBLING / "arm-a-serving-20261201/result.json", "bc1b11c85b566039412f8df71f67d3021eb490f75a1cef5336a482c0a2a4b8d8"),
+    "measure_arm_a.py.txt": (SIBLING / "arm-a-serving-20261201/measure_arm_a.py", "43ae4b7b1c606e5fb544993410d096d67544fc9e67fb4f1b2a12f6a4140d5c59"),
+    "prep_opb.py.txt": (PREP / "prep/prep_opb.py", "95fdfc7db9f2ab2c551e065b5b29cfc96500b0c095e8a80c99f3097bfede3ae3"),
+    "prep_stage4_buckets.py.txt": (PREP / "prep/prep_stage4_buckets.py", "432793528b347bc2561800e6c55843b710d679b75ca69a52050e6bf4fe9104c3"),
+    "stage1a_regen.json": (SIBLING / "stage1a_regen.json", "99d214f293a417601d83ae8a15b464b2ca809ec68c56b019d6e87cf37dd92f1c"),
+    "stage1b_tier_a_500k_v2.json": (SIBLING / "stage1b_tier_a_500k_v2.json", "a963bd8e4e1024cec825ed7fedca992a84d7a48a985c991fb027bd6e299929b2"),
+    "prepare_v1.json": (WEIGHTED / "artifacts/runs/glm53-usage-weighted-exp1/prepare_v1.json", "162a1c7624957d7b09f3e2c323f33707f03014e8b6626a519e133898c122d360"),
+    "usage_weighted_plan.md": (WEIGHTED / "docs/superpowers/plans/2026-12-01-usage-weighted-streams.md", "8499afc4cab6823a7a272e430ad2df2dfbfc66ef5cc822967a007202cc9a7740"),
+    "10m_sampling_audit.json": (COMBINED / "10m_sampling_audit.json", "6f013093cb05def0e933c438b432b502b59b3249ec5c86f40e18d08ce56b0a9f"),
+    "audit_pilot_selection.py.txt": (COMBINED / "audit_pilot_selection.py.txt", "9864516f3dc0027d363f0153a994ae7e32128344f5c15794ecaeb491adaf1140"),
+    "submitted_driver.py.txt": (COMBINED / "submitted_driver.py.txt", "836ee458b3687eb7b7870fbf9ff0c3b3470282175fe9ff26fecffe28255094cf"),
+    "submitted_v2.py.txt": (COMBINED / "submitted_v2.py.txt", "557defead49576468350e2c40c695eafd8bbc83d1031a90536d2ff5469d2f668"),
+    "submitted_v3.py.txt": (COMBINED / "submitted_v3.py.txt", "3949703abdfa0ba6b6242c4cd9e9b0a245bc01841e33618c33fbb283917058c5"),
+    "raw-a-v1.json": (COMBINED / "raw-a-v1.json", "7ce1bdcb425a15c2543e3276babca67bb210934a0810a6482a73ca14bb5f8d3b"),
+    "raw-a-v2.json": (COMBINED / "raw-a-v2.json", "7d4948c43a5ef3328942bf40ebe4320f302a9828f219ce1e2c802e27d9990f42"),
+    "raw-a-v3.json": (COMBINED / "raw-a-v3.json", "f506217ca8439821c5d06fd3a673decfde87eee24051176a51b96d84d8cc4a75"),
+}
+REPO_FILES = {
+    "glm_flash_drafter/regeneration.py": "71eaed0ad7e751c59a37f75b325ebbc4176032f164c7f561f92588dc7e22661b",
+    "gpu/modal_workers/stage1_capture.py": "5d346e64070ac1e11d7a9e27b1876a9bb4478e797e9e8b0fdf41e7f6b0d576f8",
+    "gpu/modal_workers/stage4_vllm.py": "fd90f59e613daea328503862bf33aa91703512a40b0fa8b82bdbdf1d0b9877c8",
+    "reference/glm-5.3-flash/tokenizer.json": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+    "reference/glm-5.3-flash/chat_template.jinja": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+}
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def pin(path, expected):
+    actual = sha(path)
+    if actual != expected:
+        raise ValueError(f"{path}: expected {expected}, got {actual}")
+    return {"bytes": path.stat().st_size, "sha256": actual}
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def json_lines(path):
+    with path.open(encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle]
+
+
+def check_evidence():
+    """Check all serving file bytes before allowing a single serving ID lookup."""
+    for bucket, expected in BUCKETS.items():
+        pin(HERE / f"{bucket}.jsonl", expected)
+    for name, (_, expected) in FILES.items():
+        pin(HERE / "evidence" / name, expected)
+
+
+def snapshot_evidence():
+    """Copy small local inputs on first use and require byte identity on later runs."""
+    (HERE / "evidence").mkdir(exist_ok=True)
+    inventory = {}
+    for name, (src, expected) in FILES.items():
+        dst = HERE / "evidence" / name
+        if not dst.exists():
+            pin(src, expected)
+            dst.write_bytes(src.read_bytes())
+        inventory[f"evidence/{name}"] = {**pin(dst, expected), "source": str(src)}
+    for bucket, expected in BUCKETS.items():
+        name = f"{bucket}.jsonl"
+        local = PREP / "stage4_prompts_balanced" / name
+        dst = HERE / name
+        if not dst.exists():
+            pin(local, expected)
+            dst.write_bytes(local.read_bytes())
+        item = pin(dst, expected)
+        if local.exists():
+            pin(local, expected)
+        inventory[name] = {**item, "source": f"{VOL}/prompts_balanced/{name}",
+                           "independent_local_copy": str(local)}
+    for name, path in (
+        ("prompt_pool.jsonl", "prompts/openperfectblend.jsonl"),
+        ("journal.jsonl", "regen/journal.jsonl"), ("samples_meta.jsonl", "cache/samples_meta.jsonl"),
+    ):
+        inventory[f"evidence/{name}"]["historical_volume_path"] = f"{VOL}/{path}"
+    write_json(HERE / "input_sources.json", inventory)
+
+
+if __name__ == "__main__":
+    snapshot_evidence()
+    check_evidence()

@@ -1,0 +1,40 @@
+"""Execute only the previously reviewed and reserved 200-family trial, then return control without another wave."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import pilot_controller as p
+
+def wait_for_provider_teardown():
+    deadline=time.monotonic()+150
+    while True:
+        try:return p.provider_stopped()
+        except ValueError as error:
+            if "writers stopped" not in str(error) or time.monotonic()>=deadline:raise
+            time.sleep(5)
+
+def invoke(label,arguments):
+    log=p.RECORD/"local-execution"
+    log.mkdir(exist_ok=True)
+    with (log/(label+".log")).open("ab") as f:
+        return subprocess.run(arguments,stdout=f,stderr=subprocess.STDOUT,cwd=p.HERE,env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1"},check=False).returncode
+
+def main():
+    # Existing intents mean this is recovery work. This entry point cannot authorize a replay.
+    p.authorized();p.check(not p.CTL.exists(),"pilot already submitted; use recorded phase instead of a fresh run")
+    tool=p.HERE/"pilot_controller.py"
+    ret=invoke("interrupt",[p.LIB,"-B",tool,"submit"])
+    states=wait_for_provider_teardown()
+    if ret==0:
+        ret=invoke("collect",[p.LIB,"-B",tool,"resume"])
+        states=wait_for_provider_teardown()
+    if ret!=0:
+        c=invoke("deliberate-partial",[p.LIB,"-B",tool,"close-partial"])
+        p.check(c==0,"ambiguous stopped pilot; retain reservation and reconcile intent/call before get")
+    p.check(invoke("independent-get",[p.LIB,"-B",tool,"get"])==0,"independent get failed; never repeat the transfer blindly")
+    summary=p.read(p.RECORD/"volume-readback.json")
+    print(json.dumps({"gpu_apps":list(states),"all_stopped":True,"capture_id":summary["capture_id"],"download_bytes":summary["bytes"],
+                      "files":len(summary["objects"]),"partial_phase_error":ret!=0,"ten_worker_calls":0}),flush=True)
+if __name__=="__main__":main()

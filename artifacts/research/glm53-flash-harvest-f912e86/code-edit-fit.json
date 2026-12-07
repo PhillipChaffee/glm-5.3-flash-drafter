@@ -1,0 +1,10 @@
+{
+  "counts": {
+    "fits_current_user_only_renderer": 200,
+    "with_system": 40
+  },
+  "distinct_prompts": 240,
+  "max_passing_length": 3493,
+  "min_passing_length": 339,
+  "scope": "distinct Round 4 code_edit prompt strings, one per prompt across sampled temperatures; exclude original system and multi-turn contexts, enforce the exact project pinned user-only renderer and <=8192 prompt IDs; not content, license or near-dup approval"
+}

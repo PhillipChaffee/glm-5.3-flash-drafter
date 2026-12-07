@@ -1,0 +1,48 @@
+{
+  "app": "ap-gPKvWCveJUyfQu2y8DfdoW",
+  "app_elapsed_seconds": 8986.0,
+  "billing_as_of": "2026-12-02T09:45:55.206727+00:00",
+  "note": "Serving results are partial. Provider costs are as published and may settle later.",
+  "partial_passes": [
+    [
+      1,
+      "target_only",
+      205.217
+    ],
+    [
+      1,
+      "native_mtp",
+      331.493
+    ],
+    [
+      1,
+      "A",
+      179.202
+    ],
+    [
+      1,
+      "A_weighted",
+      178.536
+    ],
+    [
+      1,
+      "G_weighted",
+      172.26
+    ],
+    [
+      1,
+      "G",
+      179.159
+    ]
+  ],
+  "pending_jobs": 0,
+  "published_by_resource": {
+    "CPU": 0.94550949,
+    "H200": 49.7637137,
+    "Memory": 1.27650407,
+    "Network Egress": 7.82e-06
+  },
+  "run_id": "serving_v1",
+  "status": "stopped_on_scope_change",
+  "stopped_at": "2026-12-02 01:37:33-08:00"
+}

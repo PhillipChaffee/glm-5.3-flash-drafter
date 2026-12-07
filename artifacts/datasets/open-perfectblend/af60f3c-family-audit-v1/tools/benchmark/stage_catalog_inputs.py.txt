@@ -1,0 +1,47 @@
+"""Keep an independent verified copy in scratch; use APFS clones on macOS."""
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from io_util import CATALOG, HERE, RECEIPT, WORKTREE_CATALOG, require, sha_file
+
+
+def verify(source):
+    require(sha_file(source / "receipt.json") == RECEIPT, "wrong structural receipt")
+    files = json.loads((source / "receipt.json").read_text())["files"]
+    for name, pin in files.items():
+        p = source / name
+        require((p.stat().st_size, sha_file(p)) == (pin["bytes"], pin["sha256"]), f"wrong structural payload: {name}")
+    return ["receipt.json", *sorted(files)]
+
+
+def stage(source):
+    if CATALOG.exists():
+        verify(CATALOG)
+        return
+    names = verify(source)
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".catalog-inputs-") as tmp:
+        copy = Path(tmp) / "copy"
+        for name in names:
+            dst, src = copy / name, source / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if platform.system() == "Darwin":
+                cloned = subprocess.run(["/bin/cp", "-c", str(src), str(dst)], capture_output=True)
+                if cloned.returncode == 0:
+                    continue
+            shutil.copyfile(src, dst)
+        verify(copy)
+        os.rename(copy, CATALOG)
+    print(f"{len(names)} verified structural files retained under {CATALOG}", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=WORKTREE_CATALOG)
+    stage(parser.parse_args().source)

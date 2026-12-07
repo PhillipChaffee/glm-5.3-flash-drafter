@@ -1,0 +1,215 @@
+"""Resolve verified OPB opening/parent links; quarantine rather than invent uncertain assignments."""
+import argparse
+from hashlib import file_digest, sha256
+import json
+from pathlib import Path
+
+import duckdb
+
+
+def checksum(path):
+    with path.open("rb") as f:
+        return file_digest(f,"sha256").hexdigest()
+
+
+def export(d, sql, path):
+    d.execute(f"COPY ({sql}) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)",[str(path)])
+
+
+def connect_parquet(d,name,path):
+    assert path.is_file(),path
+    d.execute(f"CREATE TEMP TABLE {name} AS SELECT * FROM read_parquet(?)",[str(path)])
+
+
+def relations(d,version,work,parent_hits):
+    audited=json.loads((work/"assembly/benchmark_input_union.json").read_text())
+    assert checksum(parent_hits)==audited['outputs'][parent_hits.name]
+    assert audited['public_turn_occurrences']==1884616 and audited['public_parent_keys']==109630
+    assert checksum(work/'benchmark/benchmark_hits.parquet')==audited['public_turn_hits_sha256']
+    assert checksum(work/'benchmark/benchmark_registry.parquet')==audited['public_registry_sha256']
+    connect_parquet(d,"r",version/"source_rows.parquet")
+    connect_parquet(d,"lin",work/"lineage/lineage_links.parquet")
+    connect_parquet(d,"missing",work/"lineage/lineage_holds.parquet")
+    connect_parquet(d,"ptexts",work/"lineage/lineage_parent_texts.parquet")
+    connect_parquet(d,"popen",work/"lineage/lineage_parent_openings.parquet")
+    connect_parquet(d,"body",work/"lineage/lineage_math_body_aliases.parquet")
+    connect_parquet(d,"hist",work/"history/history_rows.parquet")
+    connect_parquet(d,"hist_split",work/"history/history_splits.parquet")
+    connect_parquet(d,"bench",work/"benchmark/benchmark_hits.parquet")
+    connect_parquet(d,"pbench",parent_hits)
+    combined_screen_hashes=sorted((work/"assembly/extra-screens").glob("*.parquet"))
+    assert len(combined_screen_hashes)==1 and combined_screen_hashes[0].name=='historical_serving.parquet'
+    for file in combined_screen_hashes:
+        assert checksum(file)==audited['outputs'][file.name]
+        d.execute("INSERT INTO bench (source_row,reason,benchmark_id) SELECT source_row,reason,benchmark_id FROM read_parquet(?)",[str(file)])
+    connect_parquet(d,"siblings",work/"assembly/spelling_candidates.parquet")
+    connect_parquet(d,"near",work/"assembly/near_opening_pairs.parquet")
+    connect_parquet(d,"markers",work/"assembly/prompt_markers.parquet")
+    d.execute("CREATE TEMP TABLE opens AS SELECT DISTINCT opening_sha256 FROM r")
+    d.execute("""CREATE TEMP TABLE verified_parents AS SELECT DISTINCT parent_key FROM lin""")
+    d.execute("""CREATE TEMP TABLE direct_parent_edges AS
+        SELECT DISTINCT r.opening_sha256,lin.parent_key FROM r JOIN lin USING(source_row)
+        UNION SELECT DISTINCT r.opening_sha256,p.parent_key FROM r JOIN popen p USING(source_row)
+              JOIN verified_parents USING(parent_key) ANTI JOIN missing USING(source_row)""")
+    d.execute("""CREATE TEMP TABLE parent_edges AS
+        SELECT * FROM direct_parent_edges
+        UNION SELECT DISTINCT e.opening_sha256,'text:'||sha256(p.parent_text) FROM direct_parent_edges e JOIN ptexts p USING(parent_key)
+        UNION SELECT DISTINCT e.opening_sha256,b.problem_text_key FROM direct_parent_edges e JOIN body b USING(parent_key)
+        UNION SELECT DISTINCT r.opening_sha256,b.problem_text_key FROM r JOIN read_parquet(?) AS u USING(source_row)
+              JOIN (SELECT DISTINCT b.problem_text_key FROM body b JOIN verified_parents USING(parent_key)) b ON u.user_text_sha256=unhex(substr(b.problem_text_key,6))
+              ANTI JOIN missing USING(source_row) WHERE u.user_ordinal=0""",[str(version/"user_turns.parquet")])
+    d.execute("""CREATE TEMP TABLE unsafe_parent_hit_evidence AS
+        SELECT p.parent_key,p.benchmark_id,p.reason FROM pbench p ANTI JOIN parent_edges USING(parent_key)""")
+    # Hits on the three safety-held source parents never supply edges. Entire raw rows already remain withheld.
+    assert not d.execute("""SELECT count(*) FROM unsafe_parent_hit_evidence h LEFT JOIN ptexts t USING(parent_key)
+       WHERE t.parent_key IS NULL OR EXISTS(SELECT 1 FROM lin WHERE lin.parent_key=h.parent_key)""").fetchone()[0]
+    assert d.execute("SELECT count(*) FROM (SELECT DISTINCT source_row FROM lin ANTI JOIN r USING(source_row))").fetchone()[0]==0
+
+
+def components(d, bridge_file):
+    keys={}; leader={}; group_n={}
+    def root(n):
+        while leader[n]!=n:
+            leader[n]=leader[leader[n]];n=leader[n]
+        return n
+    def union(a,b):
+        a=root(a);b=root(b)
+        if a==b:return
+        if group_n[a]<group_n[b]:a,b=b,a
+        leader[b]=a;group_n[a]+=group_n[b]
+    cur=d.execute("SELECT opening_sha256,parent_key FROM parent_edges ORDER BY parent_key,opening_sha256")
+    last,start=None,None
+    while batch:=cur.fetchmany(65536):
+        for op,parent in batch:
+            if op not in keys:
+                i=len(keys);keys[op]=i;leader[i]=i;group_n[i]=1
+            if last!=parent:
+                last,start=parent,keys[op]
+            else:union(start,keys[op])
+    canonical={}
+    for op,i in keys.items():
+        rid=root(i)
+        if rid not in canonical or op<canonical[rid]:canonical[rid]=op
+    with bridge_file.open("w") as fp:
+        fp.write("opening_hex,family_hex\n")
+        for op,i in sorted(keys.items()):
+            fp.write(f"{op.hex()},{canonical[root(i)].hex()}\n")
+    d.execute("""CREATE TEMP TABLE merged AS SELECT unhex(opening_hex) AS opening_sha256,lower(family_hex) AS family_id FROM
+        read_csv(?,header=true,columns={'opening_hex':'VARCHAR','family_hex':'VARCHAR'})""",[str(bridge_file)])
+    d.execute("""CREATE TEMP TABLE opening_family AS SELECT opening_sha256,COALESCE(merged.family_id,lower(hex(opening_sha256))) AS family_id
+        FROM opens LEFT JOIN merged USING(opening_sha256)""")
+    assert d.execute("""SELECT count(*) FROM (SELECT parent_key FROM parent_edges JOIN opening_family USING(opening_sha256)
+       GROUP BY parent_key HAVING count(DISTINCT family_id)>1)""").fetchone()[0]==0
+
+
+def split_tables(d,version=None):
+    d.execute("""CREATE TEMP TABLE members AS SELECT r.source_row,r.source,r.opening_sha256,
+       f.family_id,r.source_request_path_sha256,
+       min(source_row) OVER (PARTITION BY r.source_request_path_sha256) AS path_representative
+       FROM r JOIN opening_family f USING(opening_sha256)""")
+    d.execute("""CREATE TEMP TABLE history_claims AS SELECT DISTINCT family_id, historical_split, h.source_row FROM
+       hist_split h JOIN members m USING(source_row)""")
+    d.execute("""CREATE TEMP TABLE cross_family_near AS SELECT fa.family_id AS a,fb.family_id AS b,n.left_opening,n.right_opening
+        FROM near n JOIN opening_family fa ON n.left_opening=fa.opening_sha256 JOIN opening_family fb ON n.right_opening=fb.opening_sha256
+        WHERE fa.family_id!=fb.family_id""")
+    if version:
+        d.execute("""CREATE TEMP TABLE repeated_hashes AS SELECT user_text_sha256 FROM read_parquet(?) u JOIN members USING(source_row)
+            WHERE user_chars>=40 GROUP BY user_text_sha256 HAVING count(DISTINCT family_id)>1""",[str(version/"user_turns.parquet")])
+        d.execute("""CREATE TEMP TABLE shared_turns AS SELECT u.source_row,u.source_message_index,u.user_ordinal,u.user_text_sha256,family_id
+            FROM read_parquet(?) u JOIN members USING(source_row) SEMI JOIN repeated_hashes USING(user_text_sha256)""",[str(version/"user_turns.parquet")])
+        d.execute('CREATE TEMP TABLE bases(filename VARCHAR,base BIGINT)')
+        manifest=json.loads((version/'source_manifest.json').read_text())
+        d.executemany('INSERT INTO bases VALUES (?,?)',[(str(version/'source'/Path(f['path']).name),f['first_source_row']) for f in manifest['shards']])
+        # Compare original strings for every cross-family repeat, not only their stored digests.
+        assert not d.execute("""WITH raw AS (SELECT base+file_row_number AS source_row,conversations FROM read_parquet(?,filename=true,file_row_number=true)
+                JOIN bases USING(filename)),matched AS (SELECT user_text_sha256,conversations[s.source_message_index+1].value AS txt FROM shared_turns s JOIN raw USING(source_row))
+             SELECT count(*) FROM (SELECT user_text_sha256 FROM matched GROUP BY user_text_sha256
+                HAVING count(DISTINCT txt)!=1 OR NOT bool_and(unhex(sha256(txt))=user_text_sha256))""",[str(version/'source/*.parquet')]).fetchone()[0]
+    else:
+        d.execute("CREATE TEMP TABLE shared_turns(source_row BIGINT,source_message_index BIGINT,user_ordinal BIGINT,user_text_sha256 BLOB,family_id VARCHAR)")
+    for table in ('missing','hist','hist_split','bench'):
+        assert not d.execute(f"SELECT count(*) FROM {table} ANTI JOIN r USING(source_row)").fetchone()[0],table
+    assert d.execute("SELECT count(*) FROM history_claims WHERE historical_split NOT IN ('train','val','test') OR historical_split IS NULL").fetchone()[0]==0
+    d.execute("""CREATE TEMP TABLE exclusions AS
+      SELECT DISTINCT * FROM (
+        SELECT family_id,'historical_pilot' AS reason,'exact_legacy_opening' AS evidence_kind, m.source_row,
+               NULL::VARCHAR AS external_id FROM members m JOIN r USING(source_row) WHERE r.pilot_opening_match
+        UNION ALL SELECT m.family_id,'historical_input',h.reason,h.source_row,NULL::VARCHAR FROM hist h JOIN members m USING(source_row)
+        UNION ALL SELECT m.family_id,'unresolved_parent',h.reason,h.source_row,NULL::VARCHAR FROM missing h JOIN members m USING(source_row)
+        UNION ALL SELECT m.family_id,CASE WHEN starts_with(b.benchmark_id,'historical:') THEN 'historical_serving_text' ELSE 'benchmark_user' END,
+                  b.reason,b.source_row,b.benchmark_id FROM bench b JOIN members m USING(source_row)
+        UNION ALL SELECT m.family_id,'literal_prompt_boundary','input_review',t.source_row,t.marker FROM markers t JOIN members m USING(source_row)
+        UNION ALL SELECT family_id,'repeated_user_turn_across_families','exact_unmodified_40plus_characters',source_row,lower(hex(user_text_sha256)) FROM shared_turns
+        UNION ALL SELECT f.family_id,CASE WHEN starts_with(p.benchmark_id,'historical:') THEN 'historical_serving_parent' ELSE 'benchmark_parent' END,
+                  p.reason,NULL::BIGINT,p.benchmark_id||':'||p.parent_key
+                  FROM pbench p JOIN parent_edges e USING(parent_key) JOIN opening_family f USING(opening_sha256)
+        UNION ALL SELECT family_id,'blank_current_input','blank_user_message',m.source_row,NULL::VARCHAR FROM members m JOIN r USING(source_row) WHERE r.blank_user_turns>0
+        UNION ALL SELECT DISTINCT f.family_id,'unreviewed_spelling','candidate_only',NULL::BIGINT,lower(hex(s.spelling_key)) FROM siblings s
+                  JOIN opening_family f USING(opening_sha256) JOIN
+                  (SELECT spelling_key FROM siblings JOIN opening_family USING(opening_sha256)
+                    GROUP BY spelling_key HAVING count(DISTINCT family_id)>1) mutual USING(spelling_key)
+        UNION ALL SELECT a,'unreviewed_near_copy','high_shingle_overlap',NULL::BIGINT,lower(hex(right_opening)) FROM cross_family_near
+        UNION ALL SELECT b,'unreviewed_near_copy','high_shingle_overlap',NULL::BIGINT,lower(hex(left_opening)) FROM cross_family_near
+        UNION ALL SELECT family_id,'large_component_review','over_256_distinct_exact_openings',NULL::BIGINT,NULL::VARCHAR
+                  FROM members GROUP BY family_id HAVING count(DISTINCT opening_sha256)>256
+        UNION ALL SELECT family_id,'historical_split_conflict','preserved_all_claims',NULL::BIGINT,NULL::VARCHAR
+               FROM history_claims GROUP BY family_id HAVING count(DISTINCT historical_split)>1
+      ) nonempty""")
+    d.execute("""CREATE TEMP TABLE assignment AS WITH claims AS (
+      SELECT family_id, count(DISTINCT historical_split) AS cnt,min(historical_split) AS prior FROM history_claims GROUP BY family_id),
+      scope AS (SELECT family_id,count(*) AS source_rows,count(DISTINCT opening_sha256) AS opening_count,
+        count(DISTINCT source_request_path_sha256) AS request_paths FROM members GROUP BY family_id),
+      flags AS (SELECT family_id,count(DISTINCT reason) AS hold_reasons FROM exclusions GROUP BY family_id),
+      inputs AS (SELECT scope.*,coalesce(cnt,0) AS cnt,prior,coalesce(hold_reasons,0) AS hold_reasons,
+        ('0x'||substr(sha256('split-v1:42:'||family_id),1,16))::UBIGINT%10000 AS slot FROM scope LEFT JOIN claims USING(family_id)
+        LEFT JOIN flags USING(family_id))
+      SELECT *, CASE WHEN cnt>1 THEN NULL WHEN cnt=1 THEN prior WHEN slot<8000 THEN 'train' WHEN slot<9000 THEN 'val' ELSE 'test' END AS split,
+        CASE WHEN cnt>1 THEN 'conflict' WHEN cnt=1 THEN 'historical' ELSE 'hash-v1' END AS split_origin,
+        hold_reasons=0 AND cnt<=1 AS passes_recorded_screens FROM inputs""")
+    assert d.execute("""SELECT count(*) FROM exclusions JOIN assignment USING(family_id) WHERE passes_recorded_screens""").fetchone()[0]==0
+    assert d.execute("""SELECT count(*) FROM history_claims h JOIN assignment a USING(family_id)
+        WHERE (a.cnt=1 AND a.split IS DISTINCT FROM h.historical_split) OR (a.cnt>1 AND a.passes_recorded_screens)""").fetchone()[0]==0
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    for name in ("version","work","parent_hits","out"):parser.add_argument(name,type=Path)
+    args=parser.parse_args();v,w,p,o=(x.resolve() for x in (args.version,args.work,args.parent_hits,args.out));o.mkdir(parents=True,exist_ok=True)
+    d=duckdb.connect(config={"threads":4,"memory_limit":"4GB"})
+    relations(d,v,w,p);components(d,o/"parent_connected_openings.csv");split_tables(d,v)
+    for tab,path,order in (("members","family_members.parquet","source_row"),("assignment","family_splits.parquet","family_id"),
+        ("exclusions","exclusions.parquet","family_id,reason,evidence_kind,source_row,external_id"),("history_claims","frozen_claims.parquet","family_id,source_row,historical_split"),
+        ("parent_edges","parent_opening_links.parquet","parent_key,opening_sha256"),
+        ("shared_turns","cross_family_turn_matches.parquet","user_text_sha256,source_row,user_ordinal")):
+        export(d,f"SELECT * FROM {tab} ORDER BY {order}",o/path)
+    def row(sql):
+        c=d.execute(sql);return dict(zip([a[0] for a in c.description],c.fetchone(),strict=True))
+    counts=row("""SELECT count(*) AS families,sum(source_rows) AS source_rows,sum(opening_count) AS exact_openings,
+        sum(request_paths) AS exact_request_paths,countif(passes_recorded_screens) AS families_passing_recorded_screens,
+        countif(NOT passes_recorded_screens) AS withheld_families,countif(split_origin='conflict') AS historical_split_conflicts,
+        countif(split_origin='historical') AS historical_assignments,max(opening_count) AS largest_family_openings,
+        max(source_rows) AS largest_family_rows FROM assignment""")
+    assert (counts["source_rows"],counts["exact_openings"],counts["exact_request_paths"])==(1420909,888588,890621)
+    assert d.execute("SELECT count(DISTINCT source_row),count(*) FROM members").fetchone()==(1420909,1420909)
+    assert d.execute("SELECT count(DISTINCT family_id),count(*) FROM assignment").fetchone()==(counts['families'],counts['families'])
+    sample=d.execute("SELECT family_id,slot FROM assignment ORDER BY sha256('check:'||family_id) LIMIT 1000").fetchall()
+    assert all(int.from_bytes(sha256(f"split-v1:42:{fid}".encode()).digest()[:8],"big")%10000==slot for fid,slot in sample)
+    rec={"counts":counts,"clean_by_split":dict(d.execute("SELECT split,count(*) FROM assignment WHERE passes_recorded_screens GROUP BY split ORDER BY 1").fetchall()),
+         "passing_source_data":row("""SELECT count(*) AS source_rows,count(DISTINCT source_request_path_sha256) AS distinct_exact_request_paths
+             FROM members JOIN assignment USING(family_id) WHERE passes_recorded_screens"""),
+         "families_per_overlapping_hold_reason":dict(d.execute("SELECT reason,count(DISTINCT family_id) FROM exclusions GROUP BY reason ORDER BY 1").fetchall()),
+         "merge_rule":"Identical openings and transitive disambiguated lineage; exact parent-to-opening joins, exact parent text across sources, and exact math-body bytes after one of two verified UltraInteract instruction headers. Held input rows do not supply supplemental edges. Canonical family ID is the smallest opening digest in the component. This edition's assignments are immutable.",
+         "screen_status":"A pass is only a pass against these inputs and rules, not semantic independence, language/eligibility, or human approval. The stable representative of each exact path is the lowest source row. Distinct branches within a family are retained.",
+         "source_receipt_sha256":checksum(v/"receipt.json"),"input_hashes":{},"output_hashes":{}}
+    rec['largest_components']=[{'family_id':fid,'distinct_openings':n,'source_rows':nr,'passes_recorded_screens':passed}
+                               for fid,n,nr,passed in d.execute('SELECT family_id,opening_count,source_rows,passes_recorded_screens FROM assignment ORDER BY opening_count DESC,source_rows DESC,family_id LIMIT 12').fetchall()]
+    inputs=[*sorted((w/'lineage').glob('lineage_*.parquet')),w/'history/history_rows.parquet',w/'history/history_splits.parquet',
+            w/'benchmark/benchmark_hits.parquet',p,w/'assembly/spelling_candidates.parquet',w/'assembly/near_opening_pairs.parquet',w/'assembly/prompt_markers.parquet']
+    inputs+=sorted((w/"assembly/extra-screens").glob("*.parquet"))
+    rec['input_hashes']={str(f.relative_to(w)) if f.is_relative_to(w) else str(f):checksum(f) for f in inputs}
+    for f in sorted(o.glob("*.parquet")):rec["output_hashes"][f.name]=checksum(f)
+    (o/"family_receipt.json").write_text(json.dumps(rec,indent=2,sort_keys=True)+"\n")
+    print(json.dumps(counts,indent=2));print("Passing families by split",rec['clean_by_split']);print("Hold reasons",rec['families_per_overlapping_hold_reason'])
+
+
+if __name__=="__main__":main()

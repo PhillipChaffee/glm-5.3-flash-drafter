@@ -1,0 +1,109 @@
+{
+  "arm": "A: three layer vectors (42,43,44), five layers, 1,220,203,393 trainable parameters",
+  "data_creation_pilot": {
+    "accepted_turns": 107,
+    "capture_seconds": 1264.977287274,
+    "capture_topology": "4xB200",
+    "captured_positions": 447981,
+    "generation_seconds": 2375.594954611,
+    "generation_topology": "4xH200",
+    "source_journal_sha256": "b03748e913575b2a00f67d6c90150b381d043f398ad767003a8a78e1414065f4",
+    "unique_usable_train_completion_tokens": 313154
+  },
+  "date_utc": "2026-12-02T09:49:54.899816+00:00",
+  "limits": [
+    "One purchased run only; no new training launched.",
+    "Similar sequence lengths, batch and feature reads; not a measured large-run learning curve.",
+    "Prep extrapolates a broad-capture pilot including its train split and rejections. Arm A needs fewer stored vectors; compact capture throughput not separately measured.",
+    "Storage models four stored BF16 vectors per captured position including separate raw teacher; before included storage and discounts.",
+    "No claim of convergence or serving speedup. Generation/capture CPU/RAM, validation and retries excluded."
+  ],
+  "measured_training_proxy": {
+    "H200_hours_per_million_exposures": 1.897770186697031,
+    "elapsed_between_markers_seconds": 1708.0,
+    "final_checkpoint_time": "2026-12-02T06:39:34+00:00",
+    "final_steps": 1956,
+    "final_supervised_training_tokens": 250001,
+    "first_step_marker_time": "2026-12-02T06:11:06+00:00",
+    "source_files": [
+      "A_weighted_v2_started.json",
+      "checkpoints/A_weighted/resume_metadata.json"
+    ],
+    "source_volume": "glm53-usage-weighted-exp1-cache",
+    "variant": "A_weighted with precomputed features"
+  },
+  "per_million_usd": {
+    "capture_fresh_usable_train_tokens_gpu": 33.62457748988924,
+    "generate_fresh_usable_train_tokens_gpu": 42.05693821047595,
+    "train_exposures": 10.555124499502002
+  },
+  "rates": {
+    "B200_usd_per_s": 0.002081,
+    "CPU_core_usd_per_s": 1.31e-05,
+    "H200_usd_per_s": 0.001386,
+    "RAM_GiB_usd_per_s": 2.22e-06,
+    "reference": "https://modal.com/pricing",
+    "storage_usd_per_GiB_month": 0.09,
+    "trainer_cpus": 4,
+    "trainer_ram_gib": 48,
+    "trainer_usd_per_hour": 5.561856
+  },
+  "scenarios": [
+    {
+      "capture_usd": 168.1228874494462,
+      "combined_usd": 431.183200999336,
+      "compact_cache_gib": 218.32386708976122,
+      "compact_cache_list_usd_per_full_month": 19.649148038078508,
+      "exposures_million": 5,
+      "generate_usd": 210.28469105237974,
+      "train_device_hours": 9.488850933485155,
+      "train_usd": 52.77562249751001,
+      "unique_million": 5
+    },
+    {
+      "capture_usd": 336.2457748988924,
+      "combined_usd": 862.366401998672,
+      "compact_cache_gib": 436.64773417952244,
+      "compact_cache_list_usd_per_full_month": 39.298296076157015,
+      "exposures_million": 10,
+      "generate_usd": 420.5693821047595,
+      "train_device_hours": 18.97770186697031,
+      "train_usd": 105.55124499502001,
+      "unique_million": 10
+    },
+    {
+      "capture_usd": 1681.228874494462,
+      "combined_usd": 4311.83200999336,
+      "compact_cache_gib": 2183.2386708976123,
+      "compact_cache_list_usd_per_full_month": 196.4914803807851,
+      "exposures_million": 50,
+      "generate_usd": 2102.8469105237973,
+      "train_device_hours": 94.88850933485155,
+      "train_usd": 527.7562249751,
+      "unique_million": 50
+    },
+    {
+      "capture_usd": 3362.457748988924,
+      "combined_usd": 8623.66401998672,
+      "compact_cache_gib": 4366.477341795225,
+      "compact_cache_list_usd_per_full_month": 392.9829607615702,
+      "exposures_million": 100,
+      "generate_usd": 4205.693821047595,
+      "train_device_hours": 189.7770186697031,
+      "train_usd": 1055.5124499502,
+      "unique_million": 100
+    },
+    {
+      "capture_usd": 336.2457748988924,
+      "combined_usd": 1284.571381978752,
+      "compact_cache_gib": 436.64773417952244,
+      "compact_cache_list_usd_per_full_month": 39.298296076157015,
+      "exposures_million": 50,
+      "generate_usd": 420.5693821047595,
+      "train_device_hours": 94.88850933485155,
+      "train_usd": 527.7562249751,
+      "unique_million": 10
+    }
+  ],
+  "title": "Arm A drafter cost planning scenarios, not a bill"
+}

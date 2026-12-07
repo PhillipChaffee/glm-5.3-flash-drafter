@@ -1,0 +1,119 @@
+"""Seal the local audit without changing the structural catalog or starting a generation run."""
+import argparse
+from datetime import datetime,timezone
+import gzip
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+
+
+def sha(path):
+    with path.open('rb') as fp:return file_digest(fp,'sha256').hexdigest()
+
+
+def copy(source,dest):
+    dest.parent.mkdir(parents=True,exist_ok=True);assert not dest.exists(),dest
+    shutil.copyfile(source,dest)
+
+
+def publish(work,structure,out):
+    if out.exists():
+        seal=json.loads((out/'release.json').read_text())
+        for p,f in seal['payloads'].items():assert sha(out/p)==f['sha256'] and (out/p).stat().st_size==f['bytes'],p
+        print('Read back sealed edition:',out,len(seal['payloads']),'payloads');return
+    comp=json.loads((work/'assembly/summary/review_complete.json').read_text());audit_dir=work/'assembly/summary'
+    assert comp['annotations_sha256']==sha(audit_dir/'turn_annotations.parquet') and comp['audit_sha256']==sha(audit_dir/'annotation_audit.json')
+    assert comp['n_disagreements']==comp['n_adjudicated'] and comp['disagreement_sha256']==sha(audit_dir/'disagreements.json')
+    assert comp['rubric_sha256']==sha(work/'review/RUBRIC.md') and comp['reconciliation_sha256']==sha(work/'assembly/reconciliation/reconciliation.json')
+    assert comp['final_sample_sha256']==sha(work/'assembly/sample/audit_sample.parquet')
+    actual=[sha(p) for side in ('pass-A','pass-B') for p in sorted((work/'assembly/reconciliation'/side).glob('*.binding.json'))]
+    if comp['n_disagreements']:actual.append(sha(work/'review/adjudication/final.binding.json'))
+    assert len(actual)==(9 if comp['n_disagreements'] else 8) and sorted(actual)==comp['pass_bindings']
+    stage=Path(tempfile.mkdtemp(prefix='.audit-seal-',dir=out.parent))
+    try:
+        for srcdir,name in ((work/'assembly/families','families'),(work/'assembly/summary','annotations')):
+            for f in sorted(srcdir.iterdir()):
+                if f.is_file() and f.suffix in ('.parquet','.json'):copy(f,stage/name/f.name)
+        for f in sorted((work/'assembly').iterdir()):
+            if f.is_file() and f.suffix in ('.json','.parquet'):copy(f,stage/'evidence'/f.name)
+        for rel in ('lineage','benchmark','history'):
+            # Retain worker authors' source manifests, verified materialized inputs and registry tables.
+            # Original corpora remain retrievable by pinned URL and checksum; never copy a temporary database.
+            base=work/rel
+            for f in sorted(base.iterdir()):
+                if not f.is_file():continue
+                sub=f.relative_to(base)
+                if '__pycache__' in sub.parts or any(s.startswith('.') for s in sub.parts):continue
+                if f.suffix=='.py':
+                    copy(f,stage/'tools'/rel/(str(sub)+'.txt'));continue
+                if f.suffix in ('.md','.sh','.json','.toml','.txt','.tsv','.csv') and f.stat().st_size<=5_000_000 and 'inputs' not in sub.parts:
+                    copy(f,stage/'evidence'/rel/sub);continue
+                if rel=='benchmark' and f.name=='catalog_texts.parquet':continue
+                if f.suffix=='.parquet' and not any(p in ('inputs','source','downloads','cache','fixtures') for p in sub.parts) and f.stat().st_size<240_000_000:
+                    copy(f,stage/'evidence'/rel/sub)
+                if rel=='history' and len(sub.parts)==1 and (f.suffix=='.jsonl' or f.name=='SHA256SUMS'):
+                    copy(f,stage/'evidence'/rel/sub)
+            if rel=='benchmark':
+                for f in sorted((base/'source').iterdir()):
+                    if f.is_file():copy(f,stage/'evidence'/rel/'source'/(f.name+'.txt' if f.suffix=='.md' else f.name))
+                for name2 in ('shingle_frequencies.json.gz','SHA256SUMS'):
+                    copy(base/name2,stage/'evidence'/rel/name2)
+            if rel=='history':
+                for f in sorted((base/'evidence').iterdir()):
+                    if f.is_file():copy(f,stage/'evidence'/rel/'evidence'/f.name)
+        for f in sorted((work/'serving-screen').iterdir()):
+            if f.suffix in ('.json','.parquet'):copy(f,stage/'evidence/historical-similarity'/f.name)
+        for f in sorted((work/'assembly').glob('*.py')):copy(f,stage/'tools'/(f.name+'.txt'))
+        copy(work/'assembly/historical_selector.py.txt',stage/'tools/historical_selector.py.txt')
+        if (work/'assembly/extra-screens').is_dir():
+            for f in sorted((work/'assembly/extra-screens').iterdir()):
+                if f.suffix in ('.parquet','.json'):copy(f,stage/'evidence/extra-screens'/f.name)
+        for f in (work/'assembly/rebuild.md',work/'decisions.tsv',work/'review/RUBRIC.md'):
+            copy(f,stage/f.name)
+        copy(work/'review/read_packet.py',stage/'tools/read_packet.py.txt')
+        for side in ('pass-A','pass-B','adjudication'):
+            canonical=work/'assembly/reconciliation'/side if side.startswith('pass-') and (work/'assembly/reconciliation'/side).is_dir() else work/'review'/side
+            for f in sorted(canonical.iterdir()):
+                if f.suffix in ('.tsv','.json'):copy(f,stage/'annotations'/side/f.name)
+        for f in sorted((work/'assembly/reconciliation').glob('*.json')):copy(f,stage/'annotations'/f.name)
+        for side in ('pass-A','pass-B','replacements'):
+            for f in sorted((work/'review'/side).glob('*')):
+                if f.suffix in ('.tsv','.json'):copy(f,stage/'annotations/reviewer_originals'/side/f.name)
+        for f in sorted((work/'assembly/sample').iterdir()):
+            if f.is_file():copy(f,stage/'annotations'/f.name)
+        for f in sorted((work/'pending-measurement-screen/preview-sample').iterdir()):
+            if f.is_file() and f.name.startswith('audit_sample'):copy(f,stage/'annotations/reviewer_originals'/f.name)
+        with (stage/'annotations/reviewer_originals/preview_inputs.jsonl.gz').open('wb') as raw:
+            with gzip.GzipFile(fileobj=raw,mode='wb',mtime=0) as gz:
+                for f in sorted((work/'pending-measurement-screen/preview-sample/blind').glob('*.json')):gz.write(f.read_bytes())
+        copy(work/'pending-measurement-screen/preview-differences.json',stage/'annotations/reviewer_originals/preview-differences.json')
+        with (stage/'annotations/reviewer_inputs.jsonl.gz').open('wb') as raw:
+            with gzip.GzipFile(fileobj=raw,mode='wb',mtime=0) as gz:
+                for f in sorted((work/'assembly/sample/blind').glob('*.json')):gz.write(f.read_bytes())
+        with (stage/'annotations/blank_review.tsv').open('w') as empty:
+            empty.write("id\tdomain\tinstruction\tanswer\tcontext\tdisposition\treason\n")
+            for f in sorted((work/'assembly/sample/blind').glob('*.json')):
+                empty.write(f"{f.stem}\t\t\t\t\t\t\n")
+        evidence=['families/family_members.parquet','families/family_splits.parquet','families/exclusions.parquet',
+                  'annotations/turn_annotations.parquet','annotations/audit_sample.parquet','annotations/annotation_audit.json',
+                  'annotations/readback.json','evidence/lineage/lineage_links.parquet','evidence/benchmark/benchmark_hits.parquet',
+                  'evidence/history/history_rows.parquet','evidence/turn_hints.parquet']
+        for p in evidence:assert (stage/p).is_file(),p
+        for folder in ('annotations/pass-A','annotations/pass-B'):assert len(list((stage/folder).glob('*.tsv')))==4
+        rec={'version':out.name,'structural_input':structure.name,'input_receipt_sha256':sha(structure/'receipt.json'),
+               'published_utc':datetime.now(timezone.utc).isoformat(),'worker_inputs':'Independent agent annotations, not human validation.',
+               'use':'CPU screening and annotation sample only. Not a batch, training run or claim of universal decontamination.',
+               'payloads':{str(x.relative_to(stage)):{'bytes':x.stat().st_size,'sha256':sha(x)} for x in sorted(stage.rglob('*')) if x.is_file()}}
+        (stage/'release.json').write_text(json.dumps(rec,indent=2,sort_keys=True)+'\n')
+        os.rename(stage,out);print('Sealed',len(rec['payloads']),'payloads at',out)
+    except BaseException:
+        shutil.rmtree(stage,ignore_errors=True);raise
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    for n in ('work','structure','output'):p.add_argument(n,type=Path)
+    a=p.parse_args();publish(a.work.resolve(),a.structure.resolve(),a.output.resolve())

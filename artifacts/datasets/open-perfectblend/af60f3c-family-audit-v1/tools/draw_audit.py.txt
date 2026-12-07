@@ -1,0 +1,64 @@
+"""Draw a reproducible, training-only 50-family-per-source audit. Hide provenance and hints from reviewers."""
+import argparse
+from collections import Counter
+from hashlib import sha256,file_digest
+import json
+from pathlib import Path
+import duckdb
+
+
+def hashed(path):
+    with path.open("rb") as f:return file_digest(f,"sha256").hexdigest()
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    for n in ("version","families","hints","out"):parser.add_argument(n,type=Path)
+    a=parser.parse_args();v,f,h,o=[p.resolve() for p in (a.version,a.families,a.hints,a.out)];o.mkdir(parents=True,exist_ok=True)
+    d=duckdb.connect(config={"threads":4,"memory_limit":"3GB"})
+    d.execute("""CREATE TEMP TABLE candidates AS SELECT m.family_id,m.source_row,m.source,s.user_turns,
+        row_number() OVER (PARTITION BY m.source,m.family_id ORDER BY sha256('audit-path-v1:42:'||m.source_row),m.source_row) AS path_rank,
+        sha256('audit-family-v1:42:'||m.source||':'||m.family_id) AS family_rank
+        FROM read_parquet(?) m JOIN read_parquet(?) f USING(family_id) JOIN read_parquet(?) s USING(source_row)
+        WHERE f.passes_recorded_screens AND f.split='train' AND s.blank_user_turns=0""",
+        [str(f/"family_members.parquet"),str(f/"family_splits.parquet"),str(v/"source_rows.parquet")])
+    pool=d.execute("""SELECT source,family_id,source_row,user_turns FROM candidates WHERE path_rank=1
+        QUALIFY row_number() OVER(PARTITION BY source ORDER BY family_rank,family_id)<=500
+        ORDER BY source,family_rank,family_id""").fetchall();seen=set();counts=Counter();items=[]
+    for source,fam,source_row,nt in pool:
+        if counts[source]>=50 or fam in seen: continue
+        counts[source]+=1;seen.add(fam)
+        k=int.from_bytes(sha256(f"audit-turn-v1:42:{fam}:{source_row}".encode()).digest()[:8],"big")%nt
+        items.append((source,fam,source_row,k,nt))
+    assert len(seen)==len(items)==400 and len(counts)==8 and set(counts.values())=={50}
+    items.sort(key=lambda r:sha256(f"audit-blind-v1:42:{r[1]}".encode()).digest())
+    d.execute("CREATE TEMP TABLE cases(case_id VARCHAR,source VARCHAR,family_id VARCHAR,source_row BIGINT,user_ordinal INTEGER,user_turns INTEGER)")
+    d.executemany("INSERT INTO cases VALUES (?,?,?,?,?,?)",[(f"T{i:03d}",*r) for i,r in enumerate(items,1)])
+    d.execute("""CREATE TEMP TABLE sample AS SELECT cases.*,u.source_message_index,u.user_text_sha256,
+        h.task_hint,h.language_request,h.context_pointer FROM cases JOIN read_parquet(?) u USING(source_row,user_ordinal)
+        JOIN read_parquet(?) h USING(source_row,user_ordinal)""",[str(v/"user_turns.parquet"),str(h)])
+    assert d.execute("SELECT count(*) FROM sample").fetchone()[0]==400
+    d.execute("COPY (SELECT * FROM sample ORDER BY case_id) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)",[str(o/"audit_sample.parquet")])
+    manifest=json.loads((v/"source_manifest.json").read_text());d.execute("CREATE TEMP TABLE offsets(filename VARCHAR,base BIGINT)")
+    d.executemany("INSERT INTO offsets VALUES (?,?)",[(str(v/"source"/Path(sh["path"]).name),sh["first_source_row"]) for sh in manifest["shards"]])
+    raw=d.execute("""SELECT sample.case_id,source_message_index, user_text_sha256,conversations FROM sample JOIN
+        (SELECT base+file_row_number AS source_row,conversations FROM read_parquet(?,filename=true,file_row_number=true) JOIN offsets USING(filename))
+        orig USING(source_row) ORDER BY case_id""",[str(v/"source/*.parquet")]).fetchall()
+    blind=o/"blind";blind.mkdir(exist_ok=True)
+    follow=0
+    for id,idx,user_hash,msgs in raw:
+        assert msgs[idx]["from"]=="human" and sha256(msgs[idx]["value"].encode()).digest()==user_hash
+        current=msgs[idx]["value"];prior=msgs[:idx];follow+=bool(prior)
+        record={"id":id,"prompt":current,"context":[{"role":"user" if m["from"]=="human" else "historical_assistant","text":m["value"]} for m in prior]}
+        (blind/(id+".json")).write_text(json.dumps(record,ensure_ascii=False)+"\n")
+    for i in range(4):
+        ids=[id for id,*_ in raw[i*100:(i+1)*100]]
+        (o/f"slice_{i+1}.txt").write_text("\n".join(ids)+"\n")
+    assert follow>0 and follow<len(items)
+    rec={"sources":dict(counts),"cases":len(items),"distinct_families":len(seen),"opening_cases":len(items)-follow,"follow_up_cases":follow,"seed":42,
+         "sample_sha256":hashed(o/"audit_sample.parquet"),"rank_rule":"Stable per-source family ranking, stable path and turn selection; skip already selected family across sources. One case per unheld training family.",
+         "blind_digest":sha256(b''.join((blind/(id+".json")).read_bytes() for id,*_ in raw)).hexdigest(),
+         "workers":"Four disjoint 100-case slices per review pass. Identical input; source, hints, split and other reviewer hidden."}
+    (o/"audit_sample_receipt.json").write_text(json.dumps(rec,indent=2,sort_keys=True)+"\n");print(json.dumps(rec,indent=2))
+
+if __name__=="__main__":main()

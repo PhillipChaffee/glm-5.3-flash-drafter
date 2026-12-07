@@ -1,0 +1,104 @@
+"""Compare a few independently reopened M45 rows to native raw probabilities, without a target forward."""
+import json
+import cap_contract as c
+from cap_launch import alarm
+from cap_readback import ROOT, native_imports, validated_raw
+
+WEIGHT_FILES = {"model-00001-of-00062.safetensors": (5365306704, "9ff3c9397e75fc8883f24d8474960f53e993b0c0e4a8a4687e81a1cbec39965b"),
+                "model-00062-of-00062.safetensors": (1261584968, "d3087816db95f962a3a74c057b8398e1492458ecd99608f706a400f112a825c6")}
+NORM = "model.language_model.norm.weight"
+HEAD = "lm_head.weight"
+MAX_ABS_ERROR, TIE_NATS = .25, .05
+
+
+def project(h, positions, head, norm, eps, device):
+    import torch
+    x = h[positions, 2, :].to(device)
+    normalized = (x.float() * (x.float().square().mean(-1, keepdim=True) + eps).rsqrt()).to(x.dtype)
+    normalized = (normalized * norm.to(device)).float()
+    pieces = []
+    for start in range(0, head.get_shape()[0], 1024):
+        chunk = head[start:start + 1024].to(device=device, dtype=torch.float32)
+        pieces.append(torch.nn.functional.linear(normalized, chunk).cpu())
+    logps = torch.cat(pieces, dim=1).log_softmax(-1)
+    c.require(torch.isfinite(logps).all().item(), "nonfinite reconstructed teacher")
+    return {pos: row for pos, row in zip(positions, logps, strict=True)}
+
+
+def compare(raw, h, head, norm, eps, device):
+    probes = raw["native_logprobs"]
+    interior = [e for e in probes if 0 < e["output_offset"] < len(raw["generated_ids"]) - 1]
+    positions = sorted({e["row"] for e in probes} | {e["row"] + delta for e in interior for delta in (-1, 1)})
+    reconstructed = project(h, positions, head, norm, eps, device)
+    worst = 0.
+    exact, ties, details = 0, 0, []
+    for entry in probes:
+        logp = reconstructed[entry["row"]]
+        scores, tokens = logp.topk(2)
+        top, runner = entry["top"]
+        max_error = max(abs(logp[x["id"]].item() - x["logprob"]) for x in [entry["chosen"], top, runner])
+        match = tokens[0].item() == top["id"]
+        native_gap = top["logprob"] - runner["logprob"]
+        near = (not match and native_gap <= TIE_NATS and (scores[0] - scores[1]).item() <= TIE_NATS and
+                tokens.tolist() == [runner["id"], top["id"]])
+        exact += int(match)
+        ties += int(near)
+        worst = max(worst, max_error)
+        details.append({"output_offset": entry["output_offset"], "row": entry["row"], "chosen": entry["chosen"]["id"],
+                        "engine_top1": top["id"], "reconstructed_top1": tokens[0].item(),
+                        "native_top_two_gap": native_gap, "max_logprob_error": max_error, "near_tie_swap": near})
+    shifted = {}
+    if interior:
+        for off in (-1, 0, 1):
+            shifted[str(off)] = sum(abs(reconstructed[e["row"] + off][e["chosen"]["id"]].item() -
+                                      e["chosen"]["logprob"]) for e in interior) / len(interior)
+    alignment = len(interior) >= 2 and shifted["0"] < min(shifted["-1"], shifted["1"])
+    return {"turn_id": raw["turn_id"], "samples": details, "max_logprob_error": worst, "top1_exact": exact,
+            "near_tie_swaps": ties, "has_sampled_non_top1_probe": any(e["chosen"]["rank"] > 1 for e in probes),
+            "mean_chosen_error_by_offset": shifted, "alignment_discriminating": alignment,
+            "passed": worst <= MAX_ABS_ERROR and exact + ties == len(probes) and alignment}
+
+
+def run(device, idle):
+    c.require(idle, "explicit --resources-idle required; do not compete with CPU training")
+    import torch
+    from safetensors import safe_open
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    torch.set_float32_matmul_precision("highest")
+    if device == "cuda":
+        c.require(torch.cuda.device_count() == 1 and "H200" in torch.cuda.get_device_name(0),
+                  "only a separately supplied single H200 is permitted")
+    root = ROOT
+    rows, recipe = validated_raw(root)
+    native, arm = native_imports()
+    reader = native.NativeCaptureReader(root, arm)
+    seal = c.json_file(root / "seal-readback.json")
+    c.require(seal["scope"] == "real-volume-get" and seal["manifest_sha256"] == reader.manifest_sha256,
+              "a locally sealed real independent capture is required")
+    weights = c.HERE.parent / "frozen-weights"
+    config = c.json_file(c.HERE / "assets/config.json")["text_config"]
+    eps = config["rms_norm_eps"]
+    c.require(eps == 1e-5 and c.digest(weights / "model.safetensors.index.json") == c.INDEX_DIGEST,
+              "frozen target configuration/weight index changed")
+    index = json.loads((weights / "model.safetensors.index.json").read_bytes())["weight_map"]
+    try:
+        with alarm(900), torch.inference_mode():
+            for file, (size, wanted) in WEIGHT_FILES.items():
+                f = weights / file
+                c.require(f.stat().st_size == size and c.digest(f) == wanted, "frozen target shard changed: " + file)
+            with safe_open(str(weights / index[HEAD]), framework="pt", device="cpu") as h, \
+                 safe_open(str(weights / index[NORM]), framework="pt", device="cpu") as n:
+                head, norm = h.get_slice(HEAD), n.get_tensor(NORM)
+                c.require(head.get_dtype() == "BF16" and head.get_shape() == [154880, 4096] and
+                          norm.dtype == torch.bfloat16 and tuple(norm.shape) == (4096,), "wrong frozen norm/head")
+                outcomes = [compare(r, reader.read_sample(i).hidden_states, head, norm, eps, device)
+                            for i, r in enumerate(rows)]
+    finally:
+        reader.close()
+    report = {"device": device, "manifest_sha256": reader.manifest_sha256, "capture_recipe_sha256": recipe,
+              "torch": str(torch.__version__), "maximum_abs_logprob_error": MAX_ABS_ERROR,
+              "max_two_way_near_tie_gap": TIE_NATS, "turns": outcomes, "passed": all(x["passed"] for x in outcomes)}
+    c.put_json(root / f"teacher-{device}.json", report)
+    c.require(report["passed"], "teacher check failed or alignment inconclusive; retain evidence, hold training")
+    return report

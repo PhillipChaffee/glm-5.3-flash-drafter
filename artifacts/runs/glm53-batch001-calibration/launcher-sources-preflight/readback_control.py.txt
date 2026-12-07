@@ -1,0 +1,38 @@
+"""Test the launcher readback with two shard writers' completed files; refuse incomplete transfers and paths."""
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+import sys
+import hashlib
+import json
+import pilot_controller as p
+
+def one(root,bad):
+    ctl=root/"control";ctl.mkdir();a=ctl/"interrupt";a.mkdir()
+    p.write_once(ctl/"volume.json",{"id":"test"})
+    p.write_once(a/"closed.json",{"app":"test","calls_returned":["shard0-prove-recovery"]})
+    content={"shard-00/a.json":b'{"opening":true}',"shard-01/z.safetensors":bytes(range(100)),"leases/test.json":b"{}"}
+    class Vol:
+        object_id="test"
+        def listdir(self,path,recursive):return [NS(type=NS(name="FILE"),path=("../skip" if n.endswith("a.json") and bad=="path" else n),size=len(payload)) for n,payload in content.items()]
+        def read_file(self,k):
+            b=content[k]
+            yield b[:-1] if bad=="short" else b
+    with patch.object(p,"CTL",ctl),patch.object(p,"RECORD",root),patch.object(p,"open_volumes",lambda *args:(Vol(),None)),patch.dict(sys.modules,{"modal":NS()}):
+        if bad:
+            try:p.download()
+            except ValueError as e:assert ("partial download" if bad=="short" else "unexpected remote path") in str(e),str(e)
+            else:raise AssertionError("invalid download accepted")
+            assert not (root/"volume-readback.json").exists()
+        else:
+            p.download()
+            v=p.read(root/"volume-readback.json");assert v["bytes"]==sum(map(len,content.values())) and len(v["objects"])==3
+            assert all(p.digest(root/"download"/k)==v["objects"][k]["sha256"]==hashlib.sha256(b).hexdigest() for k,b in content.items())
+            try:p.download()
+            except FileExistsError:pass
+            else:raise AssertionError("duplicate get accepted")
+
+for case in ("","short","path"):
+    with tempfile.TemporaryDirectory(dir=p.HERE) as d:one(Path(d),case)
+print(json.dumps({"offline":True,"hash_and_count_checked":True,"short_read_rejected":True,"noncanonical_path_rejected":True,"actual_remote_calls":0}))

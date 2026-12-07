@@ -1,0 +1,65 @@
+"""Authenticate the first accepted source turn before authorizing any new GPU invocation."""
+import hashlib
+import json
+from pathlib import PurePosixPath
+from uuid import UUID
+
+def expect(ok,message):
+    if not ok:raise ValueError(message)
+
+def accepted_checkpoint(volume,queue,queue_sha,ticket,result,expected_recipe,local_snapshot=None):
+    owner={"capture_id":ticket["capture_id"],"shard":"shard-00","queue_sha256":queue_sha,"capture_recipe_sha256":expected_recipe}
+    res=result["result"]
+    expect(all(res.get(k)==v for k,v in owner.items()) and res.get("status")=="interrupted" and res.get("durable_end") is True and
+           res.get("accepted_this_invocation")==res.get("observed_committed_turns")==1,"first checkpoint is missing a durable acceptance")
+    inv=res["invocation_id"]
+    expect(str(UUID(inv))==inv and UUID(inv).version==4,"noncanonical invocation ID")
+    listing={f.path.removeprefix("/"):f.size for f in volume.listdir("capture/shard-00",recursive=True) if f.type.name=="FILE"}
+    markers=[p for p in listing if PurePosixPath(p).name=="accepted.json"]
+    expect(len(markers)==1,"no unique acceptance marker before resume")
+    path=PurePosixPath(markers[0])
+    expect(len(path.parts)==6 and path.parts[:3]==("capture","shard-00","turns") and path.parts[4]=="attempt-0001","unexpected first marker path")
+    reads={}; consumed=0
+    def take(key,maximum=262144):
+        nonlocal consumed
+        name=str(key);size=listing.get(name,0)
+        expect(0<size<=maximum and consumed+size<=4*2**20,"invalid prerecovery object size")
+        data=bytearray()
+        for chunk in volume.read_file(name):
+            expect(len(data)+len(chunk)<=size,"oversize prerecovery object")
+            data.extend(chunk)
+        expect(len(data)==size,"short prerecovery object")
+        reads[name]=hashlib.sha256(data).hexdigest();consumed+=size
+        if local_snapshot is not None:
+            dest=local_snapshot/key;dest.parent.mkdir(parents=True,exist_ok=True)
+            with dest.open("xb") as f:f.write(data)
+        return json.loads(data)
+    expect(take("capture/shard-00/owner.json")==owner,"wrong shard owner")
+    begin=take(f"capture/shard-00/invocations/{inv}/start.json");end=take(f"capture/shard-00/invocations/{inv}/end.json")
+    expect(end==res and all(begin.get(k)==v for k,v in owner.items()) and begin["interrupt_after"]==1 and begin["invocation_id"]==inv,
+           "invocation evidence does not match the returned paid call")
+    m=take(path);prefix=path.parent;turn=path.parts[3]
+    expect(set(m)=={"turn_id","accepted_by_invocation","file_sha256","intent.json","enqueued.json","final.json"} and
+           m["accepted_by_invocation"]==inv and m["turn_id"]==turn and turn.endswith(":t0"),"invalid opener acceptance or foreign publisher")
+    event={"turn_id":turn,"attempt":str(prefix.relative_to("capture/shard-00")),"marker_sha256":reads[str(path)]}
+    expect(begin.get("prior_committed_events")==[] and end.get("accepted_events")==[event] and
+           end.get("recovered_events")==[] and end.get("observed_committed_events")==[event],
+           "first invocation counters do not match its exact published event")
+    intent=take(prefix/"intent.json");enq=take(prefix/"enqueued.json");final=take(prefix/"final.json",2**20)
+    for name in ("intent.json","enqueued.json","final.json"):
+        expect(reads[str(prefix/name)]==m[name],"unbound "+name)
+    row,=[t for t in queue["turns"] if f"{t['family_id']}:t{t['user_ordinal']}"==turn]
+    expect(all(intent[k]==row[k] for k in ("source_row","user_ordinal","source_message_index","split","queue_order","admission_order","generation_seed","user_text_sha256","domain")) and
+           row["logical_shard"]==0 and intent["source_revision"]==queue["source_revision"] and row["split"]=="train","held-out or misattributed interrupted turn")
+    expect(all(intent.get(k)==v for k,v in owner.items()) and intent["turn_id"]==turn and intent["invocation_id"]==inv and not intent["parent_markers"],
+           "accepted prefix from another input or run")
+    expect(enq["intent_sha256"]==m["intent.json"] and final["request_id"]==enq["external_id"] and
+           final["prompt_token_ids"]==intent["prompt_token_ids"]==row["offline_opening_ids"],"interrupted request association changed")
+    tokens=final["output_token_ids"];stops=(154820,154827,154829)
+    expect(final["finish_reason"]=="stop" and 0<len(tokens)<=32768 and tokens[-1] in stops and not set(tokens[:-1]).intersection(stops) and
+           (final["stop_reason"]==tokens[-1] or final["stop_reason"] is None and tokens[-1]==stops[0]),"not an authentic natural stop")
+    tensor=prefix/"connector.safetensors"
+    expect(listing.get(str(tensor),0)==final["stored_bytes"] and 0<final["stored_bytes"]<=1006940152 and final["file_sha256"]==m["file_sha256"],"interrupted connector missing or differs")
+    return {"marker_path":str(path),"marker_sha256":reads[str(path)],"marker":m,"capture_id":ticket["capture_id"],"call":ticket["call"],
+            "lease_id":ticket["lease_id"],"invocation_id":inv,"turn_id":turn,"tensor_path":str(tensor),"tensor_sha256":m["file_sha256"],
+            "tensor_bytes":final["stored_bytes"],"sibling_sha256":reads,"preresume_transfer_bytes":consumed}

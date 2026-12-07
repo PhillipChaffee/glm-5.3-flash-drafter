@@ -1,0 +1,254 @@
+"""Verify a stopped Volume shard by shard. The original connectors stay on the Volume."""
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path,PurePosixPath
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import aiohttp
+import modal
+from modal._utils.async_utils import synchronize_api
+from modal._utils.blob_utils import BLOCK_SIZE
+from modal.client import _Client
+from modal_proto import api_pb2
+from modal.types import InputStatus
+import wave_paths as w
+from wave_watch import lifecycle
+
+sys.path.append(str(w.HERE.parent/"tail"))
+from volume_blocks import Downloader
+
+def inventory(volume,info,stop):
+    items=None
+    from grpclib.exceptions import StreamTerminatedError
+    for i in range(3):
+        try:items=volume.listdir("/",recursive=True);break
+        except (TimeoutError,StreamTerminatedError,ConnectionError):
+            if i==2:raise
+    rows=[];sums={k:0 for k in w.SLOTS};seen=set()
+    for entry in items:
+        name=entry.path.removeprefix("/");p=PurePosixPath(name);kind=entry.type.name;n=int(entry.size)
+        w.check(p.as_posix()==name and not p.is_absolute() and ".." not in p.parts and "\\" not in name and name not in seen and kind in ("FILE","DIRECTORY"),
+                "invalid stopped-volume inventory")
+        seen.add(name);parts=p.parts
+        w.check((name in ("capture","leases") and kind=="DIRECTORY") or (name=="capture/calibration-run.json" and kind=="FILE")
+                 or (len(parts)>=2 and parts[0] in ("capture","leases") and parts[1] in w.SLOTS),"unowned output object")
+        w.check(kind=="DIRECTORY" or 0<=n<=1_008_000_000,"unexpected single-file size")
+        if kind=="FILE" and len(parts)>=2 and parts[1] in sums:sums[parts[1]]+=n
+        rows.append({"path":name,"kind":kind,"bytes":n})
+    limits=w.read(w.PRICE/"estimate.json")["shards"]
+    w.check(len(rows)<=200_000 and all(v<=limits[k]["budgeted_volume_bytes_including_in_progress_writes"] for k,v in sums.items()) and
+            sum(r["bytes"] for r in rows if r["kind"]=="FILE")<=sum(x["budgeted_volume_bytes_including_in_progress_writes"] for x in limits.values()),
+            "inventory exceeds approved size")
+    body={"run_id":w.RUN,"wave_id":info["wave_id"],"volume_id":info["id"],"provider_stop_sha256":w.digest(w.CONTROL/"provider-stop.json"),
+          "entries":sorted(rows,key=lambda x:x["path"]),"bytes_by_shard":sums}
+    w.publish(w.WAVE/"readback/inventory.json",body);return body
+
+class Transfer(Downloader):
+    """Keep the transfer journal, metadata, and only the local bytes still needed for verification."""
+    def __init__(self,db,client,http,vid,directory):
+        import volume_blocks
+        volume_blocks.work=directory;volume_blocks.dest=directory/"local";super().__init__(db,client,http,vid);self.directory=directory
+    def release_blocks(self,name,length):
+        for idx in range((length+BLOCK_SIZE-1)//BLOCK_SIZE):
+            part=self.blocks/(hashlib.sha256(name.encode()).hexdigest()+"-"+str(idx))
+            for f in [part,*part.parent.glob(part.name+"-try*")]:f.unlink(missing_ok=True)
+
+def require_readback_space(files,bytes_by_shard,root):
+    payloads=[n for k,n in files.items() if k.endswith((".safetensors","connector.partial"))]
+    meta=[n for k,n in files.items() if not k.endswith((".safetensors","connector.partial"))]
+    w.check(sum(meta)<2*2**30 and max(meta,default=0)<=16*2**20,"retained metadata exceeds the bounded streaming layout")
+    # At most one full shard, a connector plus all its five transfer attempts and assembly,
+    # six metadata transfers, and local receipts. This is checked before requesting any payload.
+    need=max(bytes_by_shard.values(),default=0)+7*max(payloads,default=0)+2*sum(meta)+36*max(meta,default=0)+4*2**30
+    w.check(shutil.disk_usage(root).free>=need,"insufficient space for bounded retry, metadata, and complete single-shard verification")
+    return need
+
+def bind_proof(db,name,body):
+    sha=hashlib.sha256(w.canonical(body)+b"\n").hexdigest()
+    db.execute("INSERT OR IGNORE INTO native_proof(path,digest) VALUES (?,?)",(name,sha))
+    w.check(db.execute("SELECT digest FROM native_proof WHERE path=?",(name,)).fetchone()==(sha,),"different persistent native proof")
+    db.commit()
+
+def proof_from_disk(db,key,path):
+    w.check(db.execute("SELECT digest FROM native_proof WHERE path=?",(key,)).fetchone()==(w.digest(path),),"cached native proof changed")
+    return w.read(path)
+
+def final_readback(directory,identity,*,publish=None):
+    dbfile=directory/"block-transfers.sqlite";w.check(dbfile.is_file(),"missing verified transfer journal")
+    key="completed-wave:"+identity["wave_id"];path=directory/"verified-wave.json"
+    db=sqlite3.connect(dbfile.as_uri()+("?mode=ro" if publish is None else "?mode=rw"),uri=True)
+    try:
+        result=proof_from_disk(db,key,path) if publish is None else publish
+        records=result["native_records"]
+        credits={slot:sum(r["native_record"]["output_len"] for r in records if r["shard"]==slot) for slot in w.SLOTS}
+        w.check(result["wave_id"]==identity["wave_id"] and result["volume_id"]==identity["id"] and
+                result["stopped_sha256"]==w.digest(w.CONTROL/"provider-stop.json") and result["inventory_sha256"]==w.digest(directory/"inventory.json") and
+                result["objects_sha256"]==w.digest(directory/"objects.json") and result["retained_replies"]==len(records)==len({r["turn_id"] for r in records}) and
+                all(r["positions"]==r["native_record"]["output_len"] for r in records) and result["shard_positions"]==credits and
+                result["fresh_positions"]==sum(credits.values()) and result["prior_credit"]==513103 and
+                result["global_verified_credit"]==513103+sum(credits.values()) and result["training_submitted"] is False,"unbound final wave credit")
+        if publish is not None:
+            db.execute("PRAGMA synchronous=FULL");bind_proof(db,key,result);w.publish(path,result)
+            return proof_from_disk(db,key,path)
+        return result
+    finally:db.close()
+
+async def verify_lease_owners(client,local,identity):
+    known={};unresolved=[]
+    for slot in w.SLOTS:
+        folder=w.CONTROL/slot;intent_file=folder/"intent.json";start_file=local/"leases"/slot/"started.json"
+        if not intent_file.exists():
+            w.check(not start_file.exists(),"provider lease without a host submission intent");continue
+        intent=w.read(intent_file);ack=folder/"call.json"
+        if not start_file.exists():unresolved.append(slot);continue
+        started=w.read(start_file)
+        w.check(all(started[k]==intent[k] for k in ("run_id","slot","wave_id","app_id","lease_id","volume_id","queue_sha256","source_manifest_sha256",
+                    "code_sha256","funding_sha256","approval_sha256")) and started["volume_id"]==identity["id"] and started["wave_id"]==identity["wave_id"],
+                "downloaded lease not from this approved slot")
+        cid=started["call_id"];iid=started["input_id"].split(":")[0]
+        w.check(cid.startswith("fc-") and iid.startswith("in-") and cid not in known.values(),"invalid or repeated provider input")
+        if not ack.exists():
+            tree=await asyncio.wait_for(client.stub.FunctionGetCallGraph(api_pb2.FunctionGetCallGraphRequest(function_call_id=cid)),25)
+            exact=[x for x in tree.inputs if x.function_call_id==cid and x.input_id==iid]
+            w.check(len(exact)==1 and InputStatus(exact[0].status).name not in ("PENDING",),"provider graph not yet joined; retain all downloaded metadata and retry this readback")
+            w.publish(ack,{**intent,"call_id":cid});w.publish(folder/"recovered-ack.json",{"call_id":cid,"input_id":iid,"source_sha256":w.digest(start_file)})
+        w.check(w.read(ack)["call_id"]==cid,"provider call acknowledgement differs")
+        returned=start_file.with_name("returned.json");result=folder/"result.json"
+        if result.exists():
+            w.check(returned.is_file() and w.read(result)==w.read(returned),"local and durable provider returns differ")
+        if returned.is_file():
+            ret=w.read(returned)
+            w.check(all(ret.get(k)==started[k] for k in ("run_id","slot","wave_id","app_id","function_id","lease_id","volume_id","queue_sha256",
+                    "source_manifest_sha256","code_sha256","funding_sha256","approval_sha256","input_id","call_id")),"changed returned slot identity")
+        known[slot]=cid
+    return {"known_calls":known,"unresolved_leases":unresolved}
+
+@synchronize_api
+async def fetch_and_verify(snapshot,identity,directory):
+    import volume_blocks
+    c=await _Client.from_env();w.check(c._cancellation_context_event_loop is asyncio.get_running_loop(),"wrong provider loop")
+    files={x["path"]:x["bytes"] for x in snapshot["entries"] if x["kind"]=="FILE"}
+    require_readback_space(files,snapshot["bytes_by_shard"],directory)
+    local=directory/"local";local.mkdir(exist_ok=True);proofs=directory/"native-records";proofs.mkdir(exist_ok=True)
+    for row in snapshot["entries"]:
+        if row["kind"]=="DIRECTORY":(local/row["path"]).mkdir(exist_ok=True,parents=True)
+    volume_blocks.work=directory;volume_blocks.dest=local;db=volume_blocks.local_metadata(identity["id"])
+    db.execute("CREATE TABLE IF NOT EXISTS native_proof(path TEXT PRIMARY KEY,digest TEXT NOT NULL)");db.commit()
+    env={**os.environ,"PYTHONPATH":os.pathsep.join(map(str,(w.CODE,w.HERE,Path("/tmp/opencode-scratch/combined-regen-capture/collector-69640/deps")))),
+         "CUDA_VISIBLE_DEVICES":"","PYTHONDONTWRITEBYTECODE":"1","OMP_NUM_THREADS":"2","VECLIB_MAXIMUM_THREADS":"2"}
+    process=subprocess.Popen([str(w.CPU_PY),"-B",str(w.HERE/"reopen_streamed_connector.py"),str(local)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                             text=True,bufsize=1,env=env)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180,connect=25,sock_read=75),connector=aiohttp.TCPConnector(limit=10),auto_decompress=False) as http:
+            tx=Transfer(db,c,http,identity["id"],directory)
+            small=[p for p in files if not (p.endswith(".safetensors") or p.endswith("connector.partial"))]
+            async def get_small(name):
+                await tx.file(name,files[name]);tx.release_blocks(name,files[name])
+            for batch in range(0,len(small),60):
+                await asyncio.gather(*(get_small(name) for name in small[batch:batch+60]))
+            w.check(tx.objects["capture/calibration-run.json"]["sha256"]==identity["root_sha256"],"foreign Volume identity")
+            ownership=await verify_lease_owners(c,local,identity)
+            new=[];quarantined=[];aligned={}
+            shard_summaries=directory/"verified-shards";shard_summaries.mkdir(exist_ok=True)
+            def finish_shard(slot):
+                saved=shard_summaries/(slot+".json")
+                if saved.is_file():
+                    proof=proof_from_disk(db,"shard:"+slot,saved)
+                    w.check(proof["volume_id"]==identity["id"] and proof["inventory_sha256"]==w.digest(directory/"inventory.json"),"foreign shard verification")
+                    w.check(w.digest(directory/"shard-reports"/(slot+".json"))==proof["report_sha256"],"changed independent shard report")
+                else:
+                    process.stdin.write(json.dumps({"shard":slot})+"\n");process.stdin.flush();result=json.loads(process.stdout.readline())
+                    path=directory/"shard-reports"/(slot+".json");w.check(result["report_sha256"]==w.digest(path),"wrong source-chain report")
+                    report=w.read(path);returned=local/"leases"/slot/"returned.json"
+                    verified=report["status"]=="verified" and returned.is_file() and report["end_sha256"]==w.read(returned).get("result",{}).get("end_sha256")
+                    accepted={x["record"]["record_id"]:x["record"]["file_sha256"] for x in report["native_files"]} if verified else {}
+                    checked={v["record"]["turn_id"]:v["sha256"] for _,v in aligned.get(slot,[]) if v["record"] is not None}
+                    if verified:w.check(accepted==checked and len(accepted)==report["retained_replies"],"per-record and independent source-chain credits differ")
+                    proof={"wave_id":identity["wave_id"],"volume_id":identity["id"],"shard":slot,"verified":verified,
+                        "status":report["status"],"stop_reason":report.get("stop_reason",report.get("detail")),"accepted":accepted,
+                        "report_sha256":w.digest(path),"inventory_sha256":w.digest(directory/"inventory.json")}
+                    bind_proof(db,"shard:"+slot,proof);w.publish(saved,proof)
+                for name,v in aligned.pop(slot,[]):
+                    if v["record"] and v["record"]["turn_id"] in proof["accepted"]:new.append(v["record"])
+                    else:quarantined.append(name)
+                    (local/name).unlink(missing_ok=True)
+            active=None
+            for name,n in sorted(files.items()):
+                if name in tx.objects:continue
+                slot=Path(name).parts[1]
+                if active!=slot:
+                    if active is not None:finish_shard(active)
+                    active=slot
+                    w.check(shutil.disk_usage(local).free>=snapshot["bytes_by_shard"][slot]+5*2**30,"insufficient independent single-shard readback space")
+                target=local/name
+                sidecar=proofs/(hashlib.sha256(name.encode()).hexdigest()+".json")
+                if sidecar.is_file():
+                    v=proof_from_disk(db,name,sidecar)
+                    row=db.execute("SELECT bytes,digest FROM complete_file WHERE path=?",(name,)).fetchone()
+                    w.check(row and row[0]==n and row[1]==v["sha256"] and v["volume_id"]==identity["id"] and v["path"]==name,"foreign completed readback")
+                    tx.objects[name]={"bytes":n,"sha256":row[1]}
+                    if not (shard_summaries/(slot+".json")).is_file():
+                        w.check(target.is_file() and w.digest(target)==v["sha256"],"local proof lacks bytes before full source-chain verification")
+                else:
+                    w.check(shutil.disk_usage(local).free>=7*n+2**30,"insufficient single-file retry capacity")
+                    await tx.file(name,n)
+                    accepted=target.with_name("accepted.json").exists() and target.name=="connector.safetensors"
+                    result=None
+                    if accepted:
+                        process.stdin.write(json.dumps(name)+"\n");process.stdin.flush()
+                        line=process.stdout.readline();w.check(bool(line),"independent connector reader failed")
+                        result=json.loads(line)
+                    v={"path":name,"bytes":n,"sha256":tx.objects[name]["sha256"],"volume_id":identity["id"],"record":result}
+                    bind_proof(db,name,v);w.publish(sidecar,v)
+                if v["record"] is not None:
+                    x=v["record"];w.check(x["positions"]==x["native_record"]["output_len"] and x["native_record"]["file_sha256"]==v["sha256"]
+                            and x["capture_id"]==identity["wave_id"] and x["provider_path"]==name,"unbound position credit")
+                aligned.setdefault(slot,[]).append((name,v))
+                tx.release_blocks(name,n)
+            if active is not None:finish_shard(active)
+            for slot in w.SLOTS:
+                if not (shard_summaries/(slot+".json")).is_file():finish_shard(slot)
+            actual,charged=db.execute("SELECT count(*),SUM(max_bytes) FROM transfer").fetchone()
+            w.check(set(tx.objects)==set(files) and charged<=5*sum(files.values()),"readback set or transfer limit differs")
+            w.publish(directory/"objects.json",tx.objects)
+            by={x["turn_id"]:x for x in new};w.check(len(by)==len(new),"duplicate accepted source turn")
+            for x in new:
+                tid=x["turn_id"];fid=tid.rsplit(":t",1)[0]
+                w.check(x["parent_markers"]==[by[f"{fid}:t{i}"]["marker_sha256"] for i in range(x["user_ordinal"])],"broken parent chain")
+            return {"fresh_positions":sum(r["positions"] for r in new),"retained_replies":len(new),"shard_positions":{
+                    slot:sum(r["positions"] for r in new if r["shard"]==slot) for slot in w.SLOTS},
+                    "native_records":sorted(new,key=lambda x:x["turn_id"]),"quarantined_uncredited":quarantined,
+                    "downloaded_bytes":sum(files.values()),"volume_id":identity["id"],"wave_id":identity["wave_id"],"block_attempts":actual,
+                    "maximum_billed_bytes":charged,"objects_sha256":w.digest(directory/"objects.json"),"ownership":ownership}
+    finally:
+        process.stdin.close();process.wait(timeout=30);db.close()
+
+def readback():
+    with w.locked(w.WAVE/".transition.lock"):
+        d=w.WAVE/"readback";d.mkdir(exist_ok=True);stop=w.read(w.CONTROL/"provider-stop.json");ident=w.read(w.CONTROL/"volume.json")
+        w.check(stop["volume_id"]==ident["id"] and stop["wave_id"]==ident["wave_id"] and stop["provider_state"]=="APP_STATE_STOPPED" and
+                not stop["running_tasks"] and w.read(w.WAVE/"funding.json")["approval_sha256"]==w.APPROVAL,"unconfirmed or foreign stop")
+        if (d/"verified-wave.json").exists():return final_readback(d,ident)
+        provider=lifecycle(stop["app_id"]);w.check(provider["provider_state"]=="APP_STATE_STOPPED" and not provider["running_tasks"],"provider recheck failed")
+        out=modal.Volume.from_name(w.NAME,version=2,environment_name="main",create_if_missing=False);out.hydrate();w.check(out.object_id==ident["id"],"wrong volume")
+        intent=d/"get.intent.json"
+        if not intent.exists():w.publish(intent,{"run_id":w.RUN,"wave_id":ident["wave_id"],"volume_id":out.object_id,"asof_unix":time.time(),
+                   "provider_stop_sha256":w.digest(w.CONTROL/"provider-stop.json"),"funding_sha256":w.digest(w.WAVE/"funding.json"),"maximum_block_attempts":5})
+        inventory_proof=inventory(out,ident,stop)
+        res=fetch_and_verify(inventory_proof,ident,d)
+        pilot=w.TAIL/"postflight-20261205T011957380229Z/readback/combined-capture/native-capture.json";raw=w.read(pilot)
+        w.check(raw["manifest_sha256"]==w.MANIFEST and len(raw["records"])==184,"foreign retained prefix")
+        old={r["record_id"] for r in raw["records"]};w.check(old.isdisjoint(x["turn_id"] for x in res["native_records"]),"duplicate pilot credit")
+        res.update(prior_credit=513103,global_verified_credit=res["fresh_positions"]+513103,unattempted_training_exposures=True,
+                   strict_trainer_handoff="persistent origin Volume plus verified remote-path index; trainer did not run",
+                   stopped_sha256=w.digest(w.CONTROL/"provider-stop.json"),inventory_sha256=w.digest(d/"inventory.json"),training_submitted=False)
+        res=final_readback(d,ident,publish=res)
+        print(json.dumps({k:res[k] for k in ("fresh_positions","retained_replies","global_verified_credit","downloaded_bytes","training_submitted")}),flush=True)
+        return res
+
+if __name__=="__main__":readback()

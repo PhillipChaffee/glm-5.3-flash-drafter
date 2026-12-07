@@ -1,0 +1,526 @@
+"""Read-only joins to the original stopped Apps, immutable pilot evidence and published tail ledger."""
+
+from decimal import Decimal as D
+from pathlib import Path
+
+from gpu.modal_workers.calibration_contract import file_sha, require
+from pilot_observations import first_native_proof, TARGET_TEACHER
+from pilot_settlement import FROZEN, GIB, decimal, read, utc
+from tail_metrics_cohort import SHARDS
+
+RUNS = Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/runs")
+V1 = "glm53-batch001-calibration"
+V2 = V1 + "-v2"
+TAIL = V1 + "-tail"
+TAIL_RUN = "batch001-first200-native-tail-v1"
+CAPTURE = "14e29974-14f0-4815-94e6-314ed29bdeaf"
+MANIFEST = "61bbdf93482ff5c811eb7b1bac1fecdb68c234e56b310ab486116aab831753da"
+AUTH = "eda60eab8ee803d9126062bef335d8057d00194093d7b93fe53141c80008cdee"
+TASKS = "924b9adbc88ea1d8ac6f4558a941321dac7f1487d3a2cc46a1aadfd0db883dcd"
+TERMINAL = "5c47c57f615b9eb2e4e5d971d97ab300c6444c5d018e4a6bad32975403024fb3"
+FIRST = "shard0-prove-recovery"
+TAIL_SLOTS = ("tail-shard-00", "tail-shard-01")
+
+
+def pinned(path, digest):
+    require(file_sha(path) == digest, f"changed independently pinned evidence: {path.name}")
+    return read(path)
+
+
+def paid_roots(runs):
+    require(
+        Path(runs).resolve(strict=True) == RUNS.resolve(strict=True),
+        "fixture/copied records cannot be used for a paid decision",
+    )
+    return RUNS / V1, RUNS / V2, RUNS / TAIL
+
+
+def stopped(app, aid):
+    require(
+        app["state"] == "stopped" and app["app_id"] == aid and int(app["tasks"]) == 0,
+        "phase not independently stopped with zero tasks",
+    )
+    begin, end = (D(str(utc(app[k]).timestamp())) for k in ("created_at", "stopped_at"))
+    require(0 < begin < end, "invalid provider App lifetime")
+    return begin, end
+
+
+def read_baseline(runs):
+    old, prior, tail = paid_roots(runs)
+    scope = pinned(tail / "approval-scope.json", AUTH)
+    obs = pinned(prior / "partial-observations.json", scope["prior_partial_observations_sha256"])
+    census = pinned(prior / "readback-recovery/independent-census.json", scope["prior_census_sha256"])
+    down = pinned(prior / "volume-readback.json", scope["prior_volume_readback_sha256"])
+    prior_fin = pinned(prior / "accounting/combined-finance.json", scope["prior_finance_sha256"])
+    bill = pinned(prior / "pilot-billing-latest.json", obs["billing_sha256"])
+    evidence = obs["evidence"]
+    report = pinned(prior / "reader-report/report.json", evidence["reader_report_sha256"])
+    order = pinned(prior / "reader-report/source-order.json", evidence["source_order_sha256"])
+    mf = pinned(prior / "download/capture/native-capture.json", evidence["manifest_file_sha256"])
+    mark = pinned(
+        prior / "control/before-resume-list.json",
+        "4da57ce5a7483b52042947e0e099a46add6ba23d900e8b2614e6a176e10a95c5",
+    )
+    require(
+        scope["ten_worker_authorized"] is False
+        and scope["new_gpu_call_limit"] == 2
+        and (
+            census["total_attempted_families"],
+            census["total_missing_families"],
+            census["total_retained_replies"],
+            census["fresh_positions"],
+        )
+        == (121, 79, 91, 161064)
+        and scope["prior_native_manifest_sha256"] == mf["manifest_sha256"] == MANIFEST
+        and down["queues"] == FROZEN
+        and down["capture_id"] == mark["capture_id"] == CAPTURE,
+        "wrong interrupted paid cohort",
+    )
+    retry = {tid for s in census["source_status"] for tid in s["acknowledged_without_terminal_result"]}
+    require(
+        len(retry) == 32
+        and retry == {r["turn_id"] for r in order if r["state"] == "enqueued"}
+        and all(t.endswith(":t0") for t in retry),
+        "changed 32 interrupted openings",
+    )
+    records = {r["record_id"]: r for r in mf["records"]}
+    checkpoint = first_native_proof(prior, mark, records[mark["turn_id"]])
+    require(
+        checkpoint["source"] == TARGET_TEACHER
+        and checkpoint["current_reply_positions"] == 1483
+        and census["first_checkpoint_preserved_once"]
+        and mark["turn_id"] not in retry,
+        "first paid teacher/turn recovery proof differs",
+    )
+    resume = next(
+        r
+        for r in report["invocations"].values()
+        if r["shard"] == "shard-00" and r["status"] == "no_durable_end"
+    )
+    event = {
+        "turn_id": mark["turn_id"],
+        "attempt": str(Path(mark["marker_path"]).parent.relative_to("capture/shard-00")),
+        "marker_sha256": mark["marker_sha256"],
+    }
+    require(
+        event in resume["prior_committed_events"]
+        and mark["marker"]["accepted_by_invocation"] == mark["invocation_id"]
+        and sum(
+            a["external_id"] is not None
+            for r in order
+            if r["turn_id"] == mark["turn_id"]
+            for a in r["attempts"]
+        )
+        == 1,
+        "controlled marker not preserved exactly once at resumed invocation start",
+    )
+    retry_by = {r["shard"]: set() for r in order}
+    for r in order:
+        if r["turn_id"] in retry:
+            retry_by[r["shard"]].add(r["turn_id"])
+    require(all(len(v) == 16 for v in retry_by.values()), "wrong per-shard retry membership")
+    return dict(
+        prior=prior,
+        old=old,
+        tail=tail,
+        obs=obs,
+        census=census,
+        scope=scope,
+        down=down,
+        bill=bill,
+        finance=prior_fin,
+        report=report,
+        order=order,
+        records=records,
+        retry=retry,
+        mark=mark,
+        checkpoint=checkpoint,
+    )
+
+
+def prior_clocks(base):
+    prior, old = base["prior"], base["old"]
+    v1 = read(old / "pilot-billing-settled.json")
+    require(
+        v1["settled"] and base["finance"]["v1_credit"] == 0 and len(v1["leases"]) == 1,
+        "invalid V1 zero-credit precursor",
+    )
+    cpu = read(prior / "read-only-target-probe/billing.json")
+    require(
+        cpu["no_gpu"] and cpu["mount_verified"] and cpu["source"] == "modal-billing-report",
+        "missing CPU-only proof",
+    )
+    apps = {
+        **read(old / "control/terminal-decision.json")["stopped_apps"],
+        **pinned(prior / "control/terminal-decision.json", TERMINAL)["stopped_apps"],
+        cpu["app"]: cpu["apps"][0],
+    }
+    for aid, a in apps.items():
+        stopped(a, aid)
+    tasks = pinned(prior / "readback-recovery/provider-terminal-inputs.json", TASKS)
+    external = {t["slot"]: t for t in tasks["events"]}
+    workers = {}
+    for phase, record, bill in (("v1", old, v1), ("v2", prior, base["bill"])):
+        for slot, lease in bill["leases"].items():
+            start, ret, ticket = lease["started"], lease["returned"], lease["ticket"]
+            directory = record / "download/leases" / slot
+            require(
+                read(directory / "started.json") == start
+                and (
+                    (ret is None and not (directory / "returned.json").exists())
+                    or (ret is not None and read(directory / "returned.json") == ret)
+                ),
+                "downloaded lease and published worker evidence differ",
+            )
+            app, call = ticket["app_id"], lease["call_id"]
+            app0, app1 = stopped(apps[app], app)
+            begin = decimal(start["utc_unix"])
+            shard = SHARDS[1 if slot == "shard1-collect" else 0]
+            require(
+                start["requested_gpus"] == 4
+                and start["call_id"] == call
+                and start["app_id"] == app
+                and start["capture_id"] == bill["capture_id"]
+                and start["volume_id"] == bill["volume_id"]
+                and start["queue_sha256"] == FROZEN[str(SHARDS.index(shard))]
+                and app0 - 1 <= begin <= app1 + 1,
+                "unbound paid start",
+            )
+            w = {
+                "phase": phase,
+                "slot": slot,
+                "shard": shard,
+                "app_id": app,
+                "call_id": call,
+                "input_id": start["input_id"],
+                "lease_id": start["lease_id"],
+                "start_unix": str(begin),
+                "app_stop_unix": str(app1),
+                "invocation_id": None,
+                "function_end_unix": None,
+                "collector_end_unix_ns": None,
+                "status": "error" if phase == "v1" else "interrupted",
+            }
+            if ret:
+                require(
+                    ret["input_id"] == start["input_id"] and ret["call_id"] == call, "foreign wrapper return"
+                )
+                end = decimal(ret["finished"])
+                require(begin < end <= app1 + 1, "function outside provider clock")
+                w.update(
+                    function_end_unix=str(end),
+                    interval_end_unix=str(end),
+                    clock_basis="returned_function",
+                    function_seconds=str(end - begin),
+                )
+                if phase == "v2":
+                    inv = ret["result"]["invocation_id"]
+                    require(
+                        read(prior / "download/capture" / shard / "invocations" / inv / "end.json")
+                        == ret["result"],
+                        "changed first durable end",
+                    )
+                    w.update(invocation_id=inv, collector_end_unix_ns=ret["result"]["end_time_ns"])
+            else:
+                e = external[slot]
+                (graph,) = e["graph"]
+                require(
+                    phase == "v2"
+                    and e["expected_input_from_volume"] == start["input_id"]
+                    and graph["function_call_id"] == call == e["call"]
+                    and graph["status"] == "TERMINATED"
+                    and graph["input_id"] == start["input_id"].split(":")[0]
+                    and e["app"] == app
+                    and e["uuid"] == start["lease_id"]
+                    and e["capture_id"] == CAPTURE,
+                    "missing matched external terminal evidence",
+                )
+                (inv,) = (
+                    k
+                    for k, v in base["report"]["invocations"].items()
+                    if v["shard"] == shard and v["status"] == "no_durable_end"
+                )
+                directory = prior / "download/capture" / shard / "invocations" / inv
+                require(
+                    not (directory / "end.json").exists()
+                    and not (prior / "download/leases" / slot / "returned.json").exists(),
+                    "unexpected function end on externally interrupted call",
+                )
+                progress = read(directory / "progress.json")
+                active = D(progress["time_ns"]) / 10**9
+                require(
+                    progress["invocation_id"] == inv and begin <= active <= app1 + 1,
+                    "invalid last durable worker progress",
+                )
+                w.update(
+                    invocation_id=inv,
+                    interval_end_unix=str(app1 + 1),
+                    function_seconds=None,
+                    last_observed_active_unix=str(active),
+                    clock_basis="started_lease_to_provider_App_stop_upper_bound_plus_one_second_timestamp_precision",
+                    status="externally_terminated",
+                )
+            w["interval_seconds"] = str(decimal(w["interval_end_unix"]) - begin)
+            workers[phase + "/" + slot] = w
+    require(
+        len(workers) == 4 and len({w["call_id"] for w in workers.values()}) == 4, "unexpected prior GPU calls"
+    )
+    return workers, apps, cpu
+
+
+def volume_storage(record, down, root, *, check_all):
+    """Use logical transfer bytes for footprint; peaks include progress even without end receipts."""
+    shared = down["bytes"]
+    shards = {}
+    objects = down["objects"]
+    require(
+        type(shared) is int
+        and 0 < shared <= 32 * GIB
+        and shared == sum(x["bytes"] for x in objects.values()),
+        "invalid transfer bytes",
+    )
+    if check_all:
+        download = record / "download"
+        files = {p.relative_to(download).as_posix(): p for p in download.rglob("*") if p.is_file()}
+        require(
+            set(files) - {"capture/native-capture.json"} == set(objects),
+            "tail get differs from downloaded file set",
+        )
+        for n, info in objects.items():
+            p = files[n]
+            require(
+                {"bytes": p.stat().st_size, "sha256": file_sha(p)} == info, "changed downloaded object: " + n
+            )
+    for s in SHARDS:
+        owned = {k: v for k, v in objects.items() if k.startswith("capture/" + s + "/")}
+        size = sum(x["bytes"] for x in owned.values())
+        high, spool = size, None
+        for d in (root / s / "invocations").glob("*"):
+            for n in ("progress.json", "end.json"):
+                if (d / n).exists():
+                    m = read(d / n)
+                    high = max(high, int(m.get("observed_peak_shard_bytes", 0)))
+                    if "observed_peak_spool_bytes" in m:
+                        spool = max(spool or 0, int(m["observed_peak_spool_bytes"]))
+        for p in (record / "download/leases").glob("*/returned.json"):
+            returned = read(p)
+            if returned.get("result", {}).get("shard") == s:
+                high = max(high, int(returned.get("peak_committed_shard_bytes", 0)))
+        shared -= size
+        shards[s] = {
+            "downloaded_bytes": size,
+            "observed_peak_shard_bytes": high,
+            "sampled_peak_private_spool_bytes": spool,
+            "partial_bytes_at_get": sum(v["bytes"] for k, v in owned.items() if k.endswith(".partial")),
+        }
+    return {
+        "shards": shards,
+        "all_downloaded_volume_bytes": down["bytes"],
+        "shared_and_lease_bytes": shared,
+        "sum_of_individual_volume_high_water_bytes_including_shared": shared
+        + sum(v["observed_peak_shard_bytes"] for v in shards.values()),
+    }
+
+
+def joined_storage(volumes):
+    return {
+        "volumes": volumes,
+        "shards": {
+            s: {
+                "sampled_peak_private_spool_bytes": max(
+                    (
+                        v["shards"][s]["sampled_peak_private_spool_bytes"]
+                        for v in volumes.values()
+                        if v["shards"][s]["sampled_peak_private_spool_bytes"] is not None
+                    ),
+                    default=None,
+                )
+            }
+            for s in SHARDS
+        },
+        **{
+            k: sum(v[k] for v in volumes.values())
+            for k in (
+                "all_downloaded_volume_bytes",
+                "sum_of_individual_volume_high_water_bytes_including_shared",
+            )
+        },
+        "peak_method": "sum of separately sampled volume/shard maxima, not simultaneous; spool is sampled, not an upper bound; local merged copies excluded",
+    }
+
+
+def checked_tail_transfer(tail, down):
+    run = down.get("run_id", down.get("run"))
+    require(
+        run == down.get("run", run) == TAIL_RUN
+        and down["ten_worker_approval"] is False
+        and down["prior_manifest_sha256"] == MANIFEST,
+        "wrong tail readback scope",
+    )
+    vol = read(tail / "control/volume.json")
+    funding = read(tail / "funding-handoff.json")
+    get = pinned(tail / "control/get.intent.json", down["get_intent_sha256"])
+    inv = pinned(tail / "readback-journal/inventory.json", down["inventory_sha256"])
+    remote = down["provider_stopped"]
+    files = {e["path"]: e["bytes"] for e in inv["entries"] if e["kind"] == "FILE"}
+    require(
+        len({e["path"] for e in inv["entries"]}) == len(inv["entries"])
+        and files == {k: v["bytes"] for k, v in down["objects"].items()}
+        and remote["provider_state"] == "APP_STATE_STOPPED"
+        and remote["running_tasks"] == 0
+        and vol["id"] == down["volume_id"] == get["volume_id"] == inv["volume_id"]
+        and vol["capture_id"] == down["capture_id"] == get["capture_id"] == inv["capture_id"]
+        and get["funding_sha256"] == file_sha(tail / "funding-handoff.json")
+        and funding["approval_sha256"] == AUTH
+        and funding["worker_commit"] == down["source_commit"]
+        and funding["code_sha256"] == down["code_sha256"]
+        and get["block_attempts_max"] == 5
+        and get["allowed_bytes"] == 32 * GIB
+        and down["bytes"] <= down["largest_chargeable_byte_total"] <= 5 * down["bytes"]
+        and down["from_unix"] == get["started"] <= down["to_unix"],
+        "unbound tail transfer or provider stop",
+    )
+    return down
+
+
+def tail_clock(tail, down, runs, plan, auth, authority_sha256, apps, *, partial_reasons=None):
+    """Join the detached host tickets, provider stops, returned leases and original journal ends."""
+    workers = {}
+    volume = read(tail / "control/volume.json")
+    require(
+        volume["id"] == down["volume_id"]
+        and volume["capture_id"] == auth["capture_id"] == down["capture_id"]
+        and volume["id"] != "vo-SjvlCK2sctxD5aVhfKUOCd"
+        and down.get("run_id", down.get("run")) == TAIL_RUN,
+        "tail get scope differs",
+    )
+    files = [
+        p
+        for p in (tail / "control").rglob("*.json")
+        if p.name == "call.json" or p.name.endswith(".call.json")
+    ]
+    tickets = {t["slot"]: t for t in map(read, files)}
+    require(
+        len(files) == len(tickets) and set(tickets) <= set(TAIL_SLOTS), "duplicate or foreign tail tickets"
+    )
+    stop_receipt = read(tail / "control/stopped.json")
+    require(set(stop_receipt["outcomes"]) <= set(TAIL_SLOTS), "foreign tail closeout dispositions")
+    for i, slot in enumerate(TAIL_SLOTS):
+        s = SHARDS[i]
+        lease = tail / "download/leases" / slot
+        outcome = stop_receipt["outcomes"].get(slot, {})
+        if (
+            slot not in tickets
+            or not (lease / "started.json").is_file()
+            or not (lease / "returned.json").is_file()
+            or outcome.get("successful") is not True
+        ):
+            reason = f"{slot}: no successful, host-confirmed returned function; disposition={outcome.get('disposition', 'missing')}"
+            require(partial_reasons is not None, reason)
+            partial_reasons.append(reason)
+            continue
+        t = tickets[slot]
+        start, ret = read(lease / "started.json"), read(lease / "returned.json")
+        app = t["app_id"]
+        app0, app1 = stopped(apps[app], app)
+        call = t.get("call_id", t.get("call"))
+        inv = ret["result"]["invocation_id"]
+        require(inv in runs and runs[inv]["shard"] == s, "returned foreign tail invocation")
+        if not (tail / "download/capture" / s / "invocations" / inv / "end.json").is_file():
+            require(partial_reasons is not None, "no tail collector end")
+            partial_reasons.append(f"{slot}: missing durable collector end")
+            continue
+        end = read(tail / "download/capture" / s / "invocations" / inv / "end.json")
+        outcome = stop_receipt["outcomes"][slot]
+        copies = [
+            p
+            for p in (tail / "control" / slot).glob("*.json")
+            if p.name in ("result.json", slot + ".result.json")
+        ]
+        require(
+            len(copies) == 1
+            and read(copies[0]) == ret
+            and outcome["receipt_sha256"] == file_sha(copies[0])
+            and outcome["disposition"] == "returned"
+            and outcome["successful"] is True
+            and outcome["call_id"] == call
+            and outcome["app_id"] == app
+            and call.startswith("fc-")
+            and start["input_id"].startswith("in-"),
+            "tail call result not bound to stopped host closeout and downloaded lease",
+        )
+        require(
+            start["call_id"] == ret["call_id"] == call
+            and start["input_id"] == ret["input_id"]
+            and start["lease_id"] == ret["lease_id"] == t["lease_id"]
+            and start["run_id"] == ret["run_id"] == TAIL_RUN
+            and start["app_id"] == ret["app_id"] == app
+            and start["capture_id"] == ret["capture_id"] == volume["capture_id"]
+            and start["output_volume_id"] == ret["output_volume_id"] == volume["id"]
+            and start["source_volume_id"] == ret["source_volume_id"] == "vo-SjvlCK2sctxD5aVhfKUOCd"
+            and start["code_sha256"]
+            == ret["code_sha256"]
+            == t["code_sha256"]
+            == read(tail / "staging.json")["code_sha256"]
+            and start["queue_sha256"] == ret["queue_sha256"] == t["queue_sha256"] == FROZEN[str(i)]
+            and start["plan_sha256"] == ret["plan_sha256"] == t["plan_sha256"] == plan
+            and start["authority_sha256"]
+            == ret["authority_sha256"]
+            == t["authority_sha256"]
+            == authority_sha256
+            and start["previous_capture_id"] == CAPTURE
+            and t["target_weights_id"] == "vo-Ui9FEDKtK5wwSZi6rhqj5V"
+            and t["output_volume_id"] == volume["id"]
+            and t["capture_id"] == volume["capture_id"]
+            and ret["result"]["invocation_id"] == inv,
+            "foreign detached tail worker",
+        )
+        require(
+            runs[inv] == end
+            and all(ret["result"].get(k) == v for k, v in end.items())
+            and end["durable_end"] is True
+            and end["capture_id"] == volume["capture_id"]
+            and end["handoff_sha256"] == plan
+            and end["shard"] == s
+            and end["source_capture_id"] == CAPTURE,
+            "tail result differs from durable invocation",
+        )
+        begin, finish = decimal(start["started"]), decimal(ret["finished"])
+        require(
+            app0 - 1 <= begin < finish <= app1 + 1
+            and finish <= decimal(down["from_unix"]) + 1
+            and decimal(t["issued"]) <= begin + 1
+            and finish <= decimal(t["expires"]) + 35
+            and finish <= decimal(auth["expires_unix"]) + 35
+            and decimal(auth["issued_unix"]) <= begin
+            and begin < decimal(auth["expires_unix"])
+            and finish - begin <= 4800 + 35
+            and begin - D(".000001")
+            <= D(end["start_time_ns"]) / 10**9
+            <= D(end["end_time_ns"]) / 10**9
+            <= finish + D(".000001"),
+            "invalid tail interval",
+        )
+        workers["tail/" + slot] = {
+            "phase": "tail",
+            "slot": slot,
+            "call_id": call,
+            "app_id": app,
+            "input_id": start["input_id"],
+            "lease_id": start["lease_id"],
+            "shard": s,
+            "invocation_id": inv,
+            "status": end["status"],
+            "start_unix": str(begin),
+            "function_end_unix": str(finish),
+            "interval_end_unix": str(finish),
+            "collector_end_unix_ns": end["end_time_ns"],
+            "function_seconds": str(finish - begin),
+            "interval_seconds": str(finish - begin),
+            "clock_basis": "returned_function",
+            "app_stop_unix": str(app1),
+        }
+    if {w["invocation_id"] for w in workers.values()} != set(runs):
+        require(partial_reasons is not None, "unmapped tail invocation")
+        partial_reasons.append("a tail invocation has no independently returned worker clock")
+    return workers

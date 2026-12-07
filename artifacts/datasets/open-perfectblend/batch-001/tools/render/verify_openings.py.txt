@@ -1,0 +1,353 @@
+"""Run the offline opening CLI, read its files independently, and exercise adverse controls."""
+
+import argparse
+from bisect import bisect_right
+from contextlib import closing, contextmanager
+from hashlib import file_digest, sha256
+from importlib.metadata import version
+from itertools import accumulate
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+from tokenizers import Tokenizer
+from transformers import AutoTokenizer
+
+import render_openings as render
+
+
+HERE = Path(__file__).resolve().parent
+ROWS = [1420908, 947273, 465, 4, 236819, 13, 4237, 107, 31, 1184091, 29, 399676, 0, 710455, 236818, 473637]
+EVIDENCE = render.FAMILY_AUDIT / "evidence"
+HISTORY = EVIDENCE / "history/evidence"
+
+
+def check(ok, name):
+    if not ok:
+        raise AssertionError(name)
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return file_digest(file, "sha256").hexdigest()
+
+
+def hash_ids(ids):
+    # Independent of the producer's struct.pack path.
+    return sha256(b"".join(i.to_bytes(4, "little", signed=True) for i in ids)).hexdigest()
+
+
+def run_cli(snapshot, candidates, output, expected_error=None):
+    cmd = [sys.executable, "-B", str(HERE / "render_openings.py"), str(snapshot), str(candidates), str(output)]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if expected_error is None:
+        check(result.returncode == 0, f"CLI failed: {result.stderr}")
+        check(json.loads(result.stdout)["status"] == "verified_offline", "CLI success message")
+    else:
+        check(result.returncode != 0 and expected_error in result.stderr, f"CLI did not refuse {expected_error}")
+        check(not output.exists(), "failed run published an output directory")
+
+
+class Reference:
+    def __init__(self):
+        assets = render.REPO / "reference/glm-5.3-flash"
+        self.auto = AutoTokenizer.from_pretrained(str(assets), local_files_only=True, trust_remote_code=False)
+        check(type(self.auto).__name__ == "TokenizersBackend", "reference did not load the built-in backend")
+        check(self.auto.chat_template.encode("utf-8") == (assets / "chat_template.jinja").read_bytes(), "AutoTokenizer template bytes")
+        self.bpe = Tokenizer.from_file(str(assets / "tokenizer.json"))
+        self.flags = dict(add_generation_prompt=True, reasoning_effort="max", clear_thinking=False, tools=None)
+        self.prefix = "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>"
+        self.suffix = "<|assistant|><think>"
+        self.prefix_ids = self.bpe.encode(self.prefix, add_special_tokens=False).ids
+        self.suffix_ids = self.bpe.encode(self.suffix, add_special_tokens=False).ids
+
+    def ids(self, body):
+        msgs = [{"role": "user", "content": body}]
+        text = self.auto.apply_chat_template(msgs, tokenize=False, **self.flags)
+        auto = self.auto.apply_chat_template(msgs, return_dict=False, tokenize=True, padding=False, truncation=False, **self.flags)
+        # Encode only the actual user body; the fixed wrappers end/start at added token boundaries.
+        segmented = self.prefix_ids + self.bpe.encode(body, add_special_tokens=False).ids + self.suffix_ids
+        check(text == self.prefix + body + self.suffix, "manual and Transformers text mismatch")
+        check(auto == segmented and self.bpe.decode(auto, skip_special_tokens=False) == text, "manual / Transformers ID mismatch")
+        return auto
+
+
+def raw_reference_rows(snapshot):
+    """Use Arrow row-group boundaries and physical list offsets, independently of DuckDB file_row_number."""
+    found = {}
+    base = 0
+    for path in sorted((snapshot / "source").glob("*.parquet")):
+        with pq.ParquetFile(path) as f:
+            ends = list(accumulate(f.metadata.row_group(i).num_rows for i in range(f.num_row_groups)))
+            for n in (row for row in ROWS if base <= row < base + ends[-1]):
+                off = n - base
+                group = bisect_right(ends, off)
+                inside = off - (ends[group - 1] if group else 0)
+                conv = f.read_row_group(group, columns=["conversations"])["conversations"][inside].values
+                opening = conv[0].as_py()
+                check(opening["from"] == "human", "raw first struct is not human")
+                packed = json.dumps([opening], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                found[n] = (opening["value"], len(conv), sha256(packed).digest())
+            base += ends[-1]
+    check(set(found) == set(ROWS), "independent raw locators")
+    return found
+
+
+def real_evidence(snapshot, root, ref):
+    input_path = root / "rows.parquet"
+    pq.write_table(pa.table({
+        "source_row": pa.array(ROWS, pa.int64()), "opening_ids": pa.array([[-999]] * len(ROWS), pa.list_(pa.int32())),
+        "prompt_len": [-2] * len(ROWS), "opening_sha256": [b"wrong"] * len(ROWS), "marker": ["<|assistant|>"] * len(ROWS),
+    }), input_path)
+    output = root / "rendered"
+    run_cli(snapshot, input_path, output)
+    parquet = output / "opening_tokens.parquet"
+    receipt = json.loads((output / "render_receipt.json").read_text())
+    check(receipt["opening_tokens_parquet_sha256"] == digest(parquet) and receipt["source_row_input_sha256"] == digest(input_path),
+          "output and candidate file checksums")
+    check(receipt["engine_submitted"] is False and receipt["generation_performed"] is False, "evidence label")
+    check(receipt["template_options"] == ref.flags, "template options")
+    check(receipt["renderer_sha256"] == digest(HERE / "render_openings.py"), "renderer identity")
+    check(set(x.name for x in output.iterdir()) == {"opening_tokens.parquet", "render_receipt.json"}, "unexpected output")
+    with closing(duckdb.connect()) as db:
+        schema = {r[0]: r[1] for r in db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(parquet)]).fetchall()}
+    check(schema == dict(source_row="BIGINT", opening_sha256="BLOB", opening_ids="INTEGER[]", prompt_len="INTEGER",
+                        opening_ids_sha256="BLOB"), "DuckDB output schema")
+    rows = pq.ParquetFile(parquet).read().to_pylist()
+    check([r["source_row"] for r in rows] == sorted(ROWS), "sorted one-to-one row coverage")
+    raw = raw_reference_rows(snapshot)
+    facts = []
+    for r in rows:
+        n = r["source_row"]
+        body, n_messages, structural = raw[n]
+        ids = ref.ids(body)
+        check(r["opening_ids"] == ids and r["prompt_len"] == len(ids), f"CLI/reference IDs or length at {n}")
+        check(structural == r["opening_sha256"] and hash_ids(ids) == r["opening_ids_sha256"].hex(), f"hash mismatch at {n}")
+        check(ids.count(154828) == ids.count(154827) == ids.count(154826) == 1, f"unexpected role marker at {n}")
+        facts.append(dict(source_row=n, source_messages=n_messages, raw_chars=len(body), non_ascii=not body.isascii(),
+                          edge_whitespace=body != body.strip(), fenced_code="```" in body, prompt_len=len(ids),
+                          opening_sha256=structural.hex(), opening_ids_sha256=hash_ids(ids)))
+    check(any(f["edge_whitespace"] and f["non_ascii"] and f["fenced_code"] for f in facts), "whitespace/Unicode/code fixture")
+    check(any(f["source_messages"] > 3 for f in facts) and any(f["source_messages"] == 1 for f in facts), "history fixtures")
+    return schema, raw, {r["source_row"]: r["opening_ids"] for r in rows}, facts
+
+
+def pilot_evidence(raw, current, ref):
+    expected = json.loads((HISTORY.parent / "input_sources.json").read_text())
+    old = {}
+    for name in ("prompt_pool.jsonl", "journal.jsonl"):
+        pinned = expected["evidence/" + name]["sha256"]
+        check(digest(HISTORY / name) == pinned, "historical receipt binding")
+        want = {f"opb_{n}:t0" for n in (0, 4, 13, 29, 31, 107, 4237)}
+        with (HISTORY / name).open() as file:
+            old[name] = {r["turn_id"]: r["prompt_token_ids"] for line in file if (r := json.loads(line))["turn_id"] in want}
+    pool = old["prompt_pool.jsonl"]
+    for n in (0, 29, 107):
+        check(pool[f"opb_{n}:t0"] == current[n], f"old compatible opening {n}")
+    anchor = current[107]
+    check(old["journal.jsonl"]["opb_107:t0"] == anchor and len(anchor) == 55, "pilot pool / journal / new IDs")
+    check(hash_ids(anchor) == "8c4e3aa00b73ca35a8b71944c0c54206d640b19b8b3e011d117c473e3a388aaf", "anchor ID digest")
+    native = json.loads((render.REPO / "artifacts/runs/glm53-arm-a-combined-capture/native_gate_readback.json").read_text())
+    check(native["matched_all_input_token_ids"] and native["prompt_tokens"] == len(anchor), "archived native anchor length/check")
+    negatives = {}
+    for n in (4, 31, 4237):
+        prior = pool[f"opb_{n}:t0"]
+        check(raw[n][0] != raw[n][0].strip() and prior == ref.ids(raw[n][0].strip()) and prior != current[n],
+              f"historical whitespace trimming counterexample {n}")
+        negatives[str(n)] = {"reason": "old pool stripped edge whitespace", "opening_len": len(current[n]), "old_len": len(prior)}
+    check(len(pool["opb_4:t0"]) == len(current[4]), "negative equal-length/different-IDs fixture")
+    prior = pool["opb_13:t0"]
+    check(raw[13][1] == 8 and prior != current[13] and prior.count(154828) == prior.count(154827) == 4,
+          "historical multi-user prompt vs opening")
+    negatives["13"] = {"reason": "old pool used four user turns and their preceding assistant replies",
+                       "opening_len": len(current[13]), "old_len": len(prior), "opening_user_markers": current[13].count(154827),
+                       "old_user_markers": prior.count(154827)}
+    return {
+        "anchor": "opb_107:t0", "tokens": len(anchor), "all_positions_equal_to_archived_pool_and_journal": True,
+        "opening_ids_sha256": hash_ids(anchor), "other_exact_archived_pool_matches": ["opb_0:t0", "opb_29:t0"],
+        "archived_files_sha256": {name: digest(HISTORY / name) for name in old},
+        "historical_native_evidence": "submitted_v3.py.txt:104-132 identifies opb_107:t0; native_gate_readback.json reports 55 prompt tokens and matched_all_input_token_ids. This run only compared archived arrays.",
+        "counterexamples": negatives,
+    }
+
+
+def negative_cli(snapshot, root):
+    neg = root / "negative_fixtures"
+    neg.mkdir()
+    results = {}
+    for name, table, reason in (
+        ("missing_column", pa.table({"not_source_row": [107]}), "source_row BIGINT"),
+        ("wrong_width", pa.table({"source_row": pa.array([107], pa.int32())}), "source_row BIGINT"),
+        ("wrong_sign", pa.table({"source_row": pa.array([107], pa.uint64())}), "source_row BIGINT"),
+        ("null", pa.table({"source_row": pa.array([None], pa.int64())}), "source_row contains null"),
+        ("duplicate", pa.table({"source_row": [107, 107]}), "duplicate source_row"),
+        ("negative_address", pa.table({"source_row": [-1]}), "outside pinned data"),
+        ("past_last_address", pa.table({"source_row": [1420909]}), "outside pinned data"),
+        ("real_marker_after_valid_row", pa.table({"source_row": [107, 100901]}), "historical literal_prompt_boundary"),
+        ("real_blank_after_valid_row", pa.table({"source_row": [107, 1083302]}), "blank current opening"),
+    ):
+        path = neg / (name + ".parquet")
+        pq.write_table(table, path)
+        run_cli(snapshot, path, neg / (name + ".output"), reason)
+        results[name] = {"nonzero": True, "no_output": True, "error_contains": reason}
+    protected = root / "rendered"
+    hashes = {p.name: digest(p) for p in protected.iterdir()}
+    result = subprocess.run([sys.executable, "-B", str(HERE / "render_openings.py"), str(snapshot), str(root / "rows.parquet"),
+                             str(protected)], text=True, capture_output=True)
+    check(result.returncode != 0 and "already exists" in result.stderr and hashes == {p.name: digest(p) for p in protected.iterdir()},
+          "overwrite protection")
+    results["existing_output"] = {"nonzero": True, "byte_for_byte_unchanged": True}
+    return results
+
+
+@contextmanager
+def rejected(fragment):
+    try:
+        yield
+    except render.RenderError as exc:
+        check(fragment in str(exc), f"unexpected negative fixture error: {exc}")
+    else:
+        raise AssertionError(f"expected rejection: {fragment}")
+
+
+def corpus_marker_controls(snapshot, renderer):
+    table = EVIDENCE / "prompt_markers.parquet"
+    check(digest(table) == "75fa0d9811e256a4b79f4400c55ec370a42d2a9b1f23d79a66cdbd5d41a4b7ed", "historical match registry SHA")
+    recorded = {}
+    for entry in pq.ParquetFile(table).read().to_pylist():
+        if entry["user_ordinal"] == 0:
+            recorded.setdefault(entry["source_row"], set()).add(entry["marker"])
+    raw = {}
+    base = 0
+    for path in sorted((snapshot / "source").glob("*.parquet")):
+        with pq.ParquetFile(path) as f:
+            ends = list(accumulate(f.metadata.row_group(i).num_rows for i in range(f.num_row_groups)))
+            for n in (r for r in recorded if base <= r < base + ends[-1]):
+                offset = n - base
+                group = bisect_right(ends, offset)
+                msg = f.read_row_group(group, columns=["conversations"])["conversations"][offset - (ends[group-1] if group else 0)].values[0]
+                raw[n] = msg["value"].as_py()
+            base += ends[-1]
+    check(len(recorded) == len(raw) == 9, "historical opening marker coverage")
+    for n, body in raw.items():
+        check({k for k in renderer.markers if k in body} == recorded[n], "exact historical marker matches")
+        with rejected("historical literal_prompt_boundary"):
+            renderer.render(n, body)
+    for literal in renderer.markers:
+        with rejected("historical literal_prompt_boundary"):
+            renderer.render(-1, "before" + literal + "after")
+    return {"historical_real_held_opening_rows": sorted(recorded), "all_8_case_sensitive_historical_literals_refused": True}
+
+
+def synthetic_controls(root, ref, renderer):
+    fixtures = {
+        "bytes_not_wrapped_as_jinja": "  \t{{ 3 + 9 }}{% if False %}é/e\u0301/雪🙂\r\n\t&<> <think> [MASK] <|USER|>  ",
+        "over_8192_no_truncation": " \tλ界🙂```x```\r\n" * 1450 + "  ",
+    }
+    passes = {}
+    for name, body in fixtures.items():
+        ids = ref.ids(body)
+        check(ids == renderer.render(-1, body), name)
+        passes[name] = {"tokens": len(ids), "ids_sha256": hash_ids(ids)}
+    check(passes["over_8192_no_truncation"]["tokens"] > 8192, "long synthetic fixture")
+
+    # Use actual Parquet -> DuckDB extraction. The tail structs are synthetic traps, never serialized out of the query.
+    raw = root / "negative_fixtures/synthetic_raw.parquet"
+    body = " \r\n¡opening {{2+2}}! \t"
+    pairs = [
+        [{"from": "human", "value": body}],
+        [{"from": "human", "value": body}, {"from": "gpt", "value": "SYNTHETIC PRIVATE HISTORY <|assistant|>"},
+         {"from": "human", "value": "SYNTHETIC PRIVATE FOLLOWUP [gMASK]"}],
+        [{"from": "gpt", "value": "SYNTHETIC WRONG FIRST ROLE"}, {"from": "human", "value": body}],
+    ]
+    typ = pa.list_(pa.struct([("from", pa.string()), ("value", pa.string())]))
+    pq.write_table(pa.table({"conversations": pa.array(pairs, type=typ)}), raw)
+    signature = sha256(json.dumps(pairs[0], ensure_ascii=False, separators=(",", ":")).encode()).digest()
+    with closing(duckdb.connect()) as db:
+        db.execute("CREATE TEMP TABLE selected(source_row BIGINT,source_shard INTEGER,row_in_shard BIGINT,opening_sha256 BLOB)")
+        db.executemany("INSERT INTO selected VALUES (?,0,?,?)", [(n, n, signature) for n in (0, 1)])
+        rows = list(render.raw_openings(db, raw, 0, 0))
+        expected = ref.ids(body)
+        check(len(rows) == 2 and all(rendered == body and tag == signature and renderer.render(row, rendered) == expected
+                                    for row, tag, rendered in rows), "history- and follow-up-tail invariance")
+        db.execute("DELETE FROM selected")
+        db.execute("INSERT INTO selected VALUES (2,0,2,?)", [signature])
+        with rejected("first message must be human text"):
+            list(render.raw_openings(db, raw, 0, 0))
+        db.execute("UPDATE selected SET source_row=1,row_in_shard=1,opening_sha256='bad'::BLOB")
+        with rejected("raw/structural opening_sha256 mismatch"):
+            list(render.raw_openings(db, raw, 0, 0))
+        db.execute("UPDATE selected SET source_row=0")
+        with rejected("shard/offset mismatch"):
+            list(render.raw_openings(db, raw, 0, 0))
+    passes["raw_parquet_controls"] = {"changing_tail_did_not_change_the_opening": True, "assistant_first_refused": True,
+                                      "wrong_structural_digest_refused": True, "wrong_shard_offset_refused": True}
+    return passes
+
+
+def tampered_assets(root):
+    fake = root / "negative_fixtures/tampered_model"
+    model = fake / "reference/glm-5.3-flash"
+    model.mkdir(parents=True)
+    shutil.copyfile(render.REPO / "UPSTREAMS.toml", fake / "UPSTREAMS.toml")
+    shutil.copyfile(render.REPO / "reference/SHA256SUMS", fake / "reference/SHA256SUMS")
+    real = render.REPO / "reference/glm-5.3-flash"
+    # The untouched assets are only read. Changes are separate files under this fixture.
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        (model / name).symlink_to(real / name)
+    passed = []
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        path = model / name
+        path.unlink()
+        path.write_bytes(b"NOT A PINNED ASSET\n")
+        with rejected("SHA-256 mismatch: " + name):
+            render.OpeningRenderer(fake)
+        path.unlink()
+        path.symlink_to(real / name)
+        passed.append(name)
+    (fake / "reference/SHA256SUMS").write_text("replaced manifest\n")
+    with rejected("SHA-256 mismatch: SHA256SUMS"):
+        render.OpeningRenderer(fake)
+    return passed + ["SHA256SUMS"]
+
+
+def verify(snapshot, root):
+    root.mkdir(mode=0o700)
+    ref = Reference()
+    renderer = render.OpeningRenderer()
+    schema, raw, current, facts = real_evidence(snapshot, root, ref)
+    result = {
+        "status": "passed", "scope": "CPU first opening only; offline equality. No engine was run or contacted.",
+        "repo_commit_inspected": "e352afe2f172c058b6acbe33062b578a09ecc814", "source_revision": render.SOURCE_REVISION,
+        "model_revision": render.MODEL_REVISION, "reference_tokenizer": {"implementation": type(ref.auto).__name__,
+            "transformers": version("transformers"), "local_files_only": True, "trust_remote_code": False},
+        "independent_paths": ["Production: full pinned Jinja in ImmutableSandboxedEnvironment, tokenize as a whole.",
+                              "Transformers AutoTokenizer.apply_chat_template with default pinned template, both text and IDs.",
+                              "Manual: encode wrapper/body/wrapper separately and concatenate; compare every ID.",
+                              "Physical Arrow row group lookup and independent structural JSON + little-endian hash."],
+        "actual_cli_output_schema_duckdb": schema, "real_source_fixtures": facts,
+        "native_pilot_anchor_and_old_pool": pilot_evidence(raw, current, ref),
+        "negative_cli": negative_cli(snapshot, root),
+        "historical_marker_controls": corpus_marker_controls(snapshot, renderer),
+        "synthetic_controls": synthetic_controls(root, ref, renderer),
+        "tampering_refused_before_render": tampered_assets(root),
+        "renderer_sha256": digest(HERE / "render_openings.py"), "verifier_sha256": digest(Path(__file__)),
+        "launcher_sha256": digest(HERE / "run_cpu.sh"), "wheels_inventory_sha256": digest(HERE / "offline_wheels.json"),
+        "verified_real_render_receipt_sha256": digest(root / "rendered/render_receipt.json"),
+    }
+    path = root / "verification_receipt.json"
+    path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({"status": "verified_offline", "real_rows": len(facts), "receipt": str(path), "sha256": digest(path)}))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("structural_version_dir", type=Path)
+    parser.add_argument("new_verification_dir", type=Path)
+    args = parser.parse_args()
+    verify(args.structural_version_dir.resolve(), args.new_verification_dir.resolve())

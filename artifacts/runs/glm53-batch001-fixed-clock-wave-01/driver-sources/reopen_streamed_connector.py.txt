@@ -1,0 +1,52 @@
+"""Independently check one connector against a saved completion, without retaining a second full wave."""
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
+from gpu.modal_workers.calibration_contract import Turn
+from gpu.modal_workers.calibration_journal import native_record,validate_reply
+from gpu.modal_workers.native_capture import read_native_sample
+import wave_paths as w
+
+
+def verify(file,local_root,remote_path,queue,inventory,uid):
+    parts=Path(remote_path).parts
+    w.check(len(parts)==6 and parts[:1]==("capture",) and parts[2]=="turns" and parts[-1]=="connector.safetensors","unexpected connector path")
+    _,shard,_,tid,attempt,_=parts;parent=local_root/"capture"/shard/"turns"/tid/attempt
+    row,=[Turn(**t) for t in queue["turns"] if t["family_id"]+":t"+str(t["user_ordinal"])==tid]
+    marker=w.read(parent/"accepted.json");intent=w.read(parent/"intent.json");ack=w.read(parent/"enqueued.json");final=w.read(parent/"final.json")
+    w.check(all(w.digest(parent/n)==marker[n] for n in ("intent.json","enqueued.json","final.json")) and row.split=="train" and
+            intent["capture_id"]==uid and marker["turn_id"]==tid and ack["intent_sha256"]==w.digest(parent/"intent.json") and
+            all(intent[k]==v for k,v in row.address().items()) and tid not in queue["excluded_review_turn_ids"] and
+            all(not b.startswith(row.family_id+":t") or int(b.split(":t")[-1])>row.user_ordinal for b in queue["excluded_review_turn_ids"]),"invalid native identity or acceptance")
+    w.check(final["finish_reason"]=="stop" and final["request_id"]==ack["external_id"] and final["prompt_token_ids"]==intent["prompt_token_ids"] and
+            file.stat().st_size==inventory[remote_path]==final["stored_bytes"] and w.digest(file)==final["file_sha256"]==marker["file_sha256"],"native final or provider bytes differ")
+    validate_reply(final,ack,{"prompt_token_ids":intent["prompt_token_ids"]})
+    record=native_record(local_root/"capture",parent,row,final);sample=read_native_sample(local_root/"capture",record,0)
+    w.check(sample.token_ids[-1]==record.terminal_label and sample.loss_mask==(0,)*record.prompt_len+(1,)*record.output_len,"current reply mask mismatch")
+    return {"native_record":asdict(record),"turn_id":tid,"source_row":row.source_row,"user_ordinal":row.user_ordinal,
+            "shard":shard,"capture_id":uid,"queue_sha256":w.digest(w.INPUTS/(shard+".json")),"provider_path":remote_path,
+            "marker_sha256":w.digest(parent/"accepted.json"),"parent_markers":intent["parent_markers"],"positions":record.output_len}
+
+def main():
+    root=Path(sys.argv[1]).resolve();snapshot=w.read(w.WAVE/"readback/inventory.json");uid=snapshot["wave_id"]
+    listing={r["path"]:r["bytes"] for r in snapshot["entries"] if r["kind"]=="FILE"}
+    cache={}
+    for line in sys.stdin:
+        remote=json.loads(line)
+        if isinstance(remote,dict):
+            from gpu.modal_workers.fixed_clock_wave import read_fixed_clock_shard
+            slot=remote["shard"]
+            w.check(slot in w.SLOTS,"wrong independent shard request")
+            path=w.INPUTS/(slot+".json")
+            report=read_fixed_clock_shard(str(path),w.digest(path),uid,str(root/"capture"),str(w.ASSETS.resolve(strict=True)))
+            receipt=w.WAVE/"readback"/"shard-reports"/(slot+".json")
+            w.publish(receipt,report)
+            print(w.canonical({"shard":slot,"report_sha256":w.digest(receipt)}).decode(),flush=True)
+            continue
+        file=root/remote;slot=Path(remote).parts[1]
+        if slot not in cache:cache[slot]=w.read(w.INPUTS/(slot+".json"))
+        result=verify(file,root,remote,cache[slot],listing,uid)
+        print(w.canonical(result).decode(),flush=True)
+
+if __name__=="__main__":main()

@@ -1,0 +1,101 @@
+"""Check the archived diagnostic and print its closeout, without a provider connection."""
+
+import hashlib
+import json
+from decimal import Decimal
+from pathlib import Path
+
+run_dir = Path(__file__).resolve().parents[1]
+source_hashes = {}
+
+
+def read_record(name):
+    data = (run_dir / name).read_bytes()
+    source_hashes[name] = hashlib.sha256(data).hexdigest()
+    return json.loads(data)
+
+
+def cpu_restart():
+    proof = read_record("cpu-proof/all.json")
+    first = read_record("cpu-proof/initial.json")
+    restart = read_record("cpu-proof/restart.json")
+    control = read_record("cpu-proof/control.json")
+    fingerprint = read_record("cpu-proof/fingerprint.json")
+    sealed = read_record("cpu-proof/immutable-readback.json")
+    evaluation = read_record("cpu-proof/evaluation-milestones.json")["results"]
+    fixture = read_record("cpu-proof/fixture-native-manifest.json")
+    targets = read_record("cpu-proof/fixture-teacher-readback.json")
+    record, = fixture["records"]
+    assert proof["capture_provenance"] == "synthetic-format-fixture"
+    assert proof["manifest_sha256"] == fixture["manifest_sha256"] == sealed["capture_manifest_semantic_sha256"]
+    assert first["trace"] + restart["trace"] == control["trace"] == proof["trace"]
+    positions = [row["anchor"] + j + 1 for row in proof["trace"] for j in row["valid_offsets"]]
+    assert positions == list(range(record["prompt_len"], record["prompt_len"] + record["output_len"]))
+    assert (first["tokens_seen"], restart["tokens_seen"], len(positions)) == (3, 11, 11)
+    assert all(control[key] == fingerprint[key] for key in ("student_and_frozen_tensors_sha256", "optimizer_sha256", "rng_sha256"))
+    assert restart["final_loss"] == control["final_loss"] == proof["final_loss"]
+    assert fingerprint["frozen_tensors"] == sealed["official_frozen_tensor_hashes"] and sealed["unchanged_in_both_immutable_milestones"]
+    assert len({proof[k] for k in ("initial_fc_sha256", "first_fc_sha256", "final_fc_sha256")}) == 3
+    assert len(targets["teacher_top1"]) == len(positions)
+    assert all(expected != recorded for expected, recorded in zip(targets["teacher_top1"], targets["fixture_token_ids"], strict=True))
+    for stage in (first, restart):
+        n = stage["tokens_seen"]
+        endpoint = sealed["milestones"][str(n)]
+        assert stage["next_cursor"] == {key: endpoint[key] for key in ("sample_index", "block_index", "block_offset")}
+        assert evaluation[str(n)]["exposures_really_loaded"] == n and evaluation[str(n)]["fc_sha256"] == endpoint["fc_sha256"]
+    return {"activation_source": proof["capture_provenance"], "trainable_parameters": proof["trainable_parameters"],
+            "stop": first["tokens_seen"], "resume_to": restart["tokens_seen"], "matched_updates": proof["updates"],
+            "teacher_differs_from_sample_at_positions": len(positions), "model_optimizer_rng_loss_and_positions_match": True}
+
+
+def live_attempt():
+    call = read_record("live-control/call.json")
+    closed = read_record("live-control/closed.json")
+    app = read_record("evidence/stopped-app.json")
+    worker = read_record("live-control/worker-result.json")
+    result = read_record("live-readback/result.json")
+    volume = read_record("live-readback/volume-get.json")
+    copy = read_record("live-readback/independent-copy.json")
+    runtime = read_record("live-readback/runtime.json")
+    bill = read_record("live-billing.json")
+    assert app["app_id"] == call["app"] == bill["app"] and app["state"] == "stopped" and int(app["tasks"]) == 0
+    assert closed["worker_returned"] and closed["call"] == volume["call"] == call["call"] == bill["call"]
+    assert volume["volume_id"] == result["volume_id"] == call["volume_id"] == bill["volume_id"]
+    assert worker.pop("result_sha256") == source_hashes["live-readback/result.json"] and worker == result
+    assert volume["result_status"] == result["status"] == "deadline_no_accepted_turn"
+    assert volume["committed_markers"] == result["turns"] == []
+    for name, meta in copy["objects"].items():
+        content = (run_dir / "live-readback" / name).read_bytes()
+        assert hashlib.sha256(content).hexdigest() == meta["sha256"] and len(content) == meta["bytes"]
+    names = {Path(item["name"]).name for item in bill["remote_file_listing"]}
+    assert len(names) == 5 and {name for name in names if name.endswith(".intent.json")} == {
+        read_record("preflight/stage.json")["family_id"] + "-t0.intent.json"}
+    assert all(name.endswith(".json") and not name.endswith(".committed.json") for name in names)
+    assert runtime["boundaries"] == [43, 44, 45] and runtime["tensor_parallel_size"] == 4
+    reserve = read_record("evidence/reserve-at-closeout.json")
+    assert reserve["calibration"]["family_count"] == 200 and reserve["calibration"]["live_attempts"] == 0
+    assert reserve["admitted_generation_families"] == reserve["committed_training_exposures"] == reserve["committed_fresh_training_tokens"] == 0
+    return {"app": call["app"], "status": result["status"], "setup_seconds": runtime["engine_setup_seconds"],
+            "worker_elapsed_seconds": result["elapsed_seconds"], "complete_replies": 0, "fresh_training_tokens": 0,
+            "partial_generated_token_count": None, "live_teacher_check": "not_run", "live_training_update": "not_run"}
+
+
+def published_spend():
+    before = read_record("live-preflight.json")
+    bill = read_record("live-billing.json")
+    ledger = read_record("evidence/ledger-at-closeout.json")
+    prior = sum(Decimal(row["cost"]) for row in before["published_rows"])
+    attempt = sum(Decimal(row["cost"]) for row in bill["provider_app_rows"] if row["object_id"] == bill["app"])
+    assert prior == Decimal(before["prior_billing"])
+    assert attempt == Decimal(str(bill["compute_and_egress_published_app_usd"]))
+    assert abs(prior + attempt - Decimal(str(ledger["spent_usd"]))) < Decimal(".00000001")
+    assert ledger["cap_usd"] == 28.39 and attempt <= Decimal("10.75") and not ledger["reservations"]
+    return {"prior_usd": str(prior), "attempt_usd": str(attempt), "cumulative_usd": str(prior + attempt),
+            "cap_usd": ledger["cap_usd"], "remaining_after_estimated_storage_usd": bill["ledger"]["remaining_usd"],
+            "active_reservations": 0}
+
+
+if __name__ == "__main__":
+    print(json.dumps({"cpu": cpu_restart(), "diagnostic": live_attempt(), "billing": published_spend(),
+                      "calibration": "blocked; no naturally stopped native record available for training",
+                      "evidence_file_sha256": source_hashes}, indent=2, sort_keys=True))

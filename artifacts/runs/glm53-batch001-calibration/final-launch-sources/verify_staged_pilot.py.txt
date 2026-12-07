@@ -1,0 +1,51 @@
+"""Exercise the exact staged collector and regenerate both the offline price and host-control receipts."""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import time
+
+import pilot_controller as p
+
+def check_current_image_code(staged,commit):
+    archive=subprocess.check_output(["git","archive",commit,"gpu","glm_flash_drafter","tests/test_calibration_capture.py"],cwd=p.REPO)
+    staged.mkdir(exist_ok=False)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as t:
+        for member in t.getmembers():
+            if not member.isfile() or not member.name.endswith(".py"):continue
+            name=Path(member.name);dest=staged/name;dest.parent.mkdir(parents=True,exist_ok=True)
+            data=t.extractfile(member).read()
+            dest.write_bytes(data)
+            if name.parts[0]!="tests":p.check((p.CODE/name).read_bytes()==data,"GPU source differs from reviewed commit: "+member.name)
+    return hashlib.sha256(archive).hexdigest()
+
+def run(label,argv,logdir):
+    logfile=logdir/(label+".log")
+    with logfile.open("xb") as f:
+        subprocess.run(argv,cwd=p.HERE,env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1","HF_HUB_OFFLINE":"1",
+                       "TRANSFORMERS_OFFLINE":"1"},stdout=f,stderr=subprocess.STDOUT,check=True)
+    return p.digest(logfile)
+
+def verify():
+    stage=p.read(p.RECORD/"staging.json");p.check(stage["limits"]==p.priced_pilot() and stage["code_sha256"]==p.code_identity(),"unverified staged inputs")
+    p.check(p.digest(p.QUEUES/"shard-00.json")==stage["queues"]["0"] and p.digest(p.QUEUES/"shard-01.json")==stage["queues"]["1"],"stale queues")
+    logs=p.RECORD/("staged-offline-"+stage["commit"][:12]);logs.mkdir(exist_ok=True)
+    run_id=str(time.time_ns());logs=logs/run_id;logs.mkdir()
+    source=logs/"source";source_hash=check_current_image_code(source,stage["commit"]);host=p.HERE
+    hashes={}
+    for name in ("check_pilot_controller","test_recovery_gate","readback_control","check_pilot_lifecycle"):
+        hashes[name]=run(name,[p.LIB,"-B",host/(name+".py")],logs)
+    hashes["paid_wrapper_fixture"]=run("paid_wrapper_fixture",[host/"cpu-env/bin/python","-B",host/"test_actual_remote_wrapper.py",source,logs/"interrupted-fixture"],logs)
+    output=json.loads((logs/"paid_wrapper_fixture.log").read_text().splitlines()[-1])
+    p.check(output["status"]=="interrupted" and output["accepted"]==1 and output["paid_calls"]==0,"on-CPU end-to-end wrapper failed")
+    receipt={"scope":"exact staged code, frozen queues, fake engines, real native-formatted tensors; no paid request","commit":stage["commit"],
+             "code_sha256":stage["code_sha256"],"native_recipe_sha256":stage["native_recipe_sha256"],"queues":stage["queues"],
+             "git_archive_sha256":source_hash,"log_dir":str(logs),"local_proof_sha256":hashes,"actual_remote_calls":0}
+    p.write_once(logs/"receipt.json",receipt)
+    print(json.dumps(receipt,indent=2,sort_keys=True))
+
+if __name__=="__main__":verify()

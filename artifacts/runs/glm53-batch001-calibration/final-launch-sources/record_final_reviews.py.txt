@@ -1,0 +1,41 @@
+"""Bind independently delivered verdicts and actual offline receipt bytes to the frozen paid package."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+from pilot_controller import CODE,HERE,RECORD,REPO,check,code_identity,digest,read,write_once
+
+def archive(source,dest):
+    if not dest.exists():shutil.copyfile(source,dest)
+    check(digest(dest)==digest(source),f"archived object changed: {source}")
+
+def assemble(collector_path,reviewer_sha):
+    stage=read(RECORD/"staging.json");host=HERE/"host-final-spend-verdict.md";dry=read(HERE/"final-staged-offline-proof.json")
+    check(stage["commit"]==dry["commit"] and stage["code_sha256"]==dry["code_sha256"]==code_identity(),"staged artifacts changed after offline wrapper test")
+    check(stage["native_recipe_sha256"]==dry["native_recipe_sha256"] and stage["queues"]==dry["queues"],"recipe or admissions changed")
+    check(digest(host)=="e1f9ae44ac143075e54f6fdba9f5d1b24ce4d5f1e1aa4da899605f5f0be652e0","unrecognized host verdict")
+    check(digest(collector_path)==reviewer_sha and stage["commit"][:7] in collector_path.read_text(),"independent collector verdict must identify final revision")
+    proofs=Path(dry["log_dir"]);logs=dry["local_proof_sha256"]
+    check(all(digest(proofs/(name+".log"))==expected for name,expected in logs.items()),"offline evidence changed")
+    gates=(HERE/"ca098ea-project-gates.log").read_text();bad=[l.split()[-1] for l in gates.splitlines() if l.startswith("FAIL  ")]
+    check(bad==["dead-code"] and sum(l.startswith("PASS  ") for l in gates.splitlines())==20,"unexpected project gate failure")
+    folder=RECORD/"final-review";folder.mkdir(exist_ok=True)
+    for s,n in [(host,"launcher.md.txt"),(collector_path,"collector.md.txt"),(HERE/"final-staged-offline-proof.json","wrapper.json"),(HERE/"ca098ea-project-gates.log","gates.log")]:
+        archive(s,folder/n)
+    sources=RECORD/"final-launch-sources";sources.mkdir(exist_ok=True)
+    for n in ("pilot_limits.py","pilot_remote.py","pilot_controller.py","pilot_prior_costs.py","pilot_reservation.py","pilot_receipts.py","pilot_recovery_gate.py",
+              "execute_funded_pilot.py","env_pilot.py","verify_staged_pilot.py","test_actual_remote_wrapper.py","test_recovery_gate.py","check_pilot_lifecycle.py",
+              "check_pilot_controller.py","readback_control.py","record_final_reviews.py","postflight_fixed_pilot.py","export_pilot_charges.py","check_first_connector.py"):
+        archive(HERE/n,sources/(n+".txt"))
+    receipt={"passed":True,"scope":"fixed 200; controlled interruption then at most 2 workers; full wave requires separate approval",
+             "commit":stage["commit"],"code_sha256":stage["code_sha256"],"native_recipe_sha256":stage["native_recipe_sha256"],
+             "host_verdict_sha256":digest(host),"collector_verdict_sha256":reviewer_sha,"staged_wrapper_sha256":digest(folder/"wrapper.json"),
+             "pre_resume_required":"reopen first connector on CPU, check every prompt/output ID, native mask and independent compact teacher probabilities before paired allocation",
+             "queues":stage["queues"],"full_wave_approved":False,"current_code_gates":{"pass":20,"existing_fail":"offline_eval.py:56,57"}}
+    write_once(RECORD/"independent-dry-review.json",receipt)
+    print("Bound candidate",stage["commit"],"to the reviewed, offline-tested code",stage["code_sha256"])
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser();parser.add_argument("collector_verdict",type=Path);parser.add_argument("--agreed-verdict-sha256",required=True)
+    a=parser.parse_args();assemble(a.collector_verdict,a.agreed_verdict_sha256)

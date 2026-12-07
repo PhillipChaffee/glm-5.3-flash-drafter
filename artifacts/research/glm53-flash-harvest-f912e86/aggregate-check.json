@@ -1,0 +1,232 @@
+{
+  "companion_provenance_schema": [
+    "id",
+    "temp",
+    "round",
+    "source",
+    "mode",
+    "turn",
+    "conv_id",
+    "has_system",
+    "tokens",
+    "finish",
+    "cap_hit",
+    "legacy_cap",
+    "truncated",
+    "think_tag_in_off",
+    "meta_json"
+  ],
+  "distinct_local_families_overlapping": {
+    "test": {
+      "any_user_in_context": 3,
+      "last_user": 3,
+      "opener_to_opener": 2
+    },
+    "train": {
+      "any_user_in_context": 24,
+      "last_user": 23,
+      "opener_to_opener": 20
+    },
+    "val": {
+      "any_user_in_context": 3,
+      "last_user": 2,
+      "opener_to_opener": 3
+    }
+  },
+  "distinct_overlapping_texts_by_split": {
+    "test": 5,
+    "train": 32,
+    "val": 5
+  },
+  "external_files_lfs": {
+    "data/glm53_harvest.parquet": "94b88d5aadbb35d7a3e88a4806093214d09d5dd5196670770e316db03e863578",
+    "data/glm53_harvest_r2.parquet": "bab41a33a8353c243768e6dc651567ffdc6d4830464c0c108a08b9f8bf63e1d6",
+    "data/glm53_harvest_r3.parquet": "76957e39c5b31fe1133582d22ec51824d71aa1b7ec4841ff92742613d8644049",
+    "data/glm53_harvest_r4.parquet": "575544f2aad44166b80aec1b95f0b953316e9cf61cb4bbe6376707e2ac946510",
+    "data/provenance_r34.parquet": "ef53d17e942f1e8cdaceca6093906b312108f30073a622069a8db6191d46d457"
+  },
+  "external_row_matches_by_round": {
+    "1": {
+      "test": 0,
+      "train": 0,
+      "val": 0
+    },
+    "2": {
+      "test": 0,
+      "train": 17,
+      "val": 0
+    },
+    "3": {
+      "test": 14,
+      "train": 34,
+      "val": 6
+    },
+    "4": {
+      "test": 0,
+      "train": 0,
+      "val": 0
+    }
+  },
+  "harvest_schema": [
+    "id",
+    "register",
+    "lang",
+    "thinking",
+    "turns",
+    "temp",
+    "prompt",
+    "response",
+    "tokens",
+    "messages_json"
+  ],
+  "local_all_splits_user_hashes_sha256": "ffca2b540bed96add685092b88c9afada8b550872bda2d32946686f4a0bfb4cb",
+  "overlap_method": "literal SHA-256 of the UTF-8 final user prompt and every original role=user text in messages_json; compare to precomputed reviewed user-text digests from all 6,000 local split families; opener-to-opener restricted on both sides",
+  "per_register": {
+    "agentic": 5640,
+    "agentic_coding": 810,
+    "agentic_tooling": 565,
+    "chat": 10141,
+    "code": 17985,
+    "code_edit": 476,
+    "deep_reasoning": 96,
+    "long_context": 543,
+    "multiturn": 4846,
+    "music": 4400,
+    "operator": 79,
+    "prose": 15923,
+    "reasoning": 10632,
+    "structured": 12161,
+    "zh": 1709
+  },
+  "r34_finish_counts": [
+    [
+      3,
+      "length",
+      true,
+      424
+    ],
+    [
+      3,
+      "stop",
+      false,
+      7902
+    ],
+    [
+      3,
+      null,
+      false,
+      7004
+    ],
+    [
+      3,
+      null,
+      true,
+      7
+    ],
+    [
+      4,
+      "length",
+      true,
+      536
+    ],
+    [
+      4,
+      "stop",
+      false,
+      4663
+    ],
+    [
+      4,
+      "stop",
+      true,
+      1
+    ]
+  ],
+  "r34_join_rows": 20537,
+  "r4_swe_bench_unique_instances": 417,
+  "r4_thinking_natural_stop_not_truncated_and_reported_output_le_32768": {
+    "agentic_coding": {
+      "reported_output_tokens": 776346,
+      "rows": 78,
+      "unique_ids": 58
+    },
+    "agentic_tooling": {
+      "reported_output_tokens": 1816249,
+      "rows": 316,
+      "unique_ids": 159
+    },
+    "code_edit": {
+      "reported_output_tokens": 1639161,
+      "rows": 102,
+      "unique_ids": 59
+    },
+    "deep_reasoning": {
+      "reported_output_tokens": 230900,
+      "rows": 93,
+      "unique_ids": 47
+    },
+    "long_context": {
+      "reported_output_tokens": 2356462,
+      "rows": 173,
+      "unique_ids": 93
+    },
+    "multiturn": {
+      "reported_output_tokens": 3233795,
+      "rows": 916,
+      "unique_ids": 473
+    }
+  },
+  "reported_token_counts_summed": 246034910,
+  "revision": "f912e86060f4b928ef2421d1398f3ea33c79c701",
+  "rounds": {
+    "1": {
+      "at_1600": 27589,
+      "different_temp_1": 46611,
+      "multiple_turns": 0,
+      "over_32k": 0,
+      "rows": 46611,
+      "thinking_rows": 0,
+      "tokens": 60945988
+    },
+    "2": {
+      "at_1600": 259,
+      "different_temp_1": 18858,
+      "multiple_turns": 90,
+      "over_32k": 0,
+      "rows": 18858,
+      "thinking_rows": 9465,
+      "tokens": 56434338
+    },
+    "3": {
+      "at_1600": 6,
+      "different_temp_1": 15337,
+      "multiple_turns": 2046,
+      "over_32k": 594,
+      "rows": 15337,
+      "thinking_rows": 10366,
+      "tokens": 84280618
+    },
+    "4": {
+      "at_1600": 0,
+      "different_temp_1": 5200,
+      "multiple_turns": 2318,
+      "over_32k": 551,
+      "rows": 5200,
+      "thinking_rows": 2185,
+      "tokens": 44373966
+    }
+  },
+  "rows": 86006,
+  "source_families_by_split": {
+    "test": 600,
+    "train": 4800,
+    "val": 600
+  },
+  "source_reviewed_user_turns": 7367,
+  "thinking_rows": 22016,
+  "unique_final_user_texts": 40992,
+  "unique_first_user_texts": 38643,
+  "unique_row_ids": 41565,
+  "unique_row_temperature_keys": 86006,
+  "unique_user_texts_including_context": 42252
+}

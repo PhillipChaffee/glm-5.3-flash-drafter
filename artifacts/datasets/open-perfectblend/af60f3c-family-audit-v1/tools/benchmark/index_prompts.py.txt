@@ -1,0 +1,160 @@
+"""Token views of actual benchmark inputs and exact document frequencies for their trigrams."""
+
+import gzip
+import json
+import os
+import re
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass
+
+from io_util import HERE, batches, db, dump, require, sha_file
+
+
+# Case is folded only for candidate generation, never proof of a verbatim hit.
+# Include every non-whitespace character; keep multi-character operators and identifiers intact.
+TOKEN = re.compile(r"\w+|>>>=|<<=|>>=|\*\*=|//=|===|!==|<=>|\.\.\.|>>>|<<|>>|<=|>=|==|!=|:=|\+\+|--|\+=|-=|\*=|/=|%=|&=|\|=|\^=|&&|\|\||\*\*|//|->|=>|::|[^\w\s]")
+STOP = set("""
+a an the am and or but for of to as in at on by from with into onto off out about over up down
+after before between during through is be being was were been are has have had having do does did
+which that this these those it its what when where how why who whose whom will would could should
+can may might you your yours i my we our us they them their he she his her me not also some any
+one each all other following given please answer question questions explain provide write make
+list input output outputs inputs result results example examples return returns function functions
+parameter parameters required properties type description string integer default array object enum
+true false none null user query available code information step steps text task data use using
+first next then than such only so if else both here there now need want help like let's method
+""".split())
+
+
+def tokens(text):
+    return tuple(TOKEN.findall(unicodedata.normalize("NFC", text).lower()))
+
+
+def trigrams(t):
+    return zip(t, t[1:], t[2:])
+
+
+def informative(t):
+    return len(t) >= 3 and t not in STOP and any(c.isalpha() for c in t)
+
+
+@dataclass
+class Prompt:
+    bid: str
+    text: str
+    files: frozenset
+    categories: frozenset
+
+
+@dataclass
+class View:
+    prompt: int
+    kind: str
+    t: tuple
+    terms: frozenset
+    grams: frozenset
+    near_enabled: bool
+
+
+def components(prompt):
+    """Partial views are never additional registry records or grounds for confirmed exclusion."""
+    raw = prompt.text
+    if "rag" in prompt.files:
+        yield "rag_question", raw.rsplit("\n", 1)[-1]
+    if "tool_call" in prompt.files and "[USER QUERY]" in raw:
+        schema, _, query = raw.partition("[USER QUERY]")
+        if schema.strip():
+            yield "tool_schema_context", schema
+        yield "tool_user_query", query
+        if any(c.startswith("multi_turn_") for c in prompt.categories):
+            for i, line in enumerate(query.strip().splitlines(), 1):
+                yield f"tool_user_line:{i}", line
+    if "translation" in prompt.files:
+        _, sep, passage = raw.partition(":")
+        if sep:
+            yield "translation_source", passage
+    if "summarization" in prompt.files and raw.startswith("Summarize:"):
+        yield "summarization_article", raw.removeprefix("Summarize:")
+    if "HumanEval" in prompt.files:
+        delimiters = re.split('"""|\'\'\'', raw, maxsplit=2)
+        if len(delimiters) >= 2:
+            yield "code_description", delimiters[1].partition(">>>")[0]
+
+
+def load_prompts():
+    path = HERE / "benchmark_registry.parquet"
+    registry = json.loads((HERE / "registry_coverage.json").read_text())
+    require(sha_file(path) == registry["benchmark_registry_sha256"], "registry bytes changed")
+    conn = db()
+    rows = conn.execute("SELECT benchmark_id,prompt_text,dataset_names,source_locations FROM read_parquet(?) ORDER BY benchmark_id", [str(path)]).fetchall()
+    conn.close()
+    return [Prompt(bid, text, frozenset(names), frozenset(a["category"] for a in json.loads(aliases))) for bid, text, names, aliases in rows]
+
+
+def make_views(prompts):
+    views = []
+    for i, p in enumerate(prompts):
+        seen = set()
+        for kind, text in [("full", p.text), *components(p)]:
+            t = tokens(text)
+            # Short generic components ("hi there", "Version", etc.) are still in
+            # the full prompt, but not a standalone contamination signal.
+            terms = frozenset(x for x in set(t) if informative(x))
+            if t in seen or (kind != "full" and (len(t) < 6 or len(terms) < 2)):
+                continue
+            seen.add(t)
+            # Tool schemas and queries have separate near thresholds. All full inputs,
+            # including marker-only format tests, always get a verified whole-copy seed.
+            do_near = kind != "full" or "tool_call" not in p.files
+            views.append(View(i, kind, t, terms, frozenset(trigrams(t)), do_near))
+    return views
+
+
+def benchmark_df(views):
+    # Count canonical benchmark IDs, not repeated JSONL lines or derived views.
+    by_prompt = {}
+    for v in views:
+        by_prompt.setdefault(v.prompt, set()).update(v.grams)
+    freq = Counter()
+    for grams in by_prompt.values():
+        freq.update(grams)
+    return freq
+
+
+def calibrate():
+    catalog = HERE / "catalog_texts.parquet"
+    coverage = json.loads((HERE / "catalog_coverage.json").read_text())
+    require(sha_file(catalog) == coverage["file_sha256"], "staged catalog changed")
+    prompts = load_prompts()
+    views = make_views(prompts)
+    bf = benchmark_df(views)
+    ids = {g: i for i, g in enumerate(sorted(bf))}
+    df = [0] * len(ids)
+    docs = 0
+    conn = db()
+    for (body,) in batches(conn.execute("SELECT body FROM read_parquet(?)", [str(catalog)]), 512):
+        t = tokens(body)
+        present = {j for g in trigrams(t) if (j := ids.get(g)) is not None}
+        for j in present:
+            df[j] += 1
+        docs += 1
+    conn.close()
+    require(docs == coverage["unique_exact_user_texts"], "incomplete document-frequency pass")
+    target = HERE / "shingle_frequencies.json.gz"
+    tmp = HERE / ".shingle_frequencies.tmp"
+    payload = {"catalog_text_sha256": coverage["file_sha256"], "registry_sha256": sha_file(HERE / "benchmark_registry.parquet"),
+               "distinct_catalog_documents": docs, "columns": ["a", "b", "c", "benchmark_document_frequency", "catalog_distinct_text_frequency"],
+               "trigrams": [[*g, bf[g], df[idx]] for g, idx in ids.items()]}
+    with tmp.open("wb") as handle, gzip.GzipFile(filename="", fileobj=handle, mode="wb", mtime=0) as gz:
+        gz.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
+    os.replace(tmp, target)
+    dump(HERE / "shingle_coverage.json", {"distinct_catalog_texts": docs, "distinct_registry_prompts": len(prompts),
+         "view_types": Counter(v.kind.split(":")[0] for v in views), "benchmark_trigrams": len(ids),
+         "benchmark_trigrams_present_in_catalog": sum(x > 0 for x in df), "sha256": sha_file(target),
+         "benchmark_registry_sha256": payload["registry_sha256"], "catalog_texts_sha256": coverage["file_sha256"]})
+    print("Calibrated", len(ids), "benchmark trigrams on", docs, "distinct texts.", flush=True)
+
+
+if __name__ == "__main__":
+    calibrate()

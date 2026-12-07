@@ -1,0 +1,74 @@
+"""Cross-check the proposal from provider line items, Parquet queues, and the combined trainer manifest."""
+from collections import Counter
+from fractions import Fraction as F
+from hashlib import sha256
+import json
+from math import ceil
+from pathlib import Path
+import sys
+import duckdb
+
+read=lambda path:json.loads(path.read_bytes())
+sha=lambda path:sha256(path.read_bytes()).hexdigest()
+as_cents=lambda n:(n*100+F(1,2)).__floor__()
+
+
+def verify(repo,proposal):
+    estimate=read(proposal/"estimate.json");runs=repo/"artifacts/runs";tail=runs/"glm53-batch001-calibration-tail"
+    old=runs/"glm53-batch001-calibration-v2";v1=runs/"glm53-batch001-calibration";batch=repo/"artifacts/datasets/open-perfectblend/batch-001"
+    post=tail/"postflight-20261205T011957380229Z";report=read(post/"readback/report.json")
+    native=read(post/"readback/combined-capture/native-capture.json")
+    assert report["qualification"]=="partial" and native["manifest_sha256"]==report["combined_native"]["manifest_sha256"]
+    entries=read(post/"readback/attempts.json");attempted={x["turn_id"].split(":t")[0] for x in entries if x["original"]["acknowledged_attempts"]
+               or any("external_id" in a for a in x["continuation"].get("attempts",[]))}
+    source={x["turn_id"]:x for x in entries};by=Counter();mix=Counter()
+    for rec in native["records"]:
+        row=source[rec["record_id"]];assert rec["family"] in attempted and row["split"]==rec["split"]=="train" and rec["domain"]==row["domain"]
+        by[rec["family"]]+=rec["output_len"]
+        mix[rec["domain"]]+=1
+    oldbill=read(v1/"pilot-billing-settled.json");v2bill=read(old/"pilot-billing-latest.json")
+    apps={*oldbill["app_ids"],*v2bill["app_ids"],read(tail/"control/app.json")["app_id"],read(old/"read-only-target-probe/billing.json")["app"]}
+    vols={oldbill["volume_id"],v2bill["volume_id"],read(tail/"control/volume.json")["id"]}
+    st=read(tail/read(post/"closeout.json")["billing_export"]["path"])
+    raw=[r for r in st["billing_rows"] if r["object_id"] in apps|vols];assert apps<={x["object_id"] for x in raw}
+    charges=sum(F(str(r["cost"])) for r in raw if r["resource"] in {"CPU","Memory","H200"})
+    assert charges==F(estimate["measured"]["whole_pilot_compute_usd"]) and sum(F(str(r["cost"])) for r in raw)==F(estimate["measured"]["whole_pilot_posted_usd"])
+    assert sum(by.values())==513103 and mix==estimate["measured"]["by_retained_reply_count"] and len(attempted)==200
+    bytes_saved=sum(x["bytes"] for base in (old,tail) for x in read(base/"volume-readback.json")["objects"].values())
+    measured=read(post/"measurements.json")
+    peak=sum(x["sum_of_individual_volume_high_water_bytes_including_shared"] for x in measured["storage"]["volumes"].values())
+    assert bytes_saved==estimate["measured"]["logical_download_bytes"] and peak==estimate["measured"]["sampled_peak_bytes"]
+    all_new=set();priced=0;remaining=0;long_context=0;cpu_seconds=0;volume_cap=0
+    with duckdb.connect(config={"threads":1,"autoinstall_known_extensions":False,"autoload_known_extensions":False}) as db:
+        db.from_parquet(str(batch/"queues/train/shard-??/families.parquet")).create_view("families")
+        db.from_parquet(str(batch/"queues/admission/training_order.parquet")).create_view("admission")
+        known={r[0] for r in db.execute("SELECT family_id FROM admission WHERE calibration").fetchall()};assert known==attempted
+        for i in range(10):
+            shard=f"shard-{i:02d}";qpath=proposal/"pricing-queues"/(shard+".json");queue=read(qpath);line=estimate["shards"][shard]
+            assert sha(qpath)==line["price_index_sha256"] and queue["dispatch_authorized"] is False
+            records=db.execute("""SELECT a.family_id,a.calibration,f.requires_long_context_qualification FROM admission a
+                 JOIN families f ON a.family_id=f.family_id AND a.source_row=f.source_row AND a.logical_shard=f.logical_shard
+                 WHERE f.logical_shard=? AND f.split='train' AND f.dispatch_authorized=false ORDER BY a.shard_admission_order""",[i]).fetchall()
+            exclude=[r[0] for r in records if r[1]];keep=[r[0] for r in records if not r[1]];long_context+=sum(1 for r in records if not r[1] and r[2])
+            assert exclude==queue["already_attempted_family_ids"] and keep==queue["remaining_family_ids_in_admission_order"] and not set(keep)&(known|all_new)
+            all_new.update(keep);taken=sum(by[f] for f in exclude);delta=1_000_000-taken
+            assert delta==line["positions_needed"]==queue["remaining_target"] and len(records)==480
+            families=ceil(F(delta*len(attempted),sum(by.values())));assert families==line["families_at_pilot_mean"]<=len(keep)
+            priced+=families;remaining+=delta;cpu_seconds+=line["maximum_function_seconds"]+155
+            volume_cap+=line["budgeted_volume_bytes_including_in_progress_writes"]
+    fraction=F(priced,len(attempted));usd=charges*fraction;gib=bytes_saved*fraction/(2**30)
+    expected=usd+gib*F(13,100);ceiling=ceil((usd+F(peak)*fraction/(2**30)*F(9,100)+gib*F(5*4,100))*F(3,2))
+    rate=4*F(1386,1000000)+8*F(131,10000000)+96*F(222,100000000)
+    enforced=cpu_seconds*rate+F(volume_cap,2**30)*F(29,100)
+    assert len(all_new)==4600 and remaining==9486897 and as_cents(expected)==F(estimate["expected"]["total_incremental_usd"])*100
+    assert enforced<=ceiling==estimate["proposed_hard_limits"]["additional_usd_to_approve"] and estimate["dispatch_authorized"] is False
+    ledger=read(runs/"glm53-arm-a-combined-capture/budget.json");assert F(str(ledger["cap_usd"]))==F("148.59")
+    assert all(x["timeout_seconds"]==0 for x in ledger["reservations"].values()) and not read(batch/"run-state.json")["next_tranche_authorized"]
+    return {"status":"verified_price_only","estimate_sha256":sha(proposal/"estimate.json"),"strict_audit":report["qualification"],
+            "already_attempted_families_excluded":len(attempted),"credited_positions":sum(by.values()),"remaining_positions":remaining,
+            "distinct_remaining_train_families":len(all_new),"estimated_families":priced,"remaining_openings_over_current_context_allowance":long_context,
+            "provider_line_item_compute_usd":str(float(charges)),"expected_additional_cents":as_cents(expected),"proposed_new_usd_cap":ceiling,
+            "cumulative_experiment_cap_still_usd":str(ledger["cap_usd"]),"active_compute_reservations":0,"new_cloud_calls":0,"dispatch_authorized":False}
+
+
+if __name__=="__main__":print(json.dumps(verify(Path(sys.argv[1]),Path(sys.argv[2])),sort_keys=True,indent=2))

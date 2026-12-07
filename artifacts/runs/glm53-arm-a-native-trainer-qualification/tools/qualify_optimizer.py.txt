@@ -1,0 +1,139 @@
+"""Exercise the production Arm A trainer on CPU. Keep fixture proof separate from evidence of native inference."""
+import argparse
+from dataclasses import replace
+from functools import wraps
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import torch
+
+from glm_flash_drafter import trainer
+from glm_flash_drafter.drafter import build_glm_dspark_drafter
+from glm_flash_drafter.features import CANONICAL_ARMS
+from gpu.modal_workers import stage3_train as worker
+from gpu.modal_workers.stage3_specs import serialize_feature_set
+
+ARM=CANONICAL_ARMS["A"]
+
+def tensor_digest(t):
+    raw=t.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    return sha256(memoryview(raw.numpy())).hexdigest()
+
+def hash_state(value):
+    if isinstance(value,torch.Tensor):return {"dtype":str(value.dtype),"shape":list(value.shape),"tensor_sha256":tensor_digest(value)}
+    if isinstance(value,dict):return {str(k):hash_state(v) for k,v in value.items()}
+    if isinstance(value,(tuple,list)):return [hash_state(v) for v in value]
+    return value
+
+def digest_tree(value):
+    return sha256(json.dumps(hash_state(value),sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+
+def fingerprints(model_state,optimizer_state,rng):
+    return {"student_and_frozen_tensors_sha256":digest_tree(model_state),"optimizer_sha256":digest_tree(optimizer_state),
+            "rng_sha256":tensor_digest(rng),"fc_sha256":tensor_digest(model_state['fc.weight']),
+            "frozen_tensors":{n:tensor_digest(model_state[n]) for n in ('lm_head.weight','teacher_norm.weight','embed_tokens.weight')}}
+
+def trace_loss(trace):
+    original=worker._compute_block_loss_tensor
+    prior=worker._objective_sha256()
+    @wraps(original)
+    def compute(rt,ctx,teacher,block):
+        loss,value,count=original(rt,ctx,teacher,block)
+        trace.append({"anchor":block.anchor_pos,"previous":list(block.prev_token_ids),
+                      "valid_offsets":[j for j,x in enumerate(block.valid_mask) if x],"loss_sum":value,"valid_count":count,
+                      "feature_rows":ctx.shape[1],"teacher_rows":teacher.shape[1]})
+        return loss,value,count
+    worker._compute_block_loss_tensor=compute
+    assert worker._objective_sha256()==prior,"Instrumentation changed the training recipe"
+
+def actual_worker(a,endpoint):
+    trace=[];trace_loss(trace)
+    result=worker._execute_stage3_train_arm(arm_name='A',serialized_slots=serialize_feature_set(ARM),
+        cache_dir=str(a.capture),model_path=str(a.model),checkpoints_root=str(a.out/'restart'),
+        batch_size=2,grad_accum_steps=1,total_tokens=endpoint,verify_resume=False,
+        checkpoint_every_steps=1000,run_id=f'local-only-{endpoint}')
+    # A local call did not incur the GPU amount that Stage 3's generic cost estimator would quote.
+    keep={k:result[k] for k in ('arm_name','step','tokens_seen','final_loss','teacher_norm_frozen','checkpoint_dir','milestone_dir','next_cursor','status')}
+    keep['trace']=trace
+    return keep
+
+def direct_control(a):
+    """Run both updates with one live optimizer, without serializing in between."""
+    start=trainer.TrainingRunConfig('A',ARM,batch_size=2,total_tokens=a.first,checkpoint_every_steps=1000)
+    torch.manual_seed(start.seed)
+    frozen=worker._load_drafter_frozen_tensors(str(a.model),device='cpu')
+    model=build_glm_dspark_drafter(start.to_drafter_config(),frozen).to(device='cpu',dtype=torch.bfloat16)
+    rt=worker._WorkerRuntime(torch,model,'cpu');worker._apply_matched_shared_init(rt,ARM,start.seed)
+    opts=torch.optim.AdamW([v for v in model.parameters() if v.requires_grad],lr=start.learning_rate,weight_decay=start.weight_decay)
+    initial=tensor_digest(model.fc.weight)
+    reader,rt=worker._open_training_data(a.capture,ARM,rt)
+    rt=replace(rt,training_stream_sha256=worker._native_training_stream_sha256(reader,'train'))
+    state=worker._TrainLoopState(0,0,0);trace=[];trace_loss(trace)
+    try:
+        for cap in (a.first,a.second):
+            cfg=replace(start,total_tokens=cap)
+            worker._run_training_samples(rt,opts,worker._stream_split_samples(reader,'train',start_index=state.cursor_idx),
+                cfg,a.out/'unused',state)
+            assert state.tokens_seen==cap
+            if cap==a.first:
+                intermediate=tensor_digest(model.fc.weight)
+                assert intermediate!=initial, "first update did not change context projection"
+        fp=fingerprints(model.state_dict(),opts.state_dict(),torch.get_rng_state())
+        assert fp['fc_sha256']!=intermediate, "second update did not change context projection"
+    finally:reader.close()
+    return {'step':state.step,'tokens_seen':state.tokens_seen,'final_loss':state.final_loss,'trace':trace,'initial_fc':initial,
+            'first_fc':intermediate,**fp}
+
+def inspect_restart(a):
+    p=a.out/'restart/A/checkpoint.pt'
+    data=torch.load(p,weights_only=True,map_location='cpu',mmap=True)
+    return {'tokens_seen':data['tokens_seen'],'step':data['step'],
+            **fingerprints(data['model_state_dict'],data['optimizer_state_dict'],data['rng_state'])}
+
+def run(a):
+    a.out.mkdir(parents=True,exist_ok=True);started=time.monotonic()
+    torch.set_num_threads(a.threads);torch.set_num_interop_threads(1);torch.use_deterministic_algorithms(True)
+    if a.mode=='all':
+        records={}
+        for step in ('initial','restart','fingerprint','control'):
+            args=[sys.executable,str(Path(__file__).resolve()),str(a.capture),str(a.model),str(a.out),
+                  '--mode',step,'--first',str(a.first),'--second',str(a.second),'--threads',str(a.threads),'--source',a.source]
+            subprocess.run(args,check=True)
+            records[step]=json.loads((a.out/(step+'.json')).read_text())
+        start,continued,got,control=(records[k] for k in ('initial','restart','fingerprint','control'))
+        assert start['tokens_seen']==a.first<continued['tokens_seen']==control['tokens_seen']==got['tokens_seen']==a.second
+        assert got['step']==continued['step']==control['step']
+        assert start['trace']+continued['trace']==control['trace']
+        assert len({(r['anchor']+j+1) for r in control['trace'] for j in r['valid_offsets']})==a.second
+        assert sum(r['valid_count'] for r in control['trace'])==a.second
+        assert all(got[k]==control[k] for k in ('student_and_frozen_tensors_sha256','optimizer_sha256','rng_sha256','frozen_tensors','fc_sha256'))
+        assert continued['final_loss']==control['final_loss']
+        res={'status':'verified_exact_numerical_restart','capture_provenance':a.source,'target_frozen_tensors':'real pinned target tensors',
+          'total_stop':a.first,'after_explicit_resume':a.second,
+          'updates':got['step'],'comparison':'Uninterrupted in-memory control with the same forced optimizer boundary; restarted stages use separate processes.',
+          'restored_model_matches_bitwise':True,'restored_optimizer_matches_bitwise':True,'rng_matches':True,'loss_and_position_trace_matches':True,
+          'trace':control['trace'],'final_loss':continued['final_loss'],'final_model_sha256':got['student_and_frozen_tensors_sha256'],
+          'initial_fc_sha256':control['initial_fc'],'first_fc_sha256':control['first_fc'],'final_fc_sha256':control['fc_sha256'],
+          'manifest_file_sha256':sha256((a.capture/'native-capture.json').read_bytes()).hexdigest(),
+          'manifest_sha256':json.loads((a.capture/'native-capture.json').read_text())['manifest_sha256'],
+          'torch':torch.__version__,'gpu_jobs':0}
+        from glm_flash_drafter.drafter import count_drafter_parameters,GlmDrafterConfig
+        res['trainable_parameters']=count_drafter_parameters(GlmDrafterConfig(feature_set=ARM)).trainable
+    elif a.mode in ('initial','restart'):
+        res=actual_worker(a,a.first if a.mode=='initial' else a.second)
+    elif a.mode=='control':res=direct_control(a)
+    else:res=inspect_restart(a)
+    assert a.mode!='initial' or res['tokens_seen']==a.first
+    res['elapsed_seconds']=time.monotonic()-started
+    (a.out/(a.mode+'.json')).write_text(json.dumps(res,indent=2,sort_keys=True,allow_nan=False)+'\n')
+    print(a.mode,'passed',res.get('tokens_seen',res.get('after_explicit_resume')),f'{res["elapsed_seconds"]:.1f}s',flush=True)
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('capture',type=Path);p.add_argument('model',type=Path);p.add_argument('out',type=Path)
+    p.add_argument('--mode',choices=('all','initial','restart','fingerprint','control'),default='all')
+    p.add_argument('--first',type=int,default=3);p.add_argument('--second',type=int,default=11);p.add_argument('--threads',type=int,default=6)
+    p.add_argument('--source',choices=('synthetic-format-fixture','live-native-vllm'),required=True);run(p.parse_args())

@@ -1,0 +1,44 @@
+"""Test the launcher readback with two shard writers' completed files; refuse incomplete transfers and paths."""
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+import sys
+import hashlib
+import json
+import pilot_controller as p
+
+def one(root,bad):
+    ctl=root/"control";ctl.mkdir();a=ctl/"interrupt";a.mkdir()
+    ident=b'{"capture_id":"mock"}\n'
+    p.write_once(ctl/"volume.json",{"id":"test","capture_id":"mock","identity_sha256":hashlib.sha256(ident).hexdigest()})
+    p.write_once(a/"closed.json",{"app":"test","calls_returned":["shard0-prove-recovery"]})
+    p.write_once(root/"pilot-authorization.json",{"queues":{"0":"a","1":"b"}})
+    if bad!="early":p.write_once(ctl/"terminal-decision.json",{"kind":"deliberately_stopped_partial","ten_worker_calls":0})
+    content={"capture/shard-00/a.json":b'{"opening":true}',"capture/shard-01/z.safetensors":bytes(range(100)),
+             "leases/shard0-prove-recovery/started.json":b"{}","capture/calibration-run.json":ident}
+    class Vol:
+        object_id="test"
+        def listdir(self,path,recursive):return [NS(type=NS(name="FILE"),path=("../skip" if n.endswith("a.json") and bad=="path" else n),size=len(payload)) for n,payload in content.items()]
+        def read_file(self,k):
+            b=content[k]
+            yield b[:-1] if bad=="short" else b
+    with patch.object(p,"CTL",ctl),patch.object(p,"RECORD",root),patch.object(p,"open_volumes",lambda *args:(Vol(),None)),patch.dict(sys.modules,{"modal":NS()}),patch.object(p,"authorized",return_value={"queues":{"0":"a","1":"b"}}),patch.object(p,"provider_stopped",return_value={"app":"stopped"}),patch.object(p,"version",return_value="1.5.3"):
+        if bad:
+            try:p.download()
+            except FileNotFoundError as e:assert bad=="early" and "terminal-decision" in str(e)
+            except ValueError as e:assert ("partial download" if bad=="short" else "unexpected remote path") in str(e),str(e)
+            else:raise AssertionError("invalid download accepted")
+            assert not (root/"volume-readback.json").exists()
+            if bad=="early": assert not (ctl/"readback.intent.json").exists()
+        else:
+            p.download()
+            v=p.read(root/"volume-readback.json");assert v["bytes"]==sum(map(len,content.values())) and len(v["objects"])==4
+            assert all(p.digest(root/"download"/k)==v["objects"][k]["sha256"]==hashlib.sha256(b).hexdigest() for k,b in content.items())
+            try:p.download()
+            except FileExistsError:pass
+            else:raise AssertionError("duplicate get accepted")
+
+for case in ("","short","path","early"):
+    with tempfile.TemporaryDirectory(dir=p.HERE) as d:one(Path(d),case)
+print(json.dumps({"offline":True,"hash_and_count_checked":True,"short_read_rejected":True,"noncanonical_path_rejected":True,"actual_remote_calls":0}))

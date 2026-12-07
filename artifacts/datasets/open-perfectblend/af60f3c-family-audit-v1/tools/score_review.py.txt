@@ -1,0 +1,111 @@
+"""Validate independent semantic reviews, preserve disagreements and summarize the source-balanced audit."""
+import argparse
+import csv
+import json
+from collections import Counter, defaultdict
+from hashlib import file_digest
+from pathlib import Path
+
+import duckdb
+
+FIELDS=("domain","instruction","answer","context","disposition")
+LEVELS=(("code","math","stem","chat","unknown"),("en","non_en","unknown"),
+        ("en","neutral","non_en","unknown"),("present","missing","external","unknown"),
+        ("eligible","exclude","review"))
+def read_tsv(path):
+    content=list(csv.DictReader(path.open(),delimiter="\t"))
+    assert content and set(content[0])==set(("id",*FIELDS,"reason")),path
+    by_id={}
+    for row in content:
+        assert None not in row and row['id'] not in by_id and row['reason'].strip(),(path,row['id'])
+        assert all(row[k] in v for k,v in zip(FIELDS,LEVELS)),(path,row['id'])
+        if row['disposition']=='eligible':
+            assert row['instruction']=='en' and row['answer'] in ('en','neutral') and row['context']=='present' and row['domain']!='unknown',(path,row['id'],'eligible mismatch')
+        if row['disposition']=='exclude':
+            assert row['instruction']=='non_en' or row['answer']=='non_en' or row['context'] in ('missing','external'),(path,row['id'],'exclude mismatch')
+        by_id[row['id']]=row
+    return by_id
+
+
+def read_pass(directory):
+    result={}
+    for p in sorted(directory.glob("*.tsv")):
+        rows=read_tsv(p);assert not result.keys()&rows.keys(),p;result.update(rows)
+    return result
+
+
+def ci(num,den):
+    if not den:return None
+    z=1.96;p=num/den;s=1+z*z/den;c=(p+z*z/(2*den))/s;h=z*((p*(1-p)+z*z/(4*den))/den)**.5/s
+    return [round(max(0,c-h),4),round(min(1,c+h),4)]
+
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("sample_dir",type=Path);p.add_argument("review_dir",type=Path);p.add_argument("--adjudicated",type=Path);p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--rubric",required=True,type=Path)
+    a=p.parse_args();s=a.sample_dir;r=a.review_dir;o=a.out;o.mkdir(parents=True,exist_ok=True)
+    from bind_reviews import bound,sha,save
+    bindings=[]
+    for side in ('pass-A','pass-B'):
+        files=sorted((r/side).glob('*.tsv'));assert len(files)==4
+        for f in files:
+            b=bound(s,a.rubric,f);assert b['origin']=='verified_identity_reconciliation' and b['reconciliation_sha256']==sha(r/'reconciliation.json')
+            bindings.append(sha(f.with_suffix('.binding.json')))
+    aa,bb=read_pass(r/'pass-A'),read_pass(r/'pass-B')
+    d=duckdb.connect(config={"threads":2});sample={id:(src,fam,row,turn,hint) for id,src,fam,row,turn,hint in d.execute(
+        "SELECT case_id,source,family_id,source_row,user_ordinal,task_hint FROM read_parquet(?) ORDER BY case_id",[str(s/'audit_sample.parquet')]).fetchall()}
+    assert set(aa)==set(bb)==set(sample) and len(sample)==400
+    disagreement=[id for id in sample if any(aa[id][k]!=bb[id][k] for k in FIELDS)]
+    dispute={id:{'A':aa[id],'B':bb[id],'differ':[k for k in FIELDS if aa[id][k]!=bb[id][k]]} for id in disagreement}
+    dp=o/'disagreements.json';save(dp,dispute)
+    if disagreement and not a.adjudicated:
+        if any((o/n).exists() for n in ('turn_annotations.parquet','annotation_audit.json','review_complete.json')):
+            raise RuntimeError('Unadjudicated score requested in an already-published directory.')
+        print('Disagreement IDs ('+str(len(disagreement))+'):',','.join(disagreement));raise SystemExit(3)
+    adj=read_tsv(a.adjudicated) if disagreement else {}
+    assert set(adj)==set(disagreement)
+    if disagreement:
+        b=bound(s,a.rubric,a.adjudicated);assert b['origin']=='adjudicator_result' and b['disagreement_sha256']==sha(dp)
+        bindings.append(sha(a.adjudicated.with_suffix('.binding.json')))
+    cm=Counter();by_src=defaultdict(Counter);agreement=Counter();lab=Counter();elig=Counter();out=[]
+    for id,(src,fam,row,turn,hint) in sample.items():
+        left,right=aa[id],bb[id];z=adj[id] if id in adj else left
+        for k in FIELDS:agreement[k]+=left[k]==right[k]
+        cm[hint,z['domain']]+=1;by_src[src][z['disposition']]+=1;lab[z['domain']]+=1;elig[z['disposition']]+=1
+        out.append((id,src,fam,row,turn,hint,*[z[k] for k in FIELDS],z['reason'],'adjudicated' if id in adj else 'peer_agreement','agent_review'))
+    cols=('id','source','family_id','source_row','user_ordinal','task_hint',*FIELDS,'reason','review_status','review_provenance')
+    d.execute('CREATE TABLE audit('+','.join(k+(' BIGINT' if k in ('source_row','user_ordinal') else ' VARCHAR') for k in cols)+')')
+    d.executemany('INSERT INTO audit VALUES ('+','.join('?' for k in cols)+')',out)
+    d.execute('COPY (SELECT * FROM audit ORDER BY id) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)',[str(o/'turn_annotations.parquet')])
+    axes={k:dict(d.execute(f'SELECT {k},count(*) FROM audit GROUP BY 1 ORDER BY 1').fetchall()) for k in FIELDS}
+    eligible_domains=dict(d.execute("SELECT domain,count(*) FROM audit WHERE disposition='eligible' GROUP BY 1 ORDER BY 1").fetchall())
+    n=400;known=sum(num for (h,t),num in cm.items() if h!='unknown');correct=sum(num for (h,t),num in cm.items() if h==t!='unknown')
+    def kappa(field):
+        a=Counter(r[field] for r in aa.values());b=Counter(r[field] for r in bb.values())
+        chance=sum(a[k]*b[k] for k in a)/n**2
+        return (agreement[field]/n-chance)/(1-chance) if chance<1 else None
+    metrics={}
+    for k in ('code','math','stem','chat'):
+        tp=cm[k,k];pred=sum(x for (h,_),x in cm.items() if h==k);true=sum(x for (_,t),x in cm.items() if t==k)
+        metrics[k]={'true_positive':tp,'predicted':pred,'reviewed_as':true,'precision':tp/pred if pred else None,'recall':tp/true if true else None,
+                    'precision_95pct_wilson':ci(tp,pred),'recall_95pct_wilson':ci(tp,true)}
+    rec={'sample_size':n,'source_balanced':True,'audit_metric_scope':'These unweighted figures describe 50 sample cases per source, not deployment frequency or a population-weighted error rate. Reviewers are agents, not audited humans.',
+         'agent_agreement_by_field':dict(agreement),'unweighted_cohen_kappa_by_field':{f:kappa(f) for f in FIELDS},
+         'full_disagreements':len(disagreement),'per_source':{k:dict(v) for k,v in by_src.items()},
+         'reviewed_domains':dict(lab),'reviewed_dispositions':dict(elig),'reviewed_field_totals':axes,'eligible_by_domain':eligible_domains,
+         'hint_coverage':{'non_abstain':known,'total':n,'correct_non_abstain':correct,
+         'non_abstain_accuracy':correct/known if known else None,'wilson_95pct_if_iid':ci(correct,known)},'task_metrics':metrics,
+         'task_confusion':{h:{t:cm[h,t] for t in LEVELS[0]} for h in LEVELS[0]},
+         'release':'No automatic eligibility, training selection or GPU dispatch. Follow-ups must be evaluated again on regenerated history.',
+         'sample_manifest_sha256':file_digest((s/'audit_sample.parquet').open('rb'),'sha256').hexdigest()}
+    (o/'annotation_audit.json').write_text(json.dumps(rec,indent=2,sort_keys=True)+'\n')
+    seal={'final_sample_sha256':sha(s/'audit_sample.parquet'),'final_blind_digest':json.loads((s/'audit_sample_receipt.json').read_text())['blind_digest'],
+          'rubric_sha256':sha(a.rubric),'pass_bindings':sorted(bindings),'reconciliation_sha256':sha(r/'reconciliation.json'),
+          'disagreement_sha256':sha(dp),'n_disagreements':len(disagreement),'n_adjudicated':len(adj),
+          'annotations_sha256':sha(o/'turn_annotations.parquet'),'audit_sha256':sha(o/'annotation_audit.json')}
+    save(o/'review_complete.json',seal)
+    print(json.dumps({k:rec[k] for k in ('sample_size','full_disagreements','agent_agreement_by_field','reviewed_domains','reviewed_dispositions','hint_coverage')},indent=2))
+
+
+if __name__=='__main__':main()

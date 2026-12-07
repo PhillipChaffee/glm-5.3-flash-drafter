@@ -1,0 +1,47 @@
+"""Compare vLLM's independent probabilities to the *training model's* frozen BF16 teacher path."""
+from collections import OrderedDict
+import argparse,json,sys
+from pathlib import Path
+from unittest.mock import patch
+import torch
+from safetensors import safe_open
+from glm_flash_drafter.drafter import GlmDrafterConfig,build_glm_dspark_drafter
+from glm_flash_drafter.features import CANONICAL_ARMS
+from gpu.modal_workers.native_capture import NativeCaptureReader
+
+def main():
+    p=argparse.ArgumentParser()
+    for key in ('capture','weights','driver','out'):p.add_argument(key,type=Path)
+    args=p.parse_args();root,weights,driver,out=[p.resolve() for p in (args.capture,args.weights,args.driver,args.out)]
+    sys.path.insert(0,str(driver))
+    from cap_teacher import compare,MAX_ABS_ERROR,TIE_NATS
+    # Preserve the exact, preregistered numerical comparison, changing only the projection under test.
+    torch.set_num_threads(3);torch.set_num_interop_threads(1);torch.use_deterministic_algorithms(True)
+    indices=json.loads((weights/'model.safetensors.index.json').read_text())['weight_map'];config=GlmDrafterConfig(CANONICAL_ARMS['A'])
+    with torch.device('meta'):
+        fake={k:torch.empty(s,dtype=torch.bfloat16) for k,s in dict(embed_tokens=(config.vocab_size,config.hidden_size),
+                    lm_head=(config.vocab_size,config.hidden_size),teacher_norm=(config.hidden_size,)).items()}
+        draft=build_glm_dspark_drafter(config,fake)
+    for key,layer in [('lm_head.weight',draft.lm_head),('model.language_model.norm.weight',draft.teacher_norm)]:
+        with safe_open(str(weights/indices[key]),framework='pt',device='cpu') as f:layer.load_state_dict({'weight':f.get_tensor(key)},assign=True)
+        assert layer.weight.dtype==torch.bfloat16 and layer.weight.device.type=='cpu' and not layer.weight.requires_grad
+    def project(h,positions,*_):
+        lp=draft.compute_teacher_logits(h[positions,2,:]).float().log_softmax(-1)
+        assert torch.isfinite(lp).all().item()
+        return dict(zip(positions,lp,strict=True))
+    vd=json.loads((root/'volume-get.json').read_text());indep=json.loads((root/'teacher-cpu.json').read_text());seal=json.loads((root/'seal-readback.json').read_text());assert indep['passed'] and seal['scope']=='real-volume-get'
+    reader=NativeCaptureReader(root,CANONICAL_ARMS['A']);results=[]
+    with torch.inference_mode(),patch('cap_teacher.project',new=project):
+        for i,marker in enumerate(vd['committed_markers']):
+            s=reader.read_sample(i);raw=json.loads((root/marker['raw_file']).read_text());assert s.record_id==raw['turn_id']
+            results.append(compare(raw,s.hidden_states,None,None,None,'cpu'))
+    assert reader.manifest_sha256==indep['manifest_sha256'];reader.close()
+    report={'source':'actual native vLLM logprobs and independently downloaded canonical connector files',
+        'projection':'Unmodified build_glm_dspark_drafter().compute_teacher_logits with materialized real BF16 RMSNorm and lm_head; unused student layers on meta to avoid allocating them.',
+        'manifest_sha256':seal['manifest_sha256'],'absolute_logprob_error_limit':MAX_ABS_ERROR,'two_way_near_tie_limit':TIE_NATS,
+        'passed':all(x['passed'] for x in results),'outcomes':results}
+    out.parent.mkdir(exist_ok=True,parents=True);out.write_text(json.dumps(report,sort_keys=True,indent=2,allow_nan=False)+'\n')
+    assert report['passed'],'Production teacher did not match native logprobs; hold training'
+    print('Production teacher passed:',[(r['top1_exact'],len(r['samples']),r['near_tie_swaps'],r['max_logprob_error']) for r in results])
+
+if __name__=='__main__': main()

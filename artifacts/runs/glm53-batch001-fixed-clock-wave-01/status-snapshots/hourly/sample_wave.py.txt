@@ -1,0 +1,145 @@
+"""Read status only. Count natural-stop positions from accepted immutable replies; no compute or tensor GET."""
+from collections import Counter
+from datetime import UTC,datetime
+import asyncio
+import hashlib
+import json
+import math
+from pathlib import Path
+import time
+import aiohttp
+from modal.client import _Client
+from modal.types import InputStatus
+from modal_proto import api_pb2 as pb
+
+scratch=Path(__file__).resolve().parent
+run=Path("artifacts/runs/glm53-batch001-fixed-clock-wave-01").resolve(strict=True)
+read=lambda p:json.loads(p.read_bytes())
+stamp=lambda t:datetime.fromtimestamp(t,UTC).isoformat()
+sub=read(run/"control/submitted.json"); price=read(run/"inputs/estimate.json")
+tickets={k:read(run/"control"/k/"call.json") for k in sub["slots"]}
+assert len(tickets)==len({r["call_id"] for r in tickets.values()})==10
+vid=sub["volume_id"];aid=sub["app_id"];uid=sub["wave_id"]
+cache=scratch/"status-sidecars"/vid;cache.mkdir(exist_ok=True,parents=True)
+SPAN=600
+LIMIT=64*2**20
+
+async def main():
+    c=await _Client.from_env(); t0=time.time();asof=math.floor(t0)-1
+    inventory={}; missing=[];net={"payload_bytes":0,"files":0,"cache_hits":0}
+    async def listing(path):
+        req=pb.VolumeListFiles2Request(volume_id=vid,path=path,recursive=True)
+        rows=[]
+        try:
+            async for batch in c.stub.VolumeListFiles2.unary_stream(req):
+                for x in batch.entries:rows.append((x.path.lstrip("/"),{"n":x.size,"mtime":x.mtime,"type":x.type}))
+        except Exception as exc:
+            if type(exc).__name__=="NotFoundError":missing.append(path);return
+            raise
+        for name,v in rows:
+            assert name not in inventory and Path(name).is_relative_to(path.lstrip("/"))
+            inventory[name]=v
+    tasks=await asyncio.gather(c.stub.AppGetLifecycle(pb.AppGetLifecycleRequest(app_id=aid)),
+        c.stub.TaskList(pb.TaskListRequest(environment_name="main",app_id=aid)),
+        *(c.stub.FunctionGetCallGraph(pb.FunctionGetCallGraphRequest(function_call_id=t["call_id"])) for t in tickets.values()),
+        *(listing("capture/"+s) for s in tickets),listing("leases"))
+    life,occupied=tasks[:2];graphs=tasks[2:12];listing_end=time.time()
+    hw=await asyncio.gather(*(c.stub.TaskGetInfo(pb.TaskGetInfoRequest(task_id=x.task_id)) for x in occupied.tasks))
+    hardware={y.info.id:{"kind":y.info.gpu_config.gpu_type or y.info.gpu_type,"count":y.info.gpu_config.count,"ready":y.info.started_at,"finished":y.info.finished_at}
+              for y in hw if y.app_id==aid}
+    graph={s:[{"state":InputStatus(v.status).name,"input_id":v.input_id,"task_id":v.task_id} for v in g.inputs if v.function_call_id==t["call_id"]]
+           for (s,t),g in zip(tickets.items(),graphs,strict=True)}
+    sem=asyncio.Semaphore(24)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45,connect=12),auto_decompress=False,
+                                     connector=aiohttp.TCPConnector(limit=26)) as http:
+        async def content(name):
+            assert name in inventory and name.endswith(".json")
+            f=cache/name
+            frozen=not name.endswith("/progress.json");n=inventory[name]["n"]
+            assert n<1024*1024
+            if frozen and f.exists():
+                data=f.read_bytes();assert len(data)==n;net["cache_hits"]+=1
+                return data
+            async with sem:
+                prior=None
+                for attempt in range(3):
+                    try:
+                        x=await asyncio.wait_for(c.stub.VolumeGetFile2(pb.VolumeGetFile2Request(volume_id=vid,path=name)),17)
+                        assert x.start==0 and 0<x.size==x.len<1024*1024 and len(x.get_urls)==1 and (not frozen or x.size==n)
+                        assert net["payload_bytes"]+x.size<LIMIT
+                        # One bounded GET per immutable JSON unless it was already cached. Never open a connector.
+                        net["payload_bytes"]+=x.size;net["files"]+=1
+                        async with http.get(x.get_urls[0],allow_redirects=False) as res:
+                            if res.status!=200: raise ConnectionError(f"JSON fetch status {res.status}")
+                            data=await res.read()
+                        assert len(data)==x.size
+                        if frozen:
+                            f.parent.mkdir(parents=True,exist_ok=True);temp=f.with_suffix(".part");temp.write_bytes(data);temp.replace(f)
+                        return data
+                    except (TimeoutError,ConnectionError,aiohttp.ClientError) as exc:
+                        prior=type(exc).__name__
+                raise ValueError("unavailable JSON "+name+": "+str(prior))
+        async def read_marker(name,allowed,heads):
+            d=name.rsplit("/",1)[0];tid=Path(d).parent.name;assert tid in allowed and tid not in heads
+            mark,fb=await asyncio.gather(content(name),content(d+"/final.json"))
+            m=json.loads(mark);f=json.loads(fb);assert m["turn_id"]==tid and m["final.json"]==hashlib.sha256(fb).hexdigest()
+            ids=f["output_token_ids"];prompt=f["prompt_token_ids"];tn=inventory[d+"/connector.safetensors"]["n"]
+            assert f["finish_reason"]=="stop" and 0<len(ids)<=32768 and ids[-1] in (154820,154827,154829) and not set((154820,154827,154829)).intersection(ids[:-1])
+            assert tn==f["stored_bytes"] and f["file_sha256"]==m["file_sha256"] and 0<tn-(len(prompt)+len(ids)-1)*24584<=4096
+            t=allowed[tid]
+            assert t["split"]=="train" and (t["user_ordinal"] or prompt==t["offline_opening_ids"])
+            return {"id":tid,"family":t["family_id"],"g":len(ids),"p":len(prompt),"final_at":f["final_time_ns"]/1e9,"marker_mtime":inventory[name]["mtime"]}
+        async def shard(slot):
+            t=tickets[slot];ss="capture/"+slot+"/";lease="leases/"+slot+"/started.json"
+            entries={k:v for k,v in inventory.items() if k.startswith(ss)};q=read(run/"inputs"/(slot+".json"));limits=price["shards"][slot]
+            eligible={x["family_id"]+":t"+str(x["user_ordinal"]):x for x in q["turns"]};held=set(q["excluded_review_turn_ids"])
+            markers=[k for k,v in entries.items() if k.endswith("/accepted.json") and v["mtime"]<=asof]
+            # Only count marker/final/tensor triples visible in this read. An emerging directory waits for the next sample.
+            valid=[k for k in markers if k.rsplit("/",1)[0]+"/final.json" in entries and k.rsplit("/",1)[0]+"/connector.safetensors" in entries]
+            records=await asyncio.gather(*(read_marker(k,eligible,held) for k in valid))
+            assert len(records)==len({r["id"] for r in records})
+            new=sum(r["g"] for r in records);recent=sum(r["g"] for r in records if asof-SPAN<r["marker_mtime"]<=asof)
+            recent_records=sum(asof-SPAN<r["marker_mtime"]<=asof for r in records);start=None;event=None;interval=None;err=None
+            if lease in inventory:
+                start=json.loads(await content(lease));assert all(start[k]==t[k] for k in ("run_id","slot","wave_id","app_id","function_id","lease_id","volume_id","queue_sha256","code_sha256","call_id"))
+                assert start["started"]>=t["issued"]-2 and start["input_id"].split(":")[0] in {x["input_id"] for x in graph[slot]}
+            progresses=sorted((k for k in entries if k.endswith("/progress.json")),key=lambda k:entries[k]["mtime"])
+            if progresses:
+                g=json.loads(await content(progresses[-1]));event={"event":g["event"],"time":g["time_ns"]/1e9,"in_flight":len(g["outstanding"]),
+                       "temporary_in_flight_positions_no_credit":sum(g["engine"].get("decoded_tokens",{}).values())}
+            ended=ss+"end.json"
+            if ended in entries:
+                j=json.loads(await content(ended));interval={"status":j["status"],"detail":str(j.get("detail",""))[:300]}
+            ekeys=[n for n in entries if n.endswith(("/error.json","/storage-stop.json"))]
+            if ekeys:
+                je=json.loads(await content(ekeys[-1]));err={"type":je.get("type") or je.get("reason"),"detail":str(je.get("detail",""))[:300]}
+            credit=q["prior_positions"];target=limits["positions_needed"]
+            windows={}
+            for mins in (10,20,25,30):
+                selected=[r for r in records if asof-mins*60<r["marker_mtime"]<=asof]
+                positions=sum(r["g"] for r in selected)
+                windows[str(mins)]={"new_positions":positions,"replies":len(selected),"positions_per_second":positions/(60*mins)}
+            stopfile=run/"control"/slot/"outcome.json"
+            return {"new_saved":new,"old_credit":credit,"total":new+credit,"percent":(new+credit)*100/1_000_000,"wave_percent":new*100/target,"rolling_minutes":windows,
+                "last_10min_saved":recent,"last_10min_replies":recent_records,"last_10min_tps":recent/SPAN,"since_submit_tps":new/(asof-t["issued"]),
+                "accepted_replies":len(records),"unique_accepted_new_families":len({r["family"] for r in records}),"issued":t["issued"],"started":start["started"] if start else None,
+                "graph":graph[slot],"active_event":event,"last_commit_mtime":max((r["marker_mtime"] for r in records),default=None),
+                "worker_terminal":interval,"local_outcome":read(stopfile) if stopfile.exists() else None,"error":err,
+                "incomplete_marker_file_groups":len(markers)-len(valid),"latest_possible_ready_entry":t["issued"]+120,"window_count_observed":len(progresses)}
+        result=dict(zip(tickets,await asyncio.gather(*(shard(s) for s in tickets)),strict=True))
+    n=sum(r["new_saved"] for r in result.values());prior=sum(r["old_credit"] for r in result.values());assert prior==513103
+    all_received=time.time()
+    out={"schema":"live-fixed-clock-wave-status-readonly-v1","app_id":aid,"volume_id":vid,"wave_id":uid,"capture_cutoff_unix":asof,"capture_cutoff_utc":stamp(asof),
+         "inventory_finished_utc":stamp(listing_end),"sample_finished_utc":stamp(all_received),"provider_state":pb.AppState.Name(life.lifecycle.app_state),
+         "provider_task_count":len(hardware),"provider_visible_h200s":sum(v["count"] for v in hardware.values() if "H200" in v["kind"].upper() and not v["finished"]),
+         "provider_hardware":hardware,"shards":result,"new_saved_positions":n,"total_including_pilot":n+prior,"percent_of_10m":(n+prior)/100000,
+         "wave_percent":100*n/9486897,"last_10min_tps":sum(r["last_10min_saved"] for r in result.values())/SPAN,
+         "since_first_submit_tps":n/(asof-min(t["issued"] for t in tickets.values())),"missing_inventory_dirs":missing,"transfer":net,
+         "method":"One eligibility-pinned train ID per acceptance marker. Require the marker to hash the final JSON; match its connector digest and byte shape to the writer metadata. Count exact complete output IDs including the stop. Exclude prompts, prefix history, work in flight, held and incomplete records. This is a live count, not independent postflight tensor readback. Common cutoff uses provider marker mtime; ten-minute productive rate includes no credited pilot tokens.",
+         "running_jobs_modified":False}
+    dest=scratch/("eta-wave-"+datetime.fromtimestamp(asof,UTC).strftime("%Y%m%dT%H%M%SZ")+".json");dest.write_text(json.dumps(out,sort_keys=True,indent=2)+'\n')
+    print('Evidence:',dest);print('UTC',out["capture_cutoff_utc"],'new/total',n,n+prior,'all %',out["percent_of_10m"],'wave %',out["wave_percent"],'recent t/s',out["last_10min_tps"],'all since submission',out['since_first_submit_tps'],'JSON transfer',net)
+    for k,r in result.items():
+        print(k,r["accepted_replies"],r["new_saved"],round(r["percent"],2),round(r["last_10min_tps"],2),round(r["since_submit_tps"],2),r["active_event"],r["worker_terminal"],r["error"],r["incomplete_marker_file_groups"])
+
+if __name__=="__main__":asyncio.run(asyncio.wait_for(main(),165))

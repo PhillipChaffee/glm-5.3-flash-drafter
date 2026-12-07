@@ -1,0 +1,83 @@
+"""Match production scheduler reservations to actual lanes and compare accepted vs decoded rates."""
+from collections import Counter,defaultdict
+from datetime import datetime, UTC
+from hashlib import sha256
+from pathlib import Path
+from statistics import median
+import json
+import sys
+
+root=Path("artifacts/runs/glm53-batch001-fixed-clock-wave-01").resolve()
+sys.path.insert(0,str(root/"package"))
+from gpu.modal_workers.calibration_window import FamilyBalance,next_families
+from gpu.modal_workers.calibration_contract import MAX_OUTPUT, MAX_CONCURRENT_FAMILIES
+dest=Path(__file__).resolve().parent
+def rd(p):return json.loads(p.read_bytes())
+def digest(p):return sha256(p.read_bytes()).hexdigest()
+def utc(t):return datetime.fromtimestamp(t,UTC).strftime("%H:%M:%S")
+stage=rd(root/"staging.json")
+assert stage["sources"]["gpu/modal_workers/calibration_window.py"]==digest(root/"package/gpu/modal_workers/calibration_window.py")
+logs=rd(dest/"telemetry.json");slots=defaultdict(list);by_time={}
+for e in logs["events"]:
+    slots[e["slot"]].append(e);by_time[e["slot"],e["time_ns"]]=e
+h=root/"status-snapshots/hourly"
+snaps=[rd(p) for p in sorted(h.glob("eta-wave-*.json")) if rd(p)["capture_cutoff_utc"]<="2026-12-05T09:40:46+00:00"]
+assert len(snaps)==5
+intervals=[]
+for a,b in zip(snaps,snaps[1:]):
+    start=a["capture_cutoff_unix"];end=b["capture_cutoff_unix"];window=end-start
+    lanes=coverage=measured_decodes=shared_lane_time=0.;gaps=[];worker_rates=[];pairs=0
+    for k,evs in slots.items():
+        carried=worker_tok=0.
+        for e,f in zip(evs,evs[1:]):
+            l=e["time_ns"]/1e9;r=f["time_ns"]/1e9;d=r-l
+            elapsed=min(r,end)-max(l,start)
+            if elapsed<=0:continue
+            if d>120 or e["window"]!=f["window"]:
+                gaps.append(elapsed);continue
+            assert 0<d and len(e["outstanding"])<=16
+            coverage+=elapsed;lanes+=len(e["outstanding"])*elapsed
+            for key,n in e["decoded"].items():
+                if key not in f["decoded"] or key not in e["outstanding"] or e["outstanding"].get(key)!=f["outstanding"].get(key):continue
+                dn=f["decoded"][key]-n
+                assert dn>=0
+                worker_tok+=dn*elapsed/d;carried+=elapsed;pairs+=1
+        worker_rates.append(worker_tok/carried if carried else None);measured_decodes+=worker_tok;shared_lane_time+=carried
+    delta=b["new_saved_positions"]-a["new_saved_positions"];replies=sum(v['accepted_replies']-a['shards'][k]['accepted_replies'] for k,v in b['shards'].items())
+    vals={"from":utc(start),"to":utc(end),"seconds":window,"accepted_tokens_per_second":delta/window,
+       "reported_worker_time_coverage_pct":100*coverage/(window*10),"mean_in_flight_observed_per_worker":lanes/coverage,
+       "fleet_observed_in_flight_floor_timeavg":lanes/window,"common_request_decode_tokens_per_second":measured_decodes/shared_lane_time,
+       "stable_request_overlap_count":pairs,"stable_request_lane_time_fraction":shared_lane_time/lanes,
+       "per_worker_token_per_sustained_request_second":[round(v,3) if v else None for v in worker_rates],
+       "completed_replies":replies,"mean_accepted_reply_length":delta/replies,"distinct_logged_windows":len(set(e['window'] for evs in slots.values() for e in evs if start<=e['time_ns']/1e9<end)),
+       "largest_gap_excluded_seconds":max(gaps,default=0)}
+    intervals.append(vals)
+print("time-weighted comparisons:",json.dumps(intervals,indent=2))
+last=snaps[-1];now=last["capture_cutoff_unix"];endrows={}
+for k,rr in sorted(last["shards"].items()):
+    # Live sampler read precisely this durable progress; require matching logged count map before using its source turn IDs.
+    candidates=[e for e in slots[k] if abs(e['time_ns']/1e9-rr['active_event']['time'])<.001 and e['event']==rr['active_event']['event']]
+    assert len(candidates)==1,(k,rr['active_event'])
+    e=candidates[0];q=rd(root/'inputs'/(k+'.json'));fr=Counter(t['family_id'] for t in q['turns'])
+    active=[];used_turn={}
+    for tid in e['outstanding'].values():
+        fid,n=tid.rsplit(':t',1);left=fr[fid]-int(n);assert left>=1;used_turn[tid]=left
+        active.append(FamilyBalance(fid,0,left,True))
+    # Only actual earned credit matters in aggregate to next_families. Include all live turns' real remaining source-prefix lengths.
+    balances=[FamilyBalance('previously-credited',rr['new_saved'],0,True),*active,FamilyBalance('one-more-eligible-row',0,1,False)]
+    flight=frozenset(v.family_id for v in active)
+    target=1_000_000-q['prior_positions'];left=target-rr['new_saved'];units=sum(v.remaining_turns for v in active);reserve=MAX_OUTPUT*units
+    test=next_families(balances,MAX_CONCURRENT_FAMILIES,target,in_flight=flight)
+    # Contrast the same exact state with no position ceiling. This is a local scheduling call only, not a proposed change to the paid run.
+    without=next_families(balances,MAX_CONCURRENT_FAMILIES,None,in_flight=flight)
+    assert len(flight)==rr['active_event']['in_flight'] and without==['one-more-eligible-row']
+    endrows[k]={"active_families":len(flight),"reserved_current_or_future_user_turns":units,"positions_remaining":left,"reserved_positions":reserve,
+        "new_single_turn_family_schedulable":bool(test),"new_family_schedulable_without_target":bool(without),
+        "last_shard_bytes_observed":e['observed_shard_bytes'],"approved_shard_bytes":q['shard_byte_limit'],
+        "fraction_of_byte_budget":e['observed_shard_bytes']/q['shard_byte_limit'],"in_flight_tokens_not_credited":sum(e['decoded'].values()),"state_time_utc":utc(e["time_ns"]/1e9)}
+print('reproduction using actual inflight families:',json.dumps(endrows,indent=2))
+out={'native_commit':stage['commit'],'underlying_code_sha256':stage['code_sha256'],'app':logs['app'],'telemetry_file_sha256':digest(dest/'telemetry.json'),
+     'period_comparisons':intervals,'latest_shard_reproduction':endrows,'latest_hourly_utc':last['capture_cutoff_utc'],'raw_log_records':len(logs['events']),
+     'counter_definition':'Adjacent observations at most 120 seconds apart, same worker and window. Time-weight logged active count; omit unknown gaps. For the decode rate compare only matching original live IDs in both observations and divide by their shared request-seconds. These are frontend token counts of ongoing requests, not GPU clocks or accepted tokens. Edge-crossing spans are prorated.',
+     'reproduction_scope':'Exactly the logged live IDs and their true remaining source turns were supplied to the pinned next_families with the observed accepted position total and one hypothetical eligible fresh family. Real earned credit is aggregated. No production request, retry, mutation, or tensor read.'}
+(dest/'diagnosis.json').write_text(json.dumps(out,sort_keys=True,indent=2)+'\n')

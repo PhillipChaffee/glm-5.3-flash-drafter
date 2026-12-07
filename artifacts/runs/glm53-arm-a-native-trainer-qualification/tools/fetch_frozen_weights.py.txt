@@ -1,0 +1,45 @@
+"""Fetch only the published shards containing the three frozen drafter tensors; verify whole-file digests."""
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import file_digest, sha256
+import json
+from pathlib import Path
+import shutil
+from urllib.request import Request, urlopen
+
+from safetensors import safe_open
+
+ROOT = Path(__file__).parent / "frozen-weights"
+REV = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
+BASE = "https://huggingface.co/zai-org/GLM-5.3-Flash"
+EXPECTED = {"model-00001-of-00062.safetensors": (5365306704, "9ff3c9397e75fc8883f24d8474960f53e993b0c0e4a8a4687e81a1cbec39965b"),
+            "model-00062-of-00062.safetensors": (1261584968, "d3087816db95f962a3a74c057b8398e1492458ecd99608f706a400f112a825c6")}
+
+def fetch(name):
+    n, want = EXPECTED[name]
+    final = ROOT/name
+    if final.exists():
+        with final.open("rb") as f: assert file_digest(f, "sha256").hexdigest() == want
+        return
+    tmp = ROOT/(name+".partial")
+    checksum = sha256()
+    request = Request(f"{BASE}/resolve/{REV}/{name}?download=true", headers={"User-Agent":"glm-qualification/1.0"})
+    with urlopen(request, timeout=40) as response, tmp.open("wb") as target:
+        assert response.status == 200
+        while chunk:=response.read(4*2**20):
+            target.write(chunk); checksum.update(chunk)
+    assert tmp.stat().st_size==n and checksum.hexdigest()==want,name
+    tmp.replace(final)
+
+if __name__ == "__main__":
+    ROOT.mkdir(exist_ok=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(fetch,EXPECTED))
+    idx=Path("reference/glm-5.3-flash/model.safetensors.index.json")
+    dest=ROOT/idx.name;shutil.copyfile(idx,dest)
+    weight_map=json.loads(idx.read_text())["weight_map"]
+    tensors={}
+    for name in ("model.language_model.embed_tokens.weight","lm_head.weight","model.language_model.norm.weight"):
+        with safe_open(str(ROOT/weight_map[name]),framework="pt",device="cpu") as f:
+            s=f.get_slice(name);tensors[name]={"shape":list(s.get_shape()),"dtype":s.get_dtype(),"shard":weight_map[name]}
+    rec={"revision":REV,"verified_shards":EXPECTED,"frozen_tensors":tensors}
+    (ROOT/"receipt.json").write_text(json.dumps(rec,indent=2,sort_keys=True)+"\n")
+    print("Verified real target tensors:",tensors)

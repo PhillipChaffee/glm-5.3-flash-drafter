@@ -1,0 +1,236 @@
+"""Independently rejoin published rows by address and compare a second full offline build."""
+
+import argparse
+from contextlib import nullcontext
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import duckdb
+
+from common import EXAMPLE_SHA, META, MM_FILE, OPB_RECEIPT, OPB_REV, OUTPUTS, ROOT, SNAPSHOT, UI_FILE, ULTRA
+from common import dump, file_info, rows, sha, validate_inputs
+
+
+def digest(text):
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def batches(cursor):
+    while batch := cursor.fetchmany(4096):
+        yield from batch
+
+
+def meta_array(path):
+    """Parse one pinned UTF-8 JSON array with Python's decoder, independently of DuckDB's reader."""
+    decoder = json.JSONDecoder()
+    with path.open(encoding="utf-8", newline="") as f:
+        buf = f.read(2**20)
+        assert buf.startswith("[")
+        pos = 1
+        while True:
+            if len(buf) - pos < 32768:
+                buf, pos = buf[pos:] + f.read(2**20), 0
+            while pos < len(buf) and buf[pos].isspace():
+                pos += 1
+            if pos < len(buf) and buf[pos] == "]":
+                assert not (buf[pos + 1:] + f.read()).strip()
+                return
+            while True:
+                try:
+                    value, pos = decoder.raw_decode(buf, pos)
+                    break
+                except json.JSONDecodeError:
+                    extra = f.read(2**20)
+                    if not extra:
+                        raise
+                    buf, pos = buf[pos:] + extra, 0
+            yield value["query"], value["response"], value["original_question"]
+            while True:
+                if pos == len(buf):
+                    buf, pos = f.read(2**20), 0
+                assert pos < len(buf)
+                if not buf[pos].isspace():
+                    break
+                pos += 1
+            if buf[pos] == "]":
+                continue
+            assert buf[pos] == ","
+            pos += 1
+
+
+def mounted_sources(d, snapshot):
+    """Locate OPB rows through the catalog's shard/local-row address, without prefix sums."""
+    manifest = json.loads((snapshot / "source_manifest.json").read_text())
+    tables, args = [], []
+    for s in manifest["shards"]:
+        tables.append(f"""SELECT {s['shard']} source_shard,file_row_number row_in_shard,source,conversations
+                           FROM read_parquet(?,file_row_number=true)""")
+        args.append(str(snapshot / "source" / Path(s["path"]).name))
+    args.append(str(snapshot / "source_rows.parquet"))
+    d.execute(f"""CREATE TEMP TABLE opb AS SELECT i.source_row,i.source,r.source raw_source,
+                 r.conversations[1]."from" first_role,r.conversations[1].value q,
+                 CASE WHEN i.source IN ('{META}','{ULTRA}') THEN r.conversations[2].value END answer
+                 FROM ({' UNION ALL '.join(tables)}) r JOIN read_parquet(?) i USING(source_shard,row_in_shard)""", args)
+    assert d.execute("""SELECT count(*)=1420909 AND count(*)=count(DISTINCT source_row)
+          AND countif(source IS DISTINCT FROM raw_source OR first_role IS DISTINCT FROM 'human')=0 FROM opb""").fetchone()[0]
+    for name in OUTPUTS:
+        d.execute(f"CREATE TEMP TABLE {name} AS FROM read_parquet(?)", [str(ROOT / (name + ".parquet"))])
+
+
+def independently_readback(d, ui_reader, examples):
+    decisions = {r: (p, None) for r, p in d.execute("FROM lineage_links").fetchall()}
+    holds = dict(d.execute("FROM lineage_holds").fetchall())
+    assert not (holds.keys() & decisions.keys())
+    decisions.update({r: (None, reason) for r, reason in holds.items()})
+    texts = dict(d.execute("FROM lineage_parent_texts").fetchall())
+    spans = {p: (r, field, start, end, method) for p, r, field, start, end, method in
+             d.execute("FROM lineage_parent_text_evidence").fetchall()}
+    assert len(texts) == len(spans) == 90952 and texts.keys() == spans.keys()
+    assert all(k.split(":", 1)[1] == digest(v) for k, v in texts.items())
+    mm = meta_array(MM_FILE)
+    ui = batches(ui_reader.execute("""SELECT instruction,response,parent_id FROM read_parquet(?,file_row_number=true)
+                                       ORDER BY file_row_number""", [str(UI_FILE)]))
+    seen, verified_texts, verified_examples, counts = set(), set(), {}, {}
+    for source, input_iterator in ((META, mm), (ULTRA, ui)):
+        current = [e for e in examples.values() if e["provider"] == source][0]
+        candidates = batches(d.execute("""SELECT c.source_row,c.upstream_row,c.parent_key,b.q,b.answer
+             FROM lineage_candidates c JOIN opb b USING(source_row) WHERE b.source=? ORDER BY c.upstream_row,c.source_row""",
+                                       [source]))
+        n = 0
+        for i, (candidate, upstream) in enumerate(zip(candidates, input_iterator, strict=True)):
+            source_row, upstream_row, key, q, answer = candidate
+            user, old_answer, parent = upstream
+            assert i == upstream_row and q == user and answer == old_answer
+            expected_key = "text:" + digest(parent) if source == META else "ultrainteract:" + parent
+            assert expected_key == key
+            parent_text = texts[key]
+            if source == META:
+                assert parent_text == parent
+            r, field, start, end, method = spans[key]
+            if i == r:
+                payload = parent.encode() if source == META else user.encode()
+                assert field == ("original_question" if source == META else "instruction")
+                assert 0 <= start < end <= len(payload) and payload[start:end] == parent_text.encode()
+                assert (source == ULTRA or (start == 0 and end == len(payload)))
+                if method == "full_instruction":
+                    assert start == 0 and end == len(payload)
+                verified_texts.add(key)
+            if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]", parent_text):
+                expected = (None, "known:unsafe_parent_text_bytes")
+            elif not q.strip():
+                expected = (None, "known:blank_or_placeholder_opening")
+            else:
+                expected = (key, None)
+            assert decisions[source_row] == expected
+            if (source_row, i) == (current["blend_source_row"], current["upstream_row"]):
+                verified_examples[source] = {"source_row": source_row, "upstream_row": i, "parent_key": key}
+            seen.add(source_row)
+            n += 1
+        counts[source] = n
+    assert seen == decisions.keys() and len(seen) == 658309
+    assert verified_texts == texts.keys() and len(verified_examples) == 2
+    return {"python_original_query_and_answer_comparisons": counts, "unique_topic_rows_compared": len(seen),
+            "unequal_original_pairs": 0, "unique_original_parent_spans_verified": len(verified_texts),
+            "input_upstream_rows_without_one_candidate": 0, "known_cases": verified_examples}
+
+
+def check_exports(d):
+    metric = rows(d, """WITH out_rows AS (
+                 SELECT source_row FROM lineage_links UNION ALL SELECT source_row FROM lineage_holds),
+               topic AS (SELECT source_row FROM opb WHERE source IN (?,?)),
+               actual AS (SELECT source_row,parent_key FROM opb JOIN lineage_parent_texts ON q=parent_text),
+               extra AS (FROM lineage_parent_openings EXCEPT ALL FROM actual),
+               missing AS (FROM actual EXCEPT ALL FROM lineage_parent_openings)
+          SELECT (SELECT count(*)-count(DISTINCT source_row) FROM out_rows) duplicate_decisions,
+            (SELECT count(*) FROM topic ANTI JOIN out_rows USING(source_row)) missing_decisions,
+            (SELECT count(*) FROM out_rows ANTI JOIN topic USING(source_row)) out_of_scope_decisions,
+            (SELECT count(*) FROM extra) excess_parent_opening_edges,
+            (SELECT count(*) FROM missing) missing_parent_opening_edges,
+            (SELECT count(*) FROM actual) exact_parent_opening_edges""", [META, ULTRA])[0]
+    assert all(n == 0 for k, n in metric.items() if k != "exact_parent_opening_edges")
+    keys = set()
+    headers = {}
+    for key, task, start, body_key, body, root in batches(d.execute("""SELECT b.*,e.parent_text
+            FROM lineage_math_body_aliases b JOIN lineage_parent_texts e USING(parent_key)""")):
+        encoded = root.encode()
+        assert encoded[start:] == body.encode() and body_key == "text:" + digest(body)
+        headers.setdefault(task, set()).add(encoded[:start])
+        assert key not in keys
+        keys.add(key)
+    assert len(keys) == 46006 and all(len(h) == 1 for h in headers.values())
+    metric["original_math_problem_spans_verified"] = len(keys)
+    metric["math_body_header_utf8_sha256_by_task"] = {t: sha256(next(iter(h))).hexdigest() for t, h in headers.items()}
+    return metric
+
+
+def verify(snapshot, repeat_dir):
+    assert duckdb.__version__ == "2.0.1"
+    examples = validate_inputs(snapshot)
+    if repeat_dir:
+        assert repeat_dir != ROOT and repeat_dir.is_relative_to(ROOT)
+    context = nullcontext(repeat_dir) if repeat_dir else TemporaryDirectory(dir=ROOT, prefix=".verify-rebuild-")
+    with context as tmp:
+        repeat = Path(tmp)
+        if repeat_dir is None:
+            subprocess.run([sys.executable, str(ROOT / "build_lineage.py"), "--out", str(repeat),
+                            "--snapshot", str(snapshot)], check=True)
+        filenames = [n + ".parquet" for n in OUTPUTS] + ["build_metrics.json"]
+        matching = {name: sha(ROOT / name) == sha(repeat / name) for name in filenames}
+        assert all(matching.values()), matching
+    with TemporaryDirectory(dir=ROOT, prefix=".readback-") as temp:
+        cfg = {"threads": 2, "memory_limit": "3GB", "temp_directory": str(Path(temp) / "spill")}
+        with duckdb.connect(str(Path(temp) / "readback.duckdb"), config=cfg) as d, duckdb.connect(config=cfg) as u:
+            mounted_sources(d, snapshot)
+            audit = independently_readback(d, u, examples)
+            audit.update(check_exports(d))
+            outputs = {}
+            for name in OUTPUTS:
+                schema = [(c[0], c[1]) for c in d.execute(f"DESCRIBE {name}").fetchall()]
+                n = d.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+                outputs[name + ".parquet"] = dict(file_info(ROOT / (name + ".parquet")), rows=n,
+                                                   columns=[{"name": c, "type": t} for c, t in schema])
+            for name, second in (("lineage_links", "parent_key"), ("lineage_holds", "reason")):
+                assert [(c["name"], c["type"]) for c in outputs[name + ".parquet"]["columns"]] == [
+                    ("source_row", "BIGINT"), (second, "VARCHAR")]
+            assert [(c["name"], c["type"]) for c in outputs["lineage_parent_texts.parquet"]["columns"]] == [
+                ("parent_key", "VARCHAR"), ("parent_text", "VARCHAR")]
+    receipt = {
+        "schema": "opb-pinned-lineage-v1",
+        "software": {"python": sys.version.split()[0], "duckdb": duckdb.__version__},
+        "opb": {"source_revision": OPB_REV, "snapshot": str(snapshot), "receipt_sha256": OPB_RECEIPT,
+                "parent_join_examples_sha256": EXAMPLE_SHA,
+                "verified_files": json.loads((snapshot / "receipt.json").read_text())["files"]},
+        "upstreams": json.loads((ROOT / "inputs/pinned_inputs.json").read_text()),
+        "outputs": outputs,
+        "scripts_and_metrics": {p.name: file_info(p) for p in sorted([
+            *ROOT.glob("*.py"), ROOT / "run.sh", ROOT / "build_metrics.json"])},
+        "inputs_manifest": file_info(ROOT / "inputs/pinned_inputs.json"),
+        "method": {
+            "links": "Only the two named OPB sources. Match SHA-256(user),SHA-256(old answer) for lookup; require equality of each original string with the pinned upstream pair. No normalization or response reuse. An exact observation at every upstream ordinal is kept in lineage_candidates.",
+            "parents": "MetaMath: text:<sha256 of original_question UTF-8>. UltraInteract: ultrainteract:<published parent_id>. No source-row match ever inferred from a text hash or parent ID alone.",
+            "coordinates": "Source rows and upstream ordinals are zero-based. Parent text evidence offsets are half-open [utf8_start,utf8_end) in the original decoded UTF-8 field. Example body offsets start in the verified parent_text, not necessarily in instruction.",
+            "holds": "All observed holds have known provenance; check holds before using any candidate or supplemental edge. A known: code identifies a specific format or evidence issue; unknown: codes are unresolved source matches. Unsafe bytes refer to control/replacement characters, not a semantic content review.",
+            "root_openings": "All eight OPB sources. These are exact full parent_text == raw opening user message comparisons, including held rows. A supplementary equality edge is not a source label or a release decision.",
+            "math_body_aliases": "Supplemental source-backed edges, not a rewrite of parent_text: remove only one of two verified fixed task-specific UltraInteract math prefixes. Each remaining UTF-8 suffix was compared byte for byte to its published span. problem_text_key uses the same text: namespace as MetaMath originals. Compare exact strings before uniting with openings or other roots; propagate holds/frozen-split conflicts separately.",
+            "scope": "Covers the full two upstream train files. Missing non-topic source-specific provenance, paraphrases without common bytes, benchmarks, prior assignments and downstream family or split conflicts are outside the scope of this slice; exact links are not a clean training selection.",
+        },
+        "coverage": json.loads((ROOT / "build_metrics.json").read_text()),
+        "independent_readback": audit, "second_full_offline_build_byte_identical": matching,
+        "rerun": ["./run.sh fetch", "./run.sh build", "./run.sh verify"],
+    }
+    dump(ROOT / "lineage_receipt.json", receipt)
+    print(json.dumps({"receipt_sha256": sha(ROOT / "lineage_receipt.json"),
+                      "byte_identical_files": len(matching), **audit}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--snapshot", type=Path, default=SNAPSHOT)
+    p.add_argument("--compare-to", type=Path, help="Completed independent builder output; otherwise build afresh")
+    args = p.parse_args()
+    verify(args.snapshot.resolve(), args.compare_to.resolve() if args.compare_to else None)

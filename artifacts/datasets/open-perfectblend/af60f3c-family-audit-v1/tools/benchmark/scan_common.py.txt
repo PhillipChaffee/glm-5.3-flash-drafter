@@ -1,0 +1,30 @@
+"""Store one best hold per benchmark identity while retaining independent benchmark identities."""
+
+from io_util import batches
+from matcher import EVIDENCE, Matcher
+
+
+def scan_texts(conn, reader):
+    matcher = Matcher()
+    conn.execute("CREATE TEMP TABLE scores(user_text_sha256 BLOB, " + ", ".join(f"{k} {v}" for k, v in EVIDENCE) + ")")
+    insert = "INSERT INTO scores VALUES(" + ",".join(["?"] * (1 + len(EVIDENCE))) + ")"
+    pending = []
+    occurrences = docs = matched_pairs_weighted = 0
+    for key, text, weight in batches(reader):
+        evidence = matcher.scan(text)
+        pending.extend((key, *e) for e in evidence)
+        docs += 1
+        occurrences += weight
+        matched_pairs_weighted += weight * len(evidence)
+        if len(pending) >= 1000:
+            conn.executemany(insert, pending)
+            pending.clear()
+    if pending:
+        conn.executemany(insert, pending)
+    return {"distinct_texts_scanned": docs, "input_occurrences_covered": occurrences,
+            "weighted_held_occurrence_benchmark_pairs": matched_pairs_weighted, "comparison_counts": dict(matcher.stats)}
+
+
+def rows_to_dict(cursor):
+    names = [c[0] for c in cursor.description]
+    return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]

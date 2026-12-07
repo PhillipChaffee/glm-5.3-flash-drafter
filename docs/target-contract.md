@@ -42,6 +42,15 @@ and `clear_thinking` explicitly in each data-generation recipe. Validate the
 assistant-token mask before caching training examples. Preserve the configured
 output-head vocabulary width rather than inferring it from tokenizer length.
 
+The [approved token-record and recovery contract](research/token-record-and-recovery-contract.md)
+is a requirement for choosing the generation method. Assess the runtime,
+API/recorder, storage, and orchestration together. Require exact engine prompt and
+completion IDs, traceable stopping, retained reasoning, durable per-turn records,
+and restart-safe accounting. Qualify the complete method before collection.
+Retokenized parsed text cannot replace missing authoritative token records.
+Runtime and storage selection remain open under the
+[stack decision](https://github.com/PhillipChaffee/glm-5.3-flash-drafter/issues/5).
+
 ## State recovery
 
 DeepSpec's verifier crops caches after rejecting draft tokens. This target also

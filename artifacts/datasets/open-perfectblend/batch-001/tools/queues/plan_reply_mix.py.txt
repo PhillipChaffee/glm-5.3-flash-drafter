@@ -1,0 +1,60 @@
+"""Freeze a whole-family admission order for reviewed replies, rather than using opener counts as a proxy."""
+import argparse
+from collections import Counter,defaultdict,deque
+from hashlib import file_digest
+import json
+from pathlib import Path
+import duckdb
+
+DOM=('code','math','stem','chat')
+WEIGHTS=(4,3,2,1)
+
+def schedule(families, turn_counts, calibration):
+    by_family={f[0]:f for f in families}
+    assert len(families)==len(by_family)==4800
+    orders=[];used=set();per_shard=Counter();seen=[0]*4;summary={}
+    base=[0]*4;baseline={}
+    for i,row in enumerate(sorted(families,key=lambda f:f[4]),1):
+        base=[c+v for c,v in zip(base,turn_counts[row[0]])]
+        if i in (200,500,1000,2000,3000,3600,4000,4800):baseline[str(i)]=base[:]
+    def add(fid):
+        nonlocal seen
+        f=by_family[fid];sh=f[2];orders.append((fid,f[1],sh,len(orders),per_shard[sh],f[3],f[4],len(orders)<200))
+        per_shard[sh]+=1;used.add(fid);seen=[x+y for x,y in zip(seen,turn_counts[fid])]
+        n=len(orders)
+        if n in (200,500,1000,2000,3000,3600,4000,4800):
+            summary[str(n)]={'planned_turns':sum(seen),'planned_task_counts':dict(zip(DOM,seen)),'planned_task_percent':{k:round(100*x/sum(seen),2) for k,x in zip(DOM,seen)},
+                'reference_fixed_opener_cycle':{k:round(100*x/sum(baseline[str(n)]),2) for k,x in zip(DOM,baseline[str(n)])}}
+    for fid in calibration:add(fid)
+    assert len(orders)==len(used)==200
+    lanes=defaultdict(deque)
+    for fid,row,sh,qo,to,dom in sorted(families,key=lambda f:(f[2],f[3])):
+        if fid not in used:lanes[sh,dom].append(fid)
+    while len(orders)<len(families):
+        eligible=[sh for sh in range(10) if any(lanes[sh,k] for k in DOM)]
+        sh=min(eligible,key=lambda s:(per_shard[s],s))
+        candidates=[lanes[sh,k][0] for k in DOM if lanes[sh,k]]
+        def rank(fid):
+            projected=[a+b for a,b in zip(seen,turn_counts[fid])];n=sum(projected)
+            # Integer loss ignores response content and wall-clock time. Normalization is unnecessary at one step.
+            error=sum((10*x-t*n)**2 for x,t in zip(projected,WEIGHTS))
+            return error,by_family[fid][3],fid
+        fid=min(candidates,key=rank);lanes[sh,by_family[fid][5]].popleft();add(fid)
+    assert len(used)==4800 and all(n==480 for n in per_shard.values())
+    return orders,summary
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('batch',type=Path);p.add_argument('out',type=Path);a=p.parse_args();b,o=a.batch.resolve(),a.out.resolve();o.mkdir(exist_ok=True,parents=True)
+    d=duckdb.connect(config={'threads':2});families=d.execute('SELECT family_id,source_row,logical_shard,queue_order,train_order,opener_domain FROM read_parquet(?)',[str(b/'queues/train/shard-??/families.parquet')]).fetchall()
+    raw=d.execute("SELECT family_id,countif(domain='code'),countif(domain='math'),countif(domain='stem'),countif(domain='chat') FROM read_parquet(?) WHERE split='train' GROUP BY family_id",[str(b/'turns.parquet')]).fetchall()
+    vec={r[0]:r[1:] for r in raw};cal=[r[0] for r in d.execute('SELECT family_id FROM read_parquet(?) ORDER BY train_order',[str(b/'queues/calibration/first-200.parquet')]).fetchall()]
+    plan,stats=schedule(families,vec,cal);again,second=schedule(list(reversed(families)),vec,cal);assert plan==again and stats==second
+    d.execute('CREATE TEMP TABLE schedule(family_id VARCHAR,source_row BIGINT,logical_shard INTEGER,admission_order BIGINT,shard_admission_order BIGINT,queue_order BIGINT,train_order BIGINT,calibration BOOLEAN)')
+    d.execute('INSERT INTO schedule SELECT unnest(?::VARCHAR[]),unnest(?::BIGINT[]),unnest(?::INTEGER[]),unnest(?::BIGINT[]),unnest(?::BIGINT[]),unnest(?::BIGINT[]),unnest(?::BIGINT[]),unnest(?::BOOLEAN[])',[list(c) for c in zip(*plan,strict=True)])
+    d.execute('COPY (SELECT * FROM schedule ORDER BY admission_order) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)',[str(o/'training_order.parquet')])
+    hist={'status':'offline projection, not accepted replies','method':'Keep first 200 entries unchanged. Then select the least-admitted logical shard, ties by shard number. Within it select among four stable opener-domain lane heads to minimize squared deviation in planned reviewed response counts from 4:3:2:1. Tie-break immutable queue_order then family ID. Preserve source prefixes, every family remains with its original shard.',
+          'use':'The training source files use admission_order. queue_order/train_order are the candidate baseline, not the post-calibration order. Do not fill quotas from whichever requests complete first. Compare actual committed reply mix and yield after calibration.',
+          'checkpoints':stats,'shuffled_source_agrees':True,'input_families':4800,'table_sha256':file_digest((o/'training_order.parquet').open('rb'),'sha256').hexdigest()}
+    (o/'policy.json').write_text(json.dumps(hist,sort_keys=True,indent=2)+'\n')
+    print(json.dumps({k:stats[k]['planned_task_percent'] for k in ('200','2000','3000','3600','4800')}))
+if __name__=='__main__':main()

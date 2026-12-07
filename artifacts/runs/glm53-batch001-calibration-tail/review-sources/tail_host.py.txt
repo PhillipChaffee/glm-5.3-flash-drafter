@@ -1,0 +1,214 @@
+"""One-shot, two-input DETACHED launcher. Reattaching to a call can never submit an input."""
+from contextlib import contextmanager
+from datetime import datetime,UTC
+from decimal import Decimal as D
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from uuid import uuid4
+
+from tail_limits import *
+
+HERE=Path(__file__).resolve().parent
+REPO=Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+RECORDS=REPO/"artifacts/runs"
+OUTPUT=RECORDS/"glm53-batch001-calibration-tail"
+PREVIOUS=RECORDS/"glm53-batch001-calibration-v2"
+LEDGER=RECORDS/"glm53-arm-a-combined-capture/budget.json"
+CTL=OUTPUT/"control"
+CODE=HERE/"code"; INPUTS=OUTPUT/"tail-plan"; RAW_QUEUES=OUTPUT/"original-queues"
+ASSETS=HERE.parent/"live-driver/assets"
+WEIGHT_META=HERE.parent/"evidence/target-weight-metadata.json"
+CLI="/Users/phillipchaffee/.local/bin/modal"
+SDK="/Users/phillipchaffee/.local/share/uv/tools/modal/bin/python"
+REMOTE_CODE=("tail_limits.py","tail_remote.py")
+HOST_CODE=("tail_host.py","tail_watch.py","tail_get.py","tail_stage.py","volume_blocks.py")
+ASSET_NAMES=("chat_template.jinja","tokenizer.json","tokenizer_config.json","generation_config.json","config.json","processor_config.json")
+
+def check(condition,why):
+    if not condition: raise ValueError(why)
+def read(path):return json.loads(path.read_bytes())
+def digest(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+def canonical(obj):
+    return json.dumps(obj,ensure_ascii=False,sort_keys=True,allow_nan=False,separators=(",",":")).encode()
+def put(path,obj):
+    data=canonical(obj)+b"\n"
+    if path.exists():
+        check(path.is_file() and path.read_bytes()==data,"conflicting immutable receipt: "+path.name);return
+    part=path.parent/("."+path.name+"."+str(uuid4())+".new")
+    with part.open("xb") as f:f.write(data);f.flush();os.fsync(f.fileno())
+    try:os.link(part,path)
+    finally:part.unlink()
+def claim(path,obj):
+    check(not path.exists(),"action already claimed: "+path.name)
+    put(path,obj)
+@contextmanager
+def exclusive():
+    with (OUTPUT/".tail-transition.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);yield
+
+def producer_identity():
+    sources={str(p.relative_to(CODE)):digest(p) for p in sorted(CODE.rglob("*.py"))}
+    check("gpu/modal_workers/native_capture.py" in sources and any(k.startswith("gpu/modal_workers/calibration_tail") for k in sources),"no staged tail worker")
+    for n in (*REMOTE_CODE,*HOST_CODE):sources["host/"+n]=digest(HERE/n)
+    return hashlib.sha256(canonical(sources)).hexdigest()
+
+def reviewed_inputs():
+    files=set(p.name for p in INPUTS.iterdir())
+    check(files==set(PLAN_NAMES) or files==set(PLAN_NAMES)|{"authority.json"} and (CTL/"submit.intent.json").is_file(),"unexpected continuation files")
+    plan=read(INPUTS/"wave-inputs.json")
+    hashes={n:digest(INPUTS/n) for n in PLAN_NAMES}
+    check(hashes["wave-inputs.json"]==PLAN_SHA and hashes["provider-terminal-inputs.json"]==plan["task_returns_sha256"]==TERMINATED_INPUT_SHA and
+          plan["source_capture_id"]==PRIOR_CAPTURE and plan["source_manifest_sha256"]==PRIOR_MANIFEST and
+          plan["source_volume_id"]==PRIOR_VOLUME_ID and plan["policy"]==RETRY_POLICY and plan["dispatch_authorized"] is False,"foreign continuation receipt")
+    check({p.name for p in RAW_QUEUES.iterdir()}=={"shard-00.json","shard-01.json"},"foreign raw queue")
+    for i,w in QUEUES.items():
+        shard=f"shard-{int(i):02d}";name=shard+".json"
+        check(digest(RAW_QUEUES/name)==w and read(INPUTS/name)["queue_sha256"]==w and hashes[name]==plan["shards"][shard]["file_sha256"],
+              "a shard plan no longer binds the original queue")
+    return hashes
+
+def preflight():
+    stage=read(OUTPUT/"staging.json");approval=read(OUTPUT/"approval-scope.json")
+    check(digest(OUTPUT/"approval-scope.json")==OPERATOR_SCOPE and approval["lifetime_gpu_call_limit"]==6 and
+          approval["new_gpu_call_limit"]==approval["concurrent_workers"]==2 and approval["gpus_per_worker"]==4 and
+          approval["ten_worker_authorized"] is False,"incorrect call authorization")
+    check(D(approval["total_pilot_cap_usd"])==108 and D(approval["cumulative_cap_usd"])==D("148.59") and
+          D(approval["proposed_reservation_usd"])==69 and approval["function_limit_seconds"]==FUNCTION_SECONDS,"wrong ceilings")
+    check(stage["code_sha256"]==producer_identity() and stage["cost"]==cost_bound() and stage["queues"]==QUEUES,"package not reviewed")
+    check(stage["inputs"]==reviewed_inputs() and
+          stage["assets"]=={n:digest(ASSETS/n) for n in ASSET_NAMES} and digest(WEIGHT_META)==WEIGHT_METADATA,"staged input changed")
+    prev=read(PREVIOUS/"reader-report/report.json");recovered=read(PREVIOUS/"readback-recovery/verified-transfer.json")
+    check(prev["capture_id"]==PRIOR_CAPTURE and prev["manifest_sha256"]==PRIOR_MANIFEST and
+          prev["counts"]["attempted_families"]==121 and prev["counts"]["fresh_positions"]==161064 and prev["counts"]["retained_replies"]==91 and
+          recovered["volume_id"]==PRIOR_VOLUME_ID and recovered["previous_checkpoint_hash_preserved"],"inconsistent starting checkpoint")
+    check(digest(PREVIOUS/"volume-readback.json")==approval["prior_volume_readback_sha256"] and
+          digest(PREVIOUS/"partial-observations.json")==approval["prior_partial_observations_sha256"],"prior verified result changed")
+    return stage
+
+def authorized(*,readback=False):
+    stage=preflight()
+    review=read(OUTPUT/"independent-dry-review.json");fund=read(OUTPUT/"funding-handoff.json")
+    check(review["passed"] and review["code_sha256"]==stage["code_sha256"] and review["commit"]==stage["commit"] and
+          review["staging_sha256"]==digest(OUTPUT/"staging.json") and review["approval_sha256"]==OPERATOR_SCOPE and review["ten_worker_authorized"] is False,
+          "no independent review for this exact staging/scope")
+    budget=read(LEDGER);slot=budget["reservations"][RUN]
+    check(D(str(slot["estimated_usd"]))==D(69) and D(str(budget["cap_usd"]))==D("148.59"),"missing correct aggregate reservation")
+    state=budget["fixed_200_tail"]
+    check(state["handoff"]==fund and state["hold_snapshot"][RUN]==slot and
+          fund["run_id"]==RUN and fund["code_sha256"]==stage["code_sha256"] and fund["worker_commit"]==stage["commit"] and D(str(fund["reserved_usd"]))==69 and
+          fund["prior_native_manifest_sha256"]==PRIOR_MANIFEST and fund["prior_capture_id"]==PRIOR_CAPTURE and fund["limit_lifetime_gpu_calls"]==6 and
+          fund["approval_sha256"]==OPERATOR_SCOPE and fund["review_sha256"]==digest(OUTPUT/"independent-dry-review.json") and
+          fund["funding_limits"]["ten_worker_authorized"] is False and fund["funding_limits"]["within_caps"] is True,
+          "incorrect funding handoff")
+    check(all(k==RUN or int(v["timeout_seconds"])==0 for k,v in budget["reservations"].items()),"another executable reservation exists")
+    if not readback:fresh_funding(budget,state["result"])
+    return stage,fund
+
+def fn_image(modal,authority_sha):
+    image=modal.Image.from_id(IMAGE)
+    for package in ("glm_flash_drafter","gpu"):
+        image=image.add_local_dir(CODE/package,"/root/"+package,copy=False)
+    for filename in REMOTE_CODE:
+        image=image.add_local_file(HERE/filename,"/root/"+filename,copy=False)
+    for name in ASSET_NAMES:
+        image=image.add_local_file(ASSETS/name,"/root/target-assets/"+name,copy=False)
+        image=image.add_local_file(ASSETS/name,"/root/reference/glm-5.3-flash/"+name,copy=False)
+    image=image.add_local_file(WEIGHT_META,"/root/target-assets/target-weight-metadata.json",copy=False)
+    for name in sorted(read(OUTPUT/"staging.json")["inputs"]):
+        check(Path(name).name==name and name.endswith(".json"),"unsafe staged data file")
+        image=image.add_local_file(INPUTS/name,"/root/tail-inputs/"+name,copy=False)
+    for shard in SLOTS.values():
+        name=f"shard-{shard:02d}.json"
+        image=image.add_local_file(RAW_QUEUES/name,"/root/queues/"+name,copy=False)
+    check(digest(INPUTS/"authority.json")==authority_sha,"issued authority changed")
+    image=image.add_local_file(INPUTS/"authority.json","/root/tail-inputs/authority.json",copy=False)
+    return image
+
+def issue_authority(funding,volume,cid,issued):
+    check(funding["queue_sha256"]==QUEUES and funding["approval_sha256"]==OPERATOR_SCOPE and
+          funding["run_id"]==RUN and D(funding["reserved_usd"])==69,"foreign continuation funding")
+    authority={"decision":"authorize-separate-two-shard-continuation","shards":["shard-00","shard-01"],"plan_sha256":PLAN_SHA,
+               "policy":RETRY_POLICY,"capture_id":cid,"source_capture_id":PRIOR_CAPTURE,"source_volume_id":PRIOR_VOLUME_ID,
+               "output_volume_id":volume,"task_returns_sha256":TERMINATED_INPUT_SHA,"approved_by":"operator",
+               "approval_ref":OPERATOR_SCOPE,"reservation_id":funding["parent_claim_sha256"],"reserved_usd":funding["reserved_usd"],
+               "funding_sha256":digest(OUTPUT/"funding-handoff.json"),"issued_unix":issued,
+               "expires_unix":issued+STARTUP_SECONDS+FUNCTION_SECONDS,"ten_worker_authorized":False}
+    claim(INPUTS/"authority.json",authority)
+    return digest(INPUTS/"authority.json")
+
+def fresh_funding(budget,preview):
+    liabilities=D(str(budget["spent_usd"]))+D(str(budget["storage_gib"]))*D(".09")+sum(D(str(v["estimated_usd"])) for v in budget["reservations"].values())
+    liabilities+=D(preview["prior_history_provision_usd"])
+    age=datetime.now(UTC).timestamp()-datetime.fromisoformat(preview["source_as_of_utc"]).timestamp()
+    check(preview["run_id"]==RUN and preview["mode"]=="reserve" and not preview["pending"] and preview["within_caps"] and 0<=age<=900,
+          "an unexpired, reconciled reservation is required at submit")
+    check(liabilities==D(preview["cumulative_liabilities_usd"])<=D("148.59") and D(preview["shared_liabilities_usd"])<=108,
+          "funded ledger changed before submission")
+
+def submit():
+    from importlib.metadata import version
+    import modal
+    from tail_remote import execute_tail
+    with exclusive(),(LEDGER.parent/".qualification-budget.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        stage,funding=authorized()
+        check(version("modal")=="1.5.3","launcher SDK not the reviewed version")
+        prior_calls=list((PREVIOUS/"control").glob("*/*.call.json"))+list((RECORDS/"glm53-batch001-calibration/control").glob("*/*.call.json"))
+        check(len(prior_calls)==4 and not CTL.exists(),"the prior call count has changed or tail already submitted")
+        # Use full provider IDs; listing only recent Apps is not proof that old writers stopped.
+        sys.path.append(str(HERE.parent/"replacement"))
+        from past_app import check_saved_stop
+        stops=read(PREVIOUS/"control/readback.intent.json")["stopped_apps"]
+        old=read(RECORDS/"glm53-batch001-calibration/control/readback.intent.json")["stopped_apps"]
+        for row in {**old,**stops}.values():check_saved_stop(row)
+        now=time.time()
+        CTL.mkdir(exist_ok=False)
+        claim(CTL/"submit.intent.json",{"run_id":RUN,"prior_calls":4,"new_call_limit":2,"detach":True,"utc_unix":now,
+              "approval_sha256":OPERATOR_SCOPE,"funding_sha256":digest(OUTPUT/"funding-handoff.json"),"ten_worker_approval":False})
+        weights=modal.Volume.from_name(WEIGHTS_NAME,environment_name="main",create_if_missing=False);weights.hydrate()
+        prior=modal.Volume.from_name(PRIOR_VOLUME_NAME,version=2,environment_name="main",create_if_missing=False);prior.hydrate()
+        check(weights.object_id==WEIGHTS_ID and prior.object_id==PRIOR_VOLUME_ID,"wrong read-only mounts")
+        out=modal.Volume.from_name(VOLUME_NAME,version=2,environment_name="main",create_if_missing=True);out.hydrate()
+        check(out.object_id not in (prior.object_id,weights.object_id) and not out.listdir("/"),"tail destination is not an empty new volume")
+        cid=str(uuid4());root=canonical({"capture_id":cid})+b"\n"
+        with out.batch_upload(force=False) as batch:batch.put_file(io.BytesIO(root),"capture/calibration-run.json")
+        put(CTL/"volume.json",{"id":out.object_id,"name":VOLUME_NAME,"capture_id":cid,"root_sha256":hashlib.sha256(root).hexdigest()})
+        authority_sha=issue_authority(funding,out.object_id,cid,time.time())
+        app=modal.App(RUN,include_source=False)
+        worker=app.function(image=fn_image(modal,authority_sha),cpu=(8,8),memory=(96*1024,96*1024),gpu="H200:4",
+                  startup_timeout=STARTUP_SECONDS,timeout=FUNCTION_SECONDS,max_containers=2,min_containers=0,buffer_containers=0,
+                  single_use_containers=True,retries=0,scaledown_window=2,serialized=True,include_source=False,
+                  volumes={"/weights":weights.read_only(),"/prior":prior.read_only(),"/tail":out},
+                  env={"PYTHONPATH":"/root","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1","HF_HUB_DISABLE_TELEMETRY":"1",
+                        "VLLM_DEEP_GEMM_WARMUP":"skip","TOKENIZERS_PARALLELISM":"false","PILOT_TAIL_AUTHORITY_SHA256":authority_sha})(execute_tail)
+        with app.run(environment_name="main",detach=True):
+            put(CTL/"app.json",{"app_id":app.app_id,"run_id":RUN,"capture_id":cid,"detach":True,"utc_unix":time.time()})
+            for name,shard in SLOTS.items():
+                folder=CTL/name;folder.mkdir(exist_ok=False);issued=time.time()
+                ticket={"slot":name,"run_id":RUN,"app_id":app.app_id,"lease_id":str(uuid4()),"capture_id":cid,
+                        "source_volume_id":PRIOR_VOLUME_ID,"output_volume_id":out.object_id,"output_volume_name":VOLUME_NAME,
+                        "target_weights_id":weights.object_id,"queue_sha256":stage["queues"][str(shard)],
+                        "plan_sha256":PLAN_SHA,"authority_sha256":authority_sha,"code_sha256":stage["code_sha256"],
+                        "issued":issued,"expires":issued+STARTUP_SECONDS+FUNCTION_SECONDS}
+                claim(folder/"intent.json",ticket)
+                # If this RPC loses its acknowledgement, do not call spawn again.
+                call=worker.spawn(ticket)
+                put(folder/(name+".call.json"),{**ticket,"call_id":call.object_id})
+            check(len(list(CTL.glob("tail-shard-*/*.call.json")))==2,"unconfirmed detached submission")
+        put(CTL/"submitted.json",{"run_id":RUN,"app_id":app.app_id,"capture_id":cid,"slots":list(SLOTS),"ten_worker_calls":0})
+        print(json.dumps(read(CTL/"submitted.json")),flush=True)
+
+if __name__=="__main__":
+    import argparse
+    parser=argparse.ArgumentParser();parser.add_argument("mode",choices=["plan","check","submit"]);args=parser.parse_args()
+    if args.mode=="plan":print(json.dumps(cost_bound(),indent=2))
+    elif args.mode=="check":print(json.dumps(preflight(),sort_keys=True,indent=2))
+    else:submit()

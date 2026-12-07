@@ -1,0 +1,157 @@
+# Fixed-200 accounting handoff
+
+The offline accounting path is ready for the host's post-download evidence. No production yield, throughput, bill, or scale quote came from these tests. I made no network requests, launched no workers, and wrote no operator file or real ledger. Stop before the ten-worker launch.
+
+The operator's incremental ceiling is $108. The current launcher reserves $107.75 against the $148.59 cumulative ceiling. Settlement uses the amount in the approved reservation. It never spends the $0.25 difference or raises either limit.
+
+## Host commands
+
+Use the collector commit and six reference assets from the actual staging receipt. The reproducible fixture below uses `8e864acad8e7eb01ef4a21f50eadd7dc2051c868`. Its 16-lane native recipe is `b4139020ee2eb4312fd4d41b7ccf2d84324aff4bd309b074ed22bcfa979dc186`. The audit compares the installed collector's recipe with staging, the worker, both shards, the reader, and the manifest.
+
+The collector owner subsequently put that commit on hold for a journal-format review. The test pin identifies evidence, not a launch recommendation. An updated journal can add `accepted_by_invocation`, `prior_committed_events`, `accepted_events`, `recovered_events`, and `observed_committed_events`. When present, the accounting audit verifies the original publisher and the identical event across resume. Use the final reviewed worker and reader together on the host.
+
+Set up the local environment on the host:
+
+```sh
+S=/tmp/opencode-scratch/combined-regen-capture/stage-five-prep-67799
+F=/tmp/opencode-scratch/combined-regen-capture/collector-69640
+ROOT=/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture
+RECORD="$ROOT/artifacts/runs/glm53-batch001-calibration"
+BATCH="$ROOT/artifacts/datasets/open-perfectblend/batch-001"
+LEDGER="$ROOT/artifacts/runs/glm53-arm-a-combined-capture/budget.json"
+QUEUES_DIR="$S/pilot-queues"
+PY="$S/cpu-env/bin/python"
+export PYTHONPATH="$S/pilot-code:$F/deps:$S" PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1
+export OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+```
+
+After the controller finishes its one get and confirms stopped writers, run the reader. Then record the verification time before waiting for billing:
+
+```sh
+"$PY" -B -m gpu.modal_workers.calibration_readback \
+  "$QUEUES_DIR" "$RECORD/download/capture" "$RECORD/reader-report"
+"$PY" -B "$S/pilot_observations.py" "$RECORD" "$QUEUES_DIR" --capture-only
+```
+
+`--capture-only` hashes the actual bytes, replays both queues, and reopens every retained tensor. It records the start, finish, and elapsed monotonic time around that work. It never uses a file modification time or a supplied “verified” flag. Later audits repeat the work but keep the first finish time for the same evidence.
+
+Once the host has a saved provider export, pass its path as `EXPORT`. The first command below is the only command that books money in the specified ledger. The coordinator runs it for the real pilot. In all proof runs, `--ledger` pointed to a copy inside a new temporary directory.
+
+```sh
+EXPORT="$RECORD/provider-exports/latest.json"
+"$PY" -B "$S/pilot_settlement.py" "$RECORD" "$EXPORT" --ledger "$LEDGER"
+"$PY" -B "$S/pilot_observations.py" "$RECORD" "$QUEUES_DIR" --ledger "$LEDGER" --batch "$BATCH"
+```
+
+To reprice after a later export, repeat those two commands with the new export. `pilot_projection.py` has the same arguments as `pilot_observations.py`. It repeats the underlying checks. It does not accept an observations JSON as input.
+
+To inspect native tensors without producing a forecast:
+
+```sh
+"$PY" -B "$S/audit_pilot_native.py" "$QUEUES_DIR" "$RECORD/download/capture" \
+  "$RECORD/independent-queue-identity.json"
+```
+
+## Provider export
+
+The host supplies a cumulative, hourly, resource-level export. Use the full applicable period on every refresh. The accounting tools do not contact Modal.
+
+| Field | Content |
+| --- | --- |
+| `source` | `modal-billing-report` for the host's actual export. Tests use `offline-fixture`. |
+| `run_id`, `capture_id`, `volume_id` | Fixed run `batch001-first200-native-calibration-v1`, canonical capture UUID4, full output Volume ID. |
+| `period_start_utc`, `period_end_utc`, `as_of_utc` | ISO timestamps with offsets. Use full UTC hour boundaries for the requested range. Start before submission and end after the export time. Record the actual export time after get. |
+| `apps` | Raw provider App-list rows with `app_id`, `description`, `state`, `tasks`, `stopped_at`. Both named Apps need stopped status and zero tasks for a complete pilot. |
+| `billing_rows` | Raw hourly rows with `object_id`, `description`, `environment` or `environment_name`, `interval_start`, `resource`, and decimal `cost`. Use hourly UTC boundaries and unrounded cost strings. |
+
+The export can include unrelated objects. Settlement selects the exact full App IDs and the output Volume ID. It also flags billing rows for an unexpected App with either pilot phase name. A named App without a corresponding local acknowledgement blocks financial qualification. Source statements and current on-disk controller records are trust inputs, not cryptographic provider attestations.
+
+## What the host gets
+
+| File below `RECORD` | Meaning |
+| --- | --- |
+| `reader-report/source-order.json` | All 246 source outcomes, in frozen admission order and then user ordinal. Each acknowledged attempt carries its invocation and engine request IDs. |
+| `download/capture/native-capture.json` | Local seal over the retained connector files, in trainer record order. An empty capture has no manifest. A remotely supplied seal is rejected. |
+| `native-audit-clock.json` | First actual independent replay/reader interval, both queue digests, immutable object-map digest, capture UUID, and hashes of the manifest, reader reports, authorization, staging, and audit code. |
+| `billing-observations/<digest>.json` | Immutable statement with each claimed ticket and known full call/input ID, provider rows, per-object/resource costs, booking IDs, incomplete evidence, and allowance. |
+| `pilot-billing-latest.json`, `pilot-billing-settled.json` | `latest` includes incomplete financial evidence. `settled` means published charges reconcile as of the export. It does not mean future charges are impossible. |
+| `partial-observations.json` | Counts, available worker timelines, storage, known cost, and explicit reasons the pilot cannot support a quote. Exit status 2. There is no verified-observations file or step-5 quote for this case. |
+| `verified-observations.json`, `step-5-projection.json` | Written after all qualification checks pass. The forecast binds the observations and billing hashes. Prior decisions move to `accounting-history/` before repricing. |
+
+`evidence` binds the downloaded capture UUID to both frozen staged queues. The code reads every included object and checks its size and SHA-256. It rejects a missing, added, aliased, or changed file. The source identity list is separately pinned at `8b522fdd5f40cb6a6ece7eb29b42ae00c8aa2bcc37e8fe578928d8bc1290dc56`.
+
+`source_accounting` lists each attempted family ID by shard, every accepted turn's invocation, and acknowledged turns by invocation. The audit must find 100 distinct attempted train families on each shard. It excludes intent-only families from the denominator. An unknown outcome, a duplicate source, any repeated turn attempt, or an unexplained invocation makes the capture ineligible.
+
+`independent_native` lists connector hashes, byte sizes, current-reply positions, and prompt lengths. It checks raw Arm A features, terminal IDs, the reply-only loss mask, the original opening IDs, and accepted follow-up ancestry. At least one retained prompt must be at most 2,048 tokens, one must exceed 2,048, and one must be a compatible successor.
+
+`recovery` joins the pre-resume marker path, original bytes, tensor hash, and sampled sibling hashes to the same downloaded objects. It requires one accepted turn and one acknowledged engine request for that turn, both from the interrupted invocation. It also requires a stopped first App before the resumed worker starts. Provider rows are per App, resource, and hour. There is no per-turn dollar line. The result proves no second logged paid generation for the recovered turn. Resuming the worker still costs money.
+
+`timing` distinguishes each paid input's function-seconds, collector timestamps, the two collection workers' actual overlap, and the wall interval from submit through verified local readback. The GPU row total divided by four H200 list rates gives *equivalent billed worker-seconds*. The provider does not break the concurrent collect App's bill down by worker. Per-worker rates use observed worker timelines, not an invented per-call bill.
+
+`storage` distinguishes retained tensor bytes, full on-volume bytes, partial files at get, and measured high-water marks. The sum of shard maxima is a sizing figure, not a measurement of their simultaneous peak. Private spool measurements are samples. The forecast keeps spool separate and budgets at least one maximum-sized connector per concurrent lane on local disk.
+
+## Booking and late charges
+
+The offline settlement takes the same ledger lock as the controller. On first booking it requires the authorization's ledger hash, experiment ID, cumulative cap, and exact reserved amount. One atomic replacement exchanges the original reservation for booked charges, the measured storage footprint, and the unused allowance.
+
+Each new completed-run entry has separate decimal `gpu_usd`, `cpu_ram_usd`, `storage_usd`, `egress_usd`, and `unclassified_usd` fields. Ledger `spent_usd` includes all five categories. Do not reconstruct total spend by adding only the legacy GPU and CPU/RAM fields. `fixed_200_accounting` holds the provider buckets and booking IDs. Existing non-pilot runs remain outside these changes.
+
+The `-unposted-charges` reservation has a zero execution timeout. Its amount is the original reservation minus posted charges and one estimated month of measured storage. The ledger tracks that month separately. The transfer estimate covers the get and pre-resume sample with up to five transfer attempts. Only published output-Volume egress offsets that transfer estimate. App egress is a separate actual cost.
+
+An uncertain lease stays pending. An identified failed invocation still gets billed, including a failure that produced zero usable positions. Terminal pilots without a complete get retain the full transfer bound. Refunds, removed billing buckets, and resource reclassifications need manual reconciliation. Positive late deltas book once, even after a crash between writing the ledger and publishing the receipt. A changed statement invalidates the old quote. Nothing automatically releases the remaining allowance at 30 days.
+
+## Reading the forecast
+
+The forecast counts all 200 attempted families, including zero-yield families. Per-domain fields give the frozen candidate counts, retained reply counts, measured reply and token percentages, and the `40/30/20/10` reply-count target.
+
+The output gives both the expected yield of 4,800 families and the deficit against 10M. It separately credits each of ten 1M shard targets. Frozen family tables supply the physical family counts, remaining possible turns, and maximum prefix sizes. The forecast rounds required families up on each shard. It reports the shortfall when the 4,600 remaining families cannot fill those targets.
+
+There are three conditional scenarios: 100 more frozen families, the available frozen supply, and the supply needed for ten individual targets. Each separates compute, retained storage, peak capacity, 30-day retention, and transfer. For an incremental review ceiling, the calculation adds 1.5 times measured compute, 1.5 times peak-based retention, and 1.5 times a five-attempt get. It rounds the result up to whole dollars. This 50% cushion is a policy choice. It does not guarantee completion.
+
+The two observed shard yields give a sensitivity range, not a confidence interval for eight unmeasured shards. The forecast assumes comparable lengths, holds, writes, utilization, rates, and retention. A shortfall needs a smaller objective or a separately reviewed extension. No held-out data are available as substitutes. The recommended additional spend now is $0.
+
+## Reproduce the proof without a network
+
+The test uses the real collector, native reader, connector format, and frozen queues. It replaces generation with the collector's own local test engine. It copies the ledger to each new temporary case before any financial write. All billable inputs, Apps, Volume IDs, charges, and provider exports in this proof are mocks.
+
+The pinned run passed all 13 focused tests in 36.23 seconds. Ruff's undefined-name, unused-import, and syntax checks passed for all five Python files. The tested source ledger was the pre-pilot $148.59 ledger with ten previous completed runs. The host must still use a fresh paid receipt and the final collector journal to establish real results.
+
+```sh
+S=/tmp/opencode-scratch/combined-regen-capture/stage-five-prep-67799
+F=/tmp/opencode-scratch/combined-regen-capture/collector-69640
+CHECKOUT=/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/pilot-native-collector-200
+C=$(mktemp -d)
+git -C "$CHECKOUT" archive 8e864acad8e7eb01ef4a21f50eadd7dc2051c868 \
+  gpu glm_flash_drafter tests/test_calibration_capture.py reference/glm-5.3-flash | tar -xf - -C "$C"
+cd "$S"
+export PYTHONPATH="$C:$F/deps:$S" PYTHONDONTWRITEBYTECODE=1
+export OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+"$S/cpu-env/bin/python" -B -m pytest -p no:cacheprovider -q --tb=short test_pilot_accounting.py
+ruff check --isolated --no-cache --select F,E9 \
+  pilot_settlement.py pilot_observations.py audit_pilot_native.py pilot_projection.py test_pilot_accounting.py
+```
+
+Use `PILOT_TEST_LEDGER=/path/to/prepilot-budget.json` to select another read-only source for the copy. If the actual pilot already holds a reservation or has settled, the test copies a fresh mock ledger instead. To save test outputs, pass `--basetemp` with a new, otherwise empty directory. Pytest owns that directory.
+
+The archived inputs are at `$F/rolling-stable/test_actual_frozen_200_mixed_n0/{download,download-199}`. The positive integration case reruns the same queues with exactly three calls: one controlled interruption, then two overlapping collection workers. The archived final snapshot has a fourth invocation because its collector test exercised a second interruption. The archived snapshots belong to that commit's on-disk journal format. The temporary `git archive` keeps the proof reproducible if another session changes its checkout.
+
+| Offline result | Observed |
+| --- | --- |
+| Positive three-call join | 200 attempted families, 100 on each shard. Six retained replies, 48 positions, and 129,165,304 retained tensor bytes. Four families yielded data. |
+| Attempt and mix reconciliation | 202 enqueues, 196 length cutoffs, one held turn, one held ancestor, and 42 rejected ancestors. Code and STEM each contributed three replies and 24 positions. Math and chat contributed none. |
+| Recovery and rejection controls | Exactly one durable acceptance and zero post-resume enqueues for the sampled turn. Changed marker path, repeated chargeable turn, mixed UUID, unlisted object, altered source order, or foreign billing evidence fails. |
+| Ineligible production shapes | The authentic 199-family snapshot and the 200-family four-invocation snapshot produce partial observations only. A returned zero-output failure bills compute with no native manifest. |
+| Financial proof | First mock statement: $2.00 GPU, $0.60 CPU/RAM, $0.02 storage, $0.05 egress. Late changes add $2.00 GPU and $0.05 Volume egress exactly once. The total moves from $2.67 to $4.72. Repeated identical exports leave the ledger bytes unchanged. |
+| Forecast arithmetic only | 48 / 200 = 0.24 positions per attempt. At that synthetic yield, 4,800 families give 1,152 positions, 9,998,848 short of 10M before per-shard stops. These figures do not predict GLM output or Modal cost. |
+
+The accounting files contain no launch command or submission method. The coordinator still needs the actual completed or partial get, the independent native reports, and full provider billing evidence. Only a complete qualified join can support a step-5 request.
+
+The files tested in this handoff have these SHA-256 digests:
+
+```text
+420b5ffd563f128eb9d6d0bcafd50d5a2e5d0340796b7b71499f13687b5021c6  pilot_settlement.py
+7a194371f17fc0085291409b8411a095b8884f23fd5472150d06ca99f08e41da  pilot_observations.py
+e89e24b49504840f6618dc154e9ab420d1f289a7c2673db8a664b12abd0b04a7  audit_pilot_native.py
+62e345e6dd90ba945c054317f81539f49f28b5a3fa1c1afc117d66d337a3cc9c  pilot_projection.py
+d91a6c8c25634d07f0b2c654c250d7a6dd1ac1a1c6a96aa7832e620056664dd4  test_pilot_accounting.py
+```

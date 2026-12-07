@@ -1,0 +1,382 @@
+"""Exercise the public assembler CLI on local Parquet; read each result in a different process."""
+
+import argparse
+import hashlib
+import itertools
+import json
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import duckdb
+
+
+ASSEMBLER = Path(__file__).with_name("make_shards.py").resolve()
+FILES = ("selection", "turns", "opening_tokens")
+REV = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+TARGET_REV = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
+TEN = {"code": 4, "math": 3, "stem": 2, "chat": 1}
+SIZES = {"train": 4800, "val": 600, "test": 600}
+BASE_COLS = "queue_order logical_shard train_order split family_id source_row dispatch_authorized".split()
+FAMILY_COLS = set(BASE_COLS + "source opener_domain selection_rank prompt_len length_band prefix_turns requires_long_context_qualification".split())
+TURN_COLS = set(BASE_COLS + "user_ordinal source_message_index domain turn_id generation_seed requires_accepted_predecessor requires_long_context_qualification".split())
+CAL = "calibration/first-200.parquet"
+ASSIGNMENTS = "all_assignments.parquet"
+PACK_FIELDS = ["family_id", "source_row", "split", "logical_shard", "queue_order"]
+
+
+def require(ok, description):
+    if not ok:
+        raise AssertionError(description)
+
+
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def parquet(db, source, dest, args=()):
+    db.execute(f"COPY ({source}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)", [*args, str(dest)])
+
+
+def records(db, path, order):
+    cursor = db.execute(f"SELECT * FROM read_parquet(?) ORDER BY {order}", [str(path)])
+    cols = [c[0] for c in cursor.description]
+    return [dict(zip(cols, row, strict=True)) for row in cursor.fetchall()]
+
+
+def make_fixture(db, directory):
+    directory.mkdir()
+    db.execute("""CREATE TEMP TABLE fixture AS
+        WITH flags AS (SELECT i, (hash(i,11)%8)::INTEGER AS s, (hash(i,27)%100)::INTEGER AS k,
+                CASE WHEN i%9 IN (1,3) THEN 3 WHEN i%9 IN (0,2) THEN 2 ELSE 1 END AS prefix_turns
+            FROM range(6000) n(i))
+        SELECT *, CASE WHEN i=0 THEN 'fixture:"λ/t:t0' ELSE 'fixture-'||lpad(i::VARCHAR,4,'0') END AS family_id,
+            i*31+7 AS source_row, 'source-'||s AS source,
+            CASE WHEN i<4800 THEN 'train' WHEN i<5400 THEN 'val' ELSE 'test' END AS split,
+            CASE WHEN i%10<4 THEN 'code' WHEN i%10<7 THEN 'math' WHEN i%10<9 THEN 'stem' ELSE 'chat' END AS opener_domain,
+            (s*10000+i//37)::BIGINT AS selection_rank,
+            CASE WHEN k<4 THEN 8193 WHEN k<7 THEN 8192 WHEN k<14 THEN 2049 WHEN k<20 THEN 2048 ELSE 17+i%71 END AS prompt_len
+        FROM flags""")
+    parquet(db, """SELECT family_id,source,source_row,split,opener_domain,selection_rank,
+            'SECRET-INPUT-ONLY-'||i AS mock_outcome FROM fixture ORDER BY i""", directory / "selection.parquet")
+    parquet(db, """SELECT family_id,source_row,ordinal::SMALLINT AS user_ordinal,split,
+            CASE WHEN ordinal=0 THEN opener_domain ELSE 'chat' END AS domain,
+            i*4+ordinal AS review_id, unhex(sha256(family_id||':'||ordinal)) AS user_text_sha256,
+            ordinal>0 AS recheck_after_regeneration,
+            (i%2+ordinal*3)::INTEGER AS source_message_index, 'SECRET-INPUT-ONLY-turn' AS source_text
+        FROM fixture CROSS JOIN LATERAL range(prefix_turns) t(ordinal) ORDER BY i,ordinal""", directory / "turns.parquet")
+    parquet(db, """SELECT source_row, list_resize([17]::INTEGER[],prompt_len,17) AS opening_ids,prompt_len
+            FROM fixture UNION ALL SELECT 9000000,[8,9]::INTEGER[],2 ORDER BY source_row""", directory / "opening_tokens.parquet")
+
+
+def shuffled_inputs(db, original, dest):
+    dest.mkdir()
+    for name in FILES:
+        order = "source_row, user_ordinal" if name == "turns" else "source_row"
+        project = {"turns": "* REPLACE ('changed private text' AS source_text)",
+                   "selection": "* REPLACE ('changed outcome' AS mock_outcome)"}.get(name, "*")
+        parquet(db, f"SELECT {project} FROM read_parquet(?) ORDER BY hash({order},93), {order}",
+                dest / f"{name}.parquet", [str(original / f"{name}.parquet")])
+
+
+def paths(directory):
+    return {n: directory / f"{n}.parquet" for n in FILES}
+
+
+def invoke(inputs, out, hash_seed=17, failure=None):
+    env = {**os.environ, "PYTHONHASHSEED": str(hash_seed), "PYTHONDONTWRITEBYTECODE": "1"}
+    cmd = [sys.executable, "-B", str(ASSEMBLER), *(str(inputs[n]) for n in FILES), str(out)]
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    if failure is None:
+        require(result.returncode == 0, f"CLI failed: {result.stderr}")
+        return
+    require(result.returncode != 0 and failure in result.stderr, f"expected {failure!r}: {result}")
+    require("Traceback" not in result.stderr, result.stderr)
+    return result.stderr.strip()
+
+
+def check_seed(receipt, fid, ordinal, seed):
+    key = ["opb-turn-seed-v1", 42, REV, receipt["recipe_sha256"], fid, ordinal]
+    key_bytes = json.dumps(key, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    expected = int(hashlib.sha256(key_bytes).hexdigest()[:16], 16) % (2**63)
+    require(expected == seed, f"seed mismatch: {fid} {ordinal}")
+
+
+def prefix_mix(rows):
+    domains = [r["opener_domain"] for r in rows]
+    require(all(Counter(domains[i:i + 10]) == TEN for i in range(len(rows) - 9)), "ten-opener mix")
+
+
+def output_paths():
+    pairs = [("train", n, f"train/shard-{n:02}/") for n in range(10)]
+    pairs += [("val", None, "heldout/validation/validation-"), ("test", None, "heldout/sealed-final-test/final-test-")]
+    return pairs
+
+
+def inspect_indices(db, inp, out):
+    receipt = json.loads((out / "receipt.json").read_text())
+    require(receipt["inputs"] == {k: {"sha256": sha(v), "bytes": v.stat().st_size} for k, v in inp.items()}, "input digests")
+    require(receipt["assembler_sha256"] == sha(ASSEMBLER), "assembler digest")
+    require(receipt["dispatch_authorized"] is False and receipt["generation_performed"] is False
+            and receipt["model_outcomes"] == "unmeasured", "candidate-only status")
+    recipe_bytes = json.dumps(receipt["recipe"], sort_keys=True, separators=(",", ":")).encode()
+    require(receipt["recipe_sha256"] == hashlib.sha256(recipe_bytes).hexdigest()
+            and receipt["recipe"]["target_revision"] == TARGET_REV and receipt["source_revision"] == REV, "pinned seed recipe")
+    srows = records(db, inp["selection"], "family_id")
+    selection = {s["family_id"]: s for s in srows}
+    expected_turns = defaultdict(list)
+    for t in records(db, inp["turns"], "family_id,user_ordinal"):
+        expected_turns[t["family_id"]].append((t["source_row"], t["user_ordinal"], t["source_message_index"], t["domain"]))
+    lengths = dict(db.execute("SELECT source_row, len(opening_ids) FROM read_parquet(?)", [str(inp["opening_tokens"])]).fetchall())
+    require(len(selection) == 6000 and len(lengths) == 6001, "fixture sizes")
+    require(any(n > 1 for n in Counter(r["selection_rank"] for r in srows).values()), "fixture has tied ranks")
+    require(set(lengths.values()) >= {2048,2049,8192,8193}, "boundary fixture")
+
+    declared = receipt["files"]
+    pairs = output_paths()
+    expected_paths = {prefix + kind + ".parquet" for _, _, prefix in pairs for kind in ("families", "turns")} | {CAL, ASSIGNMENTS}
+    require(set(declared) == expected_paths == {str(p.relative_to(out)) for p in out.rglob("*.parquet")}, "exact output inventory")
+    for n in expected_paths:
+        p = out / n
+        count = db.execute("SELECT count(*) FROM read_parquet(?)", [str(p)]).fetchone()[0]
+        require(declared[n] == {"bytes": p.stat().st_size, "rows": count, "sha256": sha(p)}, f"file receipt: {n}")
+    for kind in ("family", "turn"):
+        plural = "families" if kind == "family" else "turns"
+        matches = {str(p.relative_to(out)) for p in out.glob(receipt[f"train_{kind}_glob"])}
+        require(matches == {f"train/shard-{n:02}/{plural}.parquet" for n in range(10)}, f"{kind} train-only glob")
+    require([p.name for p in out.glob("*.parquet")] == [ASSIGNMENTS] and receipt["offline_packaging_index"] == ASSIGNMENTS,
+            "only the offline assignment map is at the output root")
+
+    seen, ids, seeds = set(), set(), set()
+    cell_shards, band_shards, all_splits = defaultdict(list), defaultdict(Counter), defaultdict(list)
+    turn_caps = defaultdict(Counter)
+    shard_source_counts, shard_band_counts, shard_multi_counts = [], [], []
+    for split, shard, prefix in pairs:
+        frows = records(db, out / (prefix + "families.parquet"), "queue_order")
+        trows = records(db, out / (prefix + "turns.parquet"), "queue_order,user_ordinal")
+        require(set(frows[0]) == FAMILY_COLS and set(trows[0]) == TURN_COLS, "indices expose only the metadata allowlists")
+        require([r["queue_order"] for r in frows] == list(range(480 if split == "train" else 600)), "contiguous queue order")
+        prefix_mix(frows)
+        all_splits[split].extend(frows)
+        by_family = defaultdict(list)
+        for t in trows:
+            by_family[t["family_id"]].append(t)
+        require(set(by_family) == {r["family_id"] for r in frows}, "no foreign or missing family in local turn file")
+        for r in frows:
+            fid = r["family_id"]
+            require(fid in selection and fid not in seen, "duplicate or unknown family across queues")
+            seen.add(fid)
+            s = selection[fid]
+            require(all(r[k] == s[k] for k in ("source","source_row","selection_rank","opener_domain","split")), "representative mapping")
+            require(r["split"] == split and r["logical_shard"] == shard and r["dispatch_authorized"] is False, "split ownership")
+            require((r["train_order"] is None) == (split != "train"), "held-out order independent")
+            n = lengths[s["source_row"]]
+            band = "<=2048" if n < 2049 else ">8192" if n >= 8193 else "2049..8192"
+            require(r["prompt_len"] == n and r["length_band"] == band and r["requires_long_context_qualification"] == (n > 8192), "natural length and hold")
+            ts = by_family[fid]
+            require(r["prefix_turns"] == len(ts), "prefix turn cap")
+            require([(t["source_row"],t["user_ordinal"],t["source_message_index"],t["domain"]) for t in ts] == expected_turns[fid], "original source prefix")
+            if split == "train":
+                cell = (r["opener_domain"], band, r["source"], len(ts) > 1)
+                cell_shards[cell].append((r["selection_rank"],fid,shard,r["queue_order"]))
+                band_shards[cell[:2]][shard] += 1
+            for ordinal,t in enumerate(ts):
+                require(all(r[k] == t[k] for k in BASE_COLS), "turn ownership, order and dispatch hold")
+                require(t["user_ordinal"] == ordinal and t["turn_id"] == f"{fid}:t{ordinal}", "turn address")
+                require(t["turn_id"] not in ids and t["generation_seed"] not in seeds, "globally unique ID and seed")
+                ids.add(t["turn_id"])
+                seeds.add(t["generation_seed"])
+                check_seed(receipt, fid, ordinal, t["generation_seed"])
+                require(t["requires_accepted_predecessor"] == (ordinal > 0), "predecessor gate")
+                require(t["requires_long_context_qualification"] == (None if ordinal else n > 8192), "unknown context for follow-ups")
+                turn_caps[split][t["domain"]] += 1
+        if shard is not None:
+            shard_source_counts.append(len({r["source"] for r in frows}))
+            shard_band_counts.append(len({r["length_band"] for r in frows}))
+            shard_multi_counts.append(sum(r["prefix_turns"] > 1 for r in frows))
+    require(seen == selection.keys() and len(ids) == sum(map(len,expected_turns.values())) == receipt["distinct_turn_ids"], "full coverage")
+    for split, rows in all_splits.items():
+        require(len(rows) == SIZES[split], "split row cap")
+        require(Counter(r["opener_domain"] for r in rows) == {k:v*len(rows)//10 for k,v in TEN.items()}, "opener caps")
+        summary = receipt["splits"][split]
+        require(summary["prefix_turns_by_domain"] == turn_caps[split] and summary["candidate_prefix_turns"] == turn_caps[split].total(), "counts by actual source turn")
+    offline = records(db, out / ASSIGNMENTS, "source_row")
+    require(list(offline[0]) == PACK_FIELDS and len(offline) == 6000, "exact five-column offline map")
+    want = []
+    for rows in all_splits.values():
+        for row in rows:
+            a = {k: row[k] for k in PACK_FIELDS}
+            if a["split"] != "train":
+                a["logical_shard"] = -1
+            want.append(a)
+    require(offline == sorted(want, key=lambda r:r["source_row"]), "offline map matches every actual queue position")
+    packaged = db.execute("""SELECT a.logical_shard,a.queue_order,a.family_id,a.source_row,t.user_ordinal,t.domain
+        FROM read_parquet(?) a JOIN read_parquet(?) t USING(family_id,source_row,split)
+        WHERE a.split='train' ORDER BY a.logical_shard,a.queue_order,t.user_ordinal""",
+                          [str(out / ASSIGNMENTS), str(inp["turns"])]).fetchall()
+    want_turns = []
+    for n in range(10):
+        for row in records(db, out / f"train/shard-{n:02}/turns.parquet", "queue_order,user_ordinal"):
+            want_turns.append(tuple(row[k] for k in ("logical_shard","queue_order","family_id","source_row","user_ordinal","domain")))
+    require(packaged == want_turns and len({t[2] for t in packaged}) == 4800, "offline training join has every source turn and no held-out family")
+    require(min(shard_source_counts) == 8 and min(shard_band_counts) == 3 and 0 < min(shard_multi_counts) <= max(shard_multi_counts) < 480, "within-shard source/length/multi-turn mix")
+    for cell, assignments in cell_shards.items():
+        ranks = sorted(assignments)
+        for prev, curr in itertools.pairwise(ranks):
+            require(curr[2] == (prev[2]+1)%10, f"stable round-robin deal: {cell}")
+        for shard in range(10):
+            orders = [o for _,_,s,o in ranks if s == shard]
+            require(orders == sorted(orders), "rank FIFO inside cell and shard")
+    for counts in band_shards.values():
+        totals = [counts[i] for i in range(10)]
+        require(max(totals)-min(totals) <= 1, "natural domain/length distribution")
+    train = sorted(all_splits["train"], key=lambda r:r["train_order"])
+    require([r["train_order"] for r in train] == list(range(4800)), "global training order")
+    prefix_mix(train)
+    for shard in range(10):
+        require([r["queue_order"] for r in train if r["logical_shard"] == shard] == list(range(480)), "global order preserves shard precedence")
+    cal = records(db, out / CAL, "train_order")
+    require(cal == train[:200] and len({r["family_id"] for r in cal}) == 200, "calibration aliases the exact train prefix")
+    require([r["logical_shard"] for r in cal] == ([0]*10+[1]*10)*10, "calibration block order")
+    require(len({r["source"] for r in cal}) == 8 and len({r["length_band"] for r in cal}) == 3, "fixture calibration coverage")
+    require(0 < sum(r["prefix_turns"]>1 for r in cal) < 200, "fixture calibration has both family shapes")
+    opener_cap = Counter(r["opener_domain"] for r in train)
+    require(turn_caps["train"].total() > 4800 and turn_caps["train"]["chat"] > opener_cap["chat"] and
+            receipt["retained_training_reply_target_per_100"] == {k:v*10 for k,v in TEN.items()}, "family and turn caps differ from retained-reply targets")
+    return {
+        "split_families": SIZES, "unique_families": len(seen), "distinct_source_turns_and_seeds": len(ids),
+        "train_families_per_shard": 480, "train_openers_by_domain": opener_cap, "train_candidate_turns_by_domain": turn_caps["train"],
+        "train_candidate_turns": turn_caps["train"].total(), "least_sources_per_train_shard": min(shard_source_counts),
+        "least_length_bands_per_train_shard": min(shard_band_counts), "multi_turn_families_per_shard": shard_multi_counts,
+        "joint_training_cells_checked": len(cell_shards),
+        "calibration": {"families": len(cal), "by_shard": Counter(r["logical_shard"] for r in cal),
+                        "by_domain": Counter(r["opener_domain"] for r in cal), "by_band": Counter(r["length_band"] for r in cal),
+                        "multi_turn": sum(r["prefix_turns"]>1 for r in cal)},
+        "metadata_allowlists_all_files": True, "all_turns_match_source_order": True,
+        "offline_assignment_rows": len(offline), "offline_assignment_schema": PACK_FIELDS,
+        "offline_train_join_rows_match_all_ten_turn_indices": len(packaged),
+        "all_seed_keys_independently_recomputed": True, "all_sliding_ten_opener_windows_match": True,
+        "all_payload_sha256_and_row_counts_reread": True,
+    }
+
+
+def compare_payloads(db, left, right, names):
+    for name in sorted(names):
+        p, q = left / name, right / name
+        require(sha(p) == sha(q), f"Parquet bytes changed: {name}")
+        order = "source_row" if name == ASSIGNMENTS else "train_order" if name == CAL else "queue_order,user_ordinal" if name.endswith("turns.parquet") else "queue_order"
+        require(records(db, p, order) == records(db, q, order), f"logical rows changed: {name}")
+
+
+def negative_cases(db, root, inp):
+    controls = [
+        ("split_family_cap", "selection", "* REPLACE (CASE WHEN source_row=7 THEN 'val' ELSE split END AS split)", "", "wrong family caps"),
+        ("opener_quota", "selection", "* REPLACE (CASE WHEN source_row=7 THEN 'stem' ELSE opener_domain END AS opener_domain)", "", "wrong family caps"),
+        ("cross_split_family", "selection", """* REPLACE (CASE WHEN source_row=148807 THEN 'fixture:"λ/t:t0' ELSE family_id END AS family_id)""", "", "duplicate family_id"),
+        ("reused_source_row", "selection", "* REPLACE (CASE WHEN source_row=38 THEN 7 ELSE source_row END AS source_row)", "", "duplicate family_id or representative source_row"),
+        ("null_rank", "selection", "* REPLACE (CASE WHEN source_row=7 THEN NULL ELSE selection_rank END AS selection_rank)", "", "nonnegative BIGINT"),
+        ("unknown_split", "selection", "* REPLACE (CASE WHEN source_row=7 THEN 'validation' ELSE split END AS split)", "", "wrong family caps"),
+        ("missing_column", "selection", "* EXCLUDE (source)", "", "selection.source: expected"),
+        ("rank_string", "selection", "* REPLACE (selection_rank::VARCHAR AS selection_rank)", "", "selection.selection_rank: expected"),
+        ("missing_prefix", "turns", "*", "WHERE source_row!=7", "missing reviewed prefix"),
+        ("gap_after_opener", "turns", "*", "WHERE NOT (source_row=38 AND user_ordinal=1)", "expected contiguous user_ordinal"),
+        ("missing_opener", "turns", "*", "WHERE NOT (source_row=7 AND user_ordinal=0)", "expected contiguous user_ordinal"),
+        ("duplicate_turn", "turns", "* REPLACE (CASE WHEN source_row=7 THEN 0 ELSE user_ordinal END AS user_ordinal)", "", "expected contiguous user_ordinal"),
+        ("foreign_family", "turns", "* REPLACE (CASE WHEN source_row=7 THEN 'other' ELSE family_id END AS family_id)", "", "do not match a selected representative"),
+        ("source_mismatch", "turns", "* REPLACE (CASE WHEN source_row=7 THEN 38 ELSE source_row END AS source_row)", "", "do not match a selected representative"),
+        ("declared_turn_split", "turns", "* REPLACE (CASE WHEN source_row=7 AND user_ordinal=1 THEN 'test' ELSE split END AS split)", "", "declared split disagrees with the selected family"),
+        ("mismatched_opener_domain", "turns", "* REPLACE (CASE WHEN source_row=7 AND user_ordinal=0 THEN 'chat' ELSE domain END AS domain)", "", "unknown domain or mismatched opener"),
+        ("unknown_followup_domain", "turns", "* REPLACE (CASE WHEN source_row=7 AND user_ordinal=1 THEN 'unknown' ELSE domain END AS domain)", "", "unknown domain or mismatched opener"),
+        ("source_index_order", "turns", "* REPLACE (CASE WHEN source_row=38 AND user_ordinal=2 THEN 0 ELSE source_message_index END AS source_message_index)", "", "source_message_index cannot identify this source order"),
+        ("missing_opening", "opening_tokens", "*", "WHERE source_row!=7", "missing selected source_row"),
+        ("duplicate_opening", "opening_tokens", "* REPLACE (CASE WHEN source_row=9000000 THEN 7 ELSE source_row END AS source_row)", "", "duplicate selected source_row"),
+        ("miscounted_ids", "opening_tokens", "* REPLACE (prompt_len+(source_row=7)::INT AS prompt_len)", "", "invalid IDs or prompt_len"),
+        ("null_id", "opening_tokens", "* REPLACE (CASE WHEN source_row=7 THEN list_prepend(NULL,opening_ids[2:]) ELSE opening_ids END AS opening_ids)", "", "invalid IDs or prompt_len"),
+        ("out_of_vocab", "opening_tokens", "* REPLACE (CASE WHEN source_row=7 THEN list_prepend(154880,opening_ids[2:]) ELSE opening_ids END AS opening_ids)", "", "invalid IDs or prompt_len"),
+        ("float_ids", "opening_tokens", "* REPLACE (opening_ids::FLOAT[] AS opening_ids)", "", "opening_tokens.opening_ids: expected"),
+    ]
+    report = {}
+    for name, table, cols, clause, reason in controls:
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            scratch = Path(tmp)
+            bad = scratch / "mutated.parquet"
+            out = scratch / "must-not-publish"
+            parquet(db, f"SELECT {cols} FROM read_parquet(?) {clause}", bad, [str(inp[table])])
+            err = invoke({**inp, table: bad}, out, failure=reason)
+            require(not out.exists() and not list(scratch.glob(".assembling-*")), f"partial output: {name}")
+            report[name] = err
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        exists = Path(tmp) / "existing"
+        exists.mkdir()
+        (exists / "owned-by-caller").write_text("keep")
+        invoke(inp, exists, failure="output already exists")
+        require([p.name for p in exists.iterdir()] == ["owned-by-caller"] and (exists / "owned-by-caller").read_text() == "keep", "preserve existing output")
+    report["existing_destination"] = "Rejected; original marker preserved."
+    return report
+
+
+def synthetic_run(root):
+    root.mkdir()
+    source, shuffled = root / "inputs", root / "shuffled-inputs"
+    out, shuffled_out = root / "indices", root / "shuffled-indices"
+    with duckdb.connect(config=dict(threads="1", autoinstall_known_extensions="false", temp_directory=str(root / ".db-spill"))) as db:
+        make_fixture(db, source)
+        shuffled_inputs(db, source, shuffled)
+        inp = paths(source)
+        invoke(inp, out)
+        invoke(paths(shuffled), shuffled_out, hash_seed=93)
+        checks = inspect_indices(db, inp, out)
+        baseline = json.loads((out / "receipt.json").read_text())
+        other = json.loads((shuffled_out / "receipt.json").read_text())
+        require(all(baseline["inputs"][n] != other["inputs"][n] for n in FILES), "all three input files changed")
+        compare_payloads(db, out, shuffled_out, baseline["files"])
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            work = Path(tmp)
+            changed = work / "heldout-change.parquet"
+            parquet(db, """SELECT * REPLACE (CASE WHEN split='val' THEN 'new-val-source' ELSE source END AS source,
+                CASE WHEN split='val' THEN 600000-selection_rank ELSE selection_rank END AS selection_rank)
+                FROM read_parquet(?)""", changed, [str(inp["selection"])])
+            isolated = work / "isolated"
+            invoke({**inp, "selection": changed}, isolated)
+            non_val = [n for n in baseline["files"] if not n.startswith("heldout/validation/") and n != ASSIGNMENTS]
+            compare_payloads(db, out, isolated, non_val)
+            a, b = (records(db, root / ASSIGNMENTS, "source_row") for root in (out, isolated))
+            require([r for r in a if r["split"]!="val"] == [r for r in b if r["split"]!="val"], "non-validation packaging rows changed")
+            require(sha(out / "heldout/validation/validation-families.parquet") != sha(isolated / "heldout/validation/validation-families.parquet"), "validation actually changed")
+            no_index = work / "no-provenance.parquet"
+            parquet(db, "SELECT family_id,source_row,user_ordinal,domain FROM read_parquet(?)", no_index, [str(inp["turns"])])
+            minimal = work / "minimal"
+            invoke({**inp, "turns": no_index}, minimal)
+            for n in baseline["files"]:
+                if n.endswith("turns.parquet"):
+                    orig = records(db, out/n, "queue_order,user_ordinal")
+                    compact = records(db, minimal/n, "queue_order,user_ordinal")
+                    require(compact == [{**r, "source_message_index": None} for r in orig], "no invented provenance")
+                else:
+                    require(sha(out/n) == sha(minimal/n), "optional provenance changed family queues")
+        negatives = negative_cases(db, root, inp)
+    receipt = {
+        "status": "passed_synthetic_cpu_only", "worktree_revision": "e352afe2f172c058b6acbe33062b578a09ecc814",
+        "python": platform.python_version(), "duckdb": duckdb.__version__, "assembler_sha256": sha(ASSEMBLER),
+        "verifier_sha256": sha(Path(__file__)), "baseline_receipt_sha256": sha(out / "receipt.json"),
+        "shuffled_receipt_sha256": sha(shuffled_out / "receipt.json"), "fixture": "synthetic 6000 families; 6001 opening rows",
+        "observed": checks, "payloads_logically_and_byte_identical_after_shuffle": len(baseline["files"]),
+        "changed_ignored_input_fields": ["mock_outcome", "source_text"], "different_python_hash_seeds": [17,93],
+        "independent_of_validation_change": len(non_val), "optional_turn_provenance_absent": "passed",
+        "negative_controls_rejected": len(negatives), "negative_controls": negatives,
+        "real_selected_data_read": False, "inference_performed": False, "dispatch_authorized": False,
+    }
+    dest = root / "verified_receipt.json"
+    dest.write_text(json.dumps(receipt, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(dest)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("new_synthetic_dir", type=Path)
+    synthetic_run(parser.parse_args().new_synthetic_dir.absolute())

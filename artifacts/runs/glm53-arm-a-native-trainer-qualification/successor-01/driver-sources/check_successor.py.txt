@@ -1,0 +1,80 @@
+"""Exercise the successor's submit boundary, volume readback, native manifest and loss mask offline."""
+import datetime as dt
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+root = Path(__file__).resolve().parent
+d = root / "live-driver"
+sys.path.insert(0,str(d))
+sys.path.append("/tmp/opencode-scratch/combined-regen-capture/selection-research-16278/reserve-001/render/.uv-cache/archive-v0/iT4va-RwY9GZmlQN/lib/python3.13/site-packages")
+import cap_contract as c
+import cap_launch as launcher
+import cap_readback as rb
+from cap_history import Renderer, saved_successor
+from cap_controls import fake_raw
+from cap_worker import persist_turn
+import torch
+from safetensors.torch import save_file
+
+torch.set_num_threads(2)
+def offline(event,args):
+    if event in ("socket.connect","socket.getaddrinfo","subprocess.Popen"):
+        raise PermissionError(event)
+sys.addaudithook(offline)
+stage = c.frozen_stage()
+renderer = Renderer(d/"assets")
+prompt, provenance = saved_successor(renderer, stage)
+assert c.ids_digest(prompt) == c.SUCCESSOR_IDS and provenance["predecessor_raw_sha256"] == c.OPENING_RAW
+def exercise(parent):
+    producer=parent/"producer";producer.mkdir()
+    control=parent/"control";control.mkdir()
+    download=control/"readback"
+    approval_path=parent/"mock-approval.json"
+    c.put_json(approval_path,{"synthetic":True})
+    recipe=c.capture_recipe(stage);recipe_id=c.sha(c.canonical(recipe))
+    volume_id="mock-successor";call={"run_id":c.RUN,"volume_id":volume_id,"call":"test","recipe":recipe_id,
+                                    "turn_limit":1,"approval_sha256":c.digest(approval_path)}
+    c.put_json(producer/"recipe.json",recipe)
+    c.put_json(producer/"allocation.json",{**call,"image":c.IMAGE})
+    c.put_json(control/"call.json",call)
+    c.put_json(control/"closed.json",{"call":"test","worker_returned":True})
+    c.put_json(producer/"runtime.json",{"runtime_template_sha256":c.ASSETS["chat_template.jinja"],"tokenizer_sha256":c.ASSETS["tokenizer.json"],
+                 "vllm":"0.34.0","boundaries":[43,44,45],"weights_volume_id":c.WEIGHTS_ID,"weight_metadata_matches":62})
+    ids=[916,874,232,90,154827]
+    raw=fake_raw(1,stage,prompt,ids,provenance)
+    native_ids=prompt+ids[:-1]
+    src=parent/"connector.safetensors"
+    save_file({"token_ids":torch.tensor(native_ids),"hidden_states":torch.zeros(len(native_ids),3,4096,dtype=torch.bfloat16)},str(src))
+    m=persist_turn(producer,src,raw,1,lambda:None,lambda _:None,time.monotonic()+90)
+    summary={"run_id":c.RUN,"recipe":recipe_id,"volume_id":volume_id,"status":"stopped_successor","turns":[m]}
+    result_sha=c.put_json(producer/"result.json",summary)
+    c.put_json(control/"worker-result.json",{"result_sha256":result_sha})
+    class Volume:
+        object_id=volume_id
+        def hydrate(self):pass
+        def listdir(self,run):return [NS(path=run+"/"+p.name,size=p.stat().st_size,type=NS(name="FILE")) for p in producer.iterdir()]
+        def read_file(self,k):
+            with (producer/Path(k).name).open("rb") as f:
+                while chunk:=f.read(2**20):yield chunk
+    approval={"expires_utc":(dt.datetime.now(dt.UTC)+dt.timedelta(minutes=15)).isoformat()}
+    modal=NS(Volume=NS(from_name=lambda *_,**kw:Volume()))
+    with patch.object(launcher,"CONTROL",control),patch.object(rb,"ROOT",download),patch.object(launcher,"modal_client",lambda:modal),\
+         patch.object(launcher,"authorized",lambda *_,**kw:(approval,{"capture_recipe_sha256":recipe_id},call["approval_sha256"])):
+        rb.fetch(approval_path);manifest=rb.seal(download)
+    rec=c.json_file(download/"native-capture.json")["records"][0]
+    assert rec["record_id"]==f"{c.FAMILY}:t1" and rec["prompt_len"]==5245 and rec["output_len"]==len(ids)
+    with patch.object(c,"OPENING_RAW","0"*64):
+        try:saved_successor(renderer,stage)
+        except ValueError:pass
+        else:raise AssertionError("uncertified predecessor accepted")
+    return {"synthetic_native_reader_ok":True,"wrong_predecessor_rejected":True,"opened_records":1,"turn":rec["record_id"],
+            "manifest":manifest,"full_prompt_ids_sha256":c.ids_digest(prompt),"fixture_labels":len(ids),"gpu_submissions":0}
+with tempfile.TemporaryDirectory(dir=root) as temp:
+    report=exercise(Path(temp))
+(root/"successor-dry.json").write_text(json.dumps(report,indent=2,sort_keys=True)+"\n")
+print(json.dumps(report))

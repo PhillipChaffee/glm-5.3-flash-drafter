@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run Python in the offline CPU environment for this scratch unit.
+set -eu
+w=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+export TMPDIR="$w/.tmp" UV_CACHE_DIR="$w/.uv-cache" XDG_CACHE_HOME="$w/.cache"
+export HF_HOME="$w/.hf" HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 TOKENIZERS_PARALLELISM=false
+unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
+mkdir -p "$TMPDIR"
+exec /opt/homebrew/bin/uv --no-config run --offline --no-python-downloads --no-project --python 3.13 \
+  --no-index --find-links "$w/.wheels" \
+  --with duckdb==2.0.1 --with pyarrow==26.0.1 --with Jinja2==3.1.6 \
+  --with tokenizers==0.23.3 --with transformers==5.24.0 python -B "$@"

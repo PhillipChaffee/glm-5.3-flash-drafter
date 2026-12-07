@@ -1,0 +1,20 @@
+{
+  "catalog_receipt_sha256": "177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad",
+  "independent_hash_codec": "Python json.dumps(messages,ensure_ascii=False,separators=(\",\",\":\")), encode UTF-8, sha256; unchanged {from,value} key order; first message is human for this revision.",
+  "source_rows_selected_by": "(row_in_shard IN (0,1,25,989,236817)) OR (source_row%1451=0 AND user_turns>=2)",
+  "sampled_rows": 176,
+  "source_shards": 6,
+  "per_row_matches": [
+    "source locator",
+    "conversation digest",
+    "opening digest",
+    "ordered user-message sequence digest"
+  ],
+  "pilot_exclusions_joined_on": [
+    "global source row",
+    "source label",
+    "opening digest"
+  ],
+  "pilot_exclusions_checked": 2276,
+  "pilot_exclusions_mismatched": 0
+}

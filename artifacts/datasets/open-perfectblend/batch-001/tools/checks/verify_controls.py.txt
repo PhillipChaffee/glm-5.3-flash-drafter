@@ -1,0 +1,323 @@
+"""Small independent CPU controls: fabricated metadata, six real locators, and known withheld identities."""
+
+import argparse
+import datetime as dt
+import json
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import duckdb
+from tokenizers import Tokenizer
+
+import verify_reserve as verify
+from batch_policy import audit_decisions, check_manifest, verify_ranks, verify_shard_map
+from final_dispositions import final_dispositions
+from handoff_readback import read_handoff
+from choice_readback import pick, replay_choice
+from frozen_inputs import (
+    HERE, VerificationError, connect, file_sha, message_hash, pinned_inputs, query_dicts, read_json, require,
+    sha, source_records, target_dir, write_json,
+)
+from queue_readback import read_queues, train_order
+
+
+def negative(outcomes, name, contains, call):
+    try:
+        call()
+    except VerificationError as exc:
+        require(contains in str(exc), f"negative control {name} failed at unexpected gate: {exc}")
+        outcomes[name] = str(exc)
+    else:
+        raise RuntimeError("negative control accepted: " + name)
+
+
+def fixture_records():
+    selected, turns, openings = [], [], []
+    for n in range(30):
+        split = ("train", "val", "test")[n//10]
+        group = ("code",)*4+("math",)*3+("stem",)*2+("chat",)
+        r = {"family_id":sha(f"fixture-only:{n}".encode()), "source_row":n, "split":split, "source":"fixture",
+             "opener_domain":group[n%10], "logical_shard": n if split=="train" else None}
+        selected.append(r)
+        turns.append({k:r[k] for k in ("family_id","source_row","split")} | {"user_ordinal":0,"domain":r["opener_domain"]})
+        openings.append({"source_row":n,"opening_ids":[13,14],"prompt_len":2})
+    ranked = sorted(selected, key=lambda r:bytes.fromhex(sha(("batch-001-admit:42:"+r["family_id"]).encode())))
+    for i,r in enumerate(ranked,1):
+        r["selection_rank"] = i
+    return selected,turns,openings
+
+
+def metadata_controls(outcomes):
+    r,t,o = fixture_records()
+    with patch.object(verify, "EXPECTED", {"train":10,"val":10,"test":10}):
+        selected,groups,_ = verify.normalize_core(r,t,o)
+        negative(outcomes,"duplicate_family","duplicate selected family",
+                 lambda:verify.normalize_core([r[0]|{"family_id":r[1]["family_id"]},*r[1:]],t,o))
+        negative(outcomes,"duplicate_source_row","duplicate selected source row",lambda:verify.normalize_core([*r,r[0]],t,o))
+        negative(outcomes,"noncontiguous_prefix","contiguous prefix",
+                 lambda:verify.normalize_core(r,[*t,t[0]|{"user_ordinal":2}],o))
+        negative(outcomes,"orphan_turn","invalid source row",lambda:verify.normalize_core(r,[*t,t[0]|{"source_row":-1}],o))
+        negative(outcomes,"heldout_train_flag","held-out family",
+                 lambda:verify.normalize_core([*r[:20],r[20]|{"use_for_training":True},*r[21:]],t,o))
+        negative(outcomes,"heldout_turn_relabel","wrong family, split",lambda:verify.normalize_core(r,[*t[:20],t[20]|{"split":"train"},*t[21:]],o))
+        negative(outcomes,"missing_opening","cover exactly",lambda:verify.normalize_core(r,t,o[:-1]))
+        negative(outcomes,"opener_domain_drift","opener/first",lambda:verify.normalize_core(r,[t[0]|{"domain":"chat"},*t[1:]],o))
+        owners,meta = verify_shard_map(selected)
+        require(meta["status"]=="verified" and len(owners)==10 and all(n<10 for n in owners),"synthetic train/val/test isolation")
+        negative(outcomes,"final_test_on_physical_train_shard","held-out",
+                 lambda:verify_shard_map(selected | {20:selected[20]|{"logical_shard":0}}))
+        verify_ranks(selected,{})
+        negative(outcomes,"swapped_global_admission_ranks","global selection rank",
+                 lambda:verify_ranks(selected|{0:selected[0]|{"selection_rank":selected[1]["selection_rank"]},
+                                               1:selected[1]|{"selection_rank":selected[0]["selection_rank"]}},{}))
+        require(audit_decisions(t)["status"]=="unproven","domain-only metadata must not prove eligibility")
+        negative(outcomes,"non_English_output","admissible final answer",lambda:audit_decisions([t[0]|{"answer":"non_en"}]))
+        negative(outcomes,"changed_final_resolution_to_hold","unresolved review",lambda:audit_decisions([
+            t[0]|{"case_sha256":"a"*64,"kind":"opening","review_id":1,"user_text_sha256":"b"*64,"review_resolution":"prior_conflict_hold"}]))
+        require(len(groups)==30, "fixture shape")
+
+
+def locator_controls(opb, outcomes):
+    with connect(opb) as d:
+        rows = query_dicts(d, """SELECT m.source_row,m.family_id,m.source,s.split,r.source_shard
+            FROM members m JOIN splits s USING(family_id) JOIN rowidx r USING(source_row)
+            WHERE s.passes_recorded_screens AND m.path_representative=m.source_row
+                AND r.user_turns BETWEEN 2 AND 4 AND s.request_paths=1 AND r.source_shard BETWEEN 0 AND 5
+            QUALIFY row_number() OVER(PARTITION BY r.source_shard ORDER BY m.source_row)=1""")
+        selected = {r["source_row"]:r for r in rows}
+        require(len(selected)==6, "six actual raw-source probes across disjoint source shards")
+        verify.check_membership(d, selected)
+        ids=list(selected)
+        ridx=verify.unique_map(query_dicts(d, verify.RAW_IDX, [ids]), ("source_row",),"locator control")
+        uidx=verify.unique_map(query_dicts(d, verify.TURN_IDX, [ids]), ("source_row","user_ordinal"),"turn control")
+        tokenizer=Tokenizer.from_file(str(target_dir(opb)/"tokenizer.json"))
+        def render(user):
+            return "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>"+user+"<|assistant|><think>"
+        def encode(text):
+            return tokenizer.encode(text,add_special_tokens=False).ids
+        for n,shard,local,source,msgs in source_records(opb,d,ids):
+            info=selected[n]
+            # Assign no semantic label. Only exercise source-case addresses and the pinned opening serializer.
+            turns=[]
+            us=[(j,m["value"]) for j,m in enumerate(msgs) if m["from"]=="human"]
+            for i,(idx,txt) in enumerate(us[:2]):
+                case={"id":i+1,"request":txt}
+                if i: case["history"]=[{"role":"user" if m["from"]=="human" else "historical_assistant","text":m["value"]} for m in msgs[:idx]]
+                turns.append({"user_ordinal":i,"source_message_index":idx,"source_role":"human","user_text_sha256":sha(txt.encode()),
+                              "review_id":i+1,"kind":"opening" if not i else "followup",
+                              "case_sha256":sha((json.dumps(case,ensure_ascii=False,separators=(",",":"))+"\n").encode())})
+            token=encode(render(us[0][1]))
+            opening={"source_row":n,"opening_ids":token,"prompt_len":len(token)}
+            def check(ts=turns, op=opening, raw=msgs):
+                return verify.verify_raw_record(info,ts,op,(shard,local),(source,raw),ridx[n],uidx,render,encode)
+            check()
+            if shard==0:
+                negative(outcomes,"assistant_position_as_user","source_message_index",
+                         lambda:check([turns[0],turns[1]|{"source_message_index":1}]))
+                negative(outcomes,"fabricated_case_hash","case_sha256",lambda:check([turns[0],turns[1]|{"case_sha256":"00"*32}]))
+                negative(outcomes,"wrong_token_same_length","opening token IDs",lambda:check(op=opening|{"opening_ids":[0,*token[1:]]}))
+                negative(outcomes,"wrong_declared_length","prompt_len differs",lambda:check(op=opening|{"prompt_len":len(token)+1}))
+                negative(outcomes,"edited_raw_history","raw conversation",lambda:check(raw=[msgs[0],msgs[1]|{"value":msgs[1]["value"]+" "},*msgs[2:]]))
+        def bad_membership(s):
+            d.execute("DROP TABLE IF EXISTS chosen")
+            return verify.check_membership(d,{s["source_row"]:s})
+        for label,query,reason in [
+            ("historical_test_as_new_train","""SELECT m.source_row,family_id,source,'train' AS split FROM members m
+                JOIN claims c USING(source_row,family_id) WHERE historical_split='test' LIMIT 1""","known held"),
+            ("held_cross_family_repeat","""SELECT m.source_row,family_id,source,split FROM members m JOIN splits s USING(family_id)
+                JOIN crosses c USING(source_row,family_id) LIMIT 1""","known held"),
+            ("alias_of_withheld_pilot","""SELECT m.source_row,family_id,m.source,split FROM members m JOIN splits USING(family_id)
+                JOIN rowidx r USING(source_row) WHERE pilot_opening_match AND m.path_representative<>m.source_row LIMIT 1""","known held"),
+            ("distinct_clean_noncanonical_alias","""SELECT source_row,family_id,source,split FROM members JOIN splits USING(family_id)
+                WHERE passes_recorded_screens AND source_row<>path_representative LIMIT 1""","noncanonical path"),
+            ("wrong_canonical_branch","""SELECT source_row,family_id,source,split FROM members JOIN splits USING(family_id)
+                WHERE passes_recorded_screens AND request_paths>1 AND source_row=path_representative QUALIFY
+                row_number() OVER(PARTITION BY family_id ORDER BY sha256('batch-001-path:42:'||family_id||':'||
+                lower(hex(source_request_path_sha256))),source_row)=2 LIMIT 1""","branch choice"),
+            ("frozen_test_changed_to_train","""SELECT source_row,family_id,source,'train' AS split FROM members JOIN splits USING(family_id)
+                WHERE passes_recorded_screens AND split='test' AND source_row=path_representative LIMIT 1""","changed split"),
+        ]:
+            probe=query_dicts(d,query)[0]
+            negative(outcomes,label,reason,lambda:bad_membership(probe))
+    return len(selected)
+
+
+def artifact_controls(outcomes):
+    with TemporaryDirectory(dir=HERE) as temp:
+        p=Path(temp);d=duckdb.connect()
+        d.execute("COPY (SELECT 1 AS source_row) TO ? (FORMAT PARQUET)",[str(p/"sample.parquet")])
+        try:
+            negative(outcomes,"missing_required_column","missing columns",
+                     lambda:verify.read_table(d,p/"sample.parquet",{"family_id","source_row"}))
+            (p/"manifest.json").write_text(json.dumps({"files":{"sample.parquet":{"sha256":file_sha(p/"sample.parquet")}}}))
+            check_manifest(p,[p/"sample.parquet"])
+            buf=bytearray((p/"sample.parquet").read_bytes());buf[8] ^= 1;(p/"sample.parquet").write_bytes(buf)
+            negative(outcomes,"same_size_corrupt_payload","published payload hash differs",lambda:check_manifest(p,[p/"sample.parquet"]))
+            selected={0:{"family_id":"a"*64}}
+            groups={0:[{"user_ordinal":0,"domain":"math"}]}
+            if not (p/"selection_receipt.json").exists():
+                report,_=final_dispositions(d,p,selected,groups,{0:{"user_turns":3}})
+                require(report["status"]=="unproven","missing final decisions must not pass")
+            from frozen_inputs import RELEASE_SHA, STRUCT_SHA
+            fid="a"*64; product=p/"reviewed_turns.parquet"
+            d.execute("CREATE TABLE chosen(family_id VARCHAR)");d.execute("INSERT INTO chosen VALUES (?)",[fid])
+            d.execute("""COPY (SELECT * FROM (VALUES
+                ('opening',1,?,0,0,'f1','c1','M','math','primary'),('followup',1,?,0,1,'f2','c2','H',NULL,'supplementary_scope_hold'),
+                ('followup',2,?,0,2,'f3','c3','M','math','primary')) AS t(kind,review_id,family_id,source_row,user_ordinal,
+                user_text_sha256,case_sha256,label,domain,review_resolution)) TO ? (FORMAT PARQUET)""",[fid,fid,fid,str(product)])
+            receipt={"source":STRUCT_SHA,"frozen_family_release":RELEASE_SHA,"fresh_tokens_delivered":0,"generated_responses":0,
+                     "jobs_submitted":0,"selected_families":1,"selected_source_turns":1,"review_digest":file_sha(product)}
+            (p/"selection_receipt.json").write_text(json.dumps(receipt))
+            report,_=final_dispositions(d,p,selected,groups,{0:{"user_turns":3}})
+            require(report["status"]=="verified_final_dispositions","valid synthetic prefix held after opener")
+            negative(outcomes,"final_domain_drift","domain differs",lambda:final_dispositions(
+                d,p,selected,{0:[{"user_ordinal":0,"domain":"code"}]},{0:{"user_turns":3}}))
+            (p/"selection_receipt.json").write_text(json.dumps(receipt|{"selected_source_turns":2}))
+            negative(outcomes,"past_first_held_turn","first ineligible",lambda:final_dispositions(
+                d,p,selected,{0:[*groups[0],{"user_ordinal":1,"domain":"math"}]},{0:{"user_turns":3}}))
+        finally:
+            d.close()
+
+
+def queue_controls(outcomes):
+    """One ephemeral, metadata-only contract fixture at the queue writer's mandatory minimum size."""
+    program=HERE.parent/"queues/make_shards.py"
+    if not program.is_file():
+        return {"status":"not_run","reason":"Local CPU queue writer not present."}
+    with TemporaryDirectory(dir=HERE) as tmp, duckdb.connect(":memory:") as d:
+        batch=Path(tmp)
+        d.execute("""CREATE TEMP TABLE dummy AS SELECT sha256('fixture-only:'||i) AS family_id,i::BIGINT AS source_row,
+            'fixture-'||(i%3) AS source, CASE WHEN i<4800 THEN 'train' WHEN i<5400 THEN 'val' ELSE 'test' END AS split,
+            CASE WHEN i%10<4 THEN 'code' WHEN i%10<7 THEN 'math' WHEN i%10<9 THEN 'stem' ELSE 'chat' END AS opener_domain,
+            6000-i AS selection_rank FROM range(6000) t(i)""")
+        defs={"selection":"SELECT * FROM dummy",
+              "turns":"""SELECT family_id,source_row,0 AS user_ordinal,0 AS source_message_index,opener_domain AS domain FROM dummy
+                        UNION ALL SELECT family_id,source_row,1,2,'math' FROM dummy WHERE source_row%257=0""",
+              "opening_tokens":"SELECT source_row,[13]::INTEGER[] AS opening_ids,1 AS prompt_len FROM dummy"}
+        tables={}
+        for name,q in defs.items():
+            path=batch/(name+".parquet")
+            d.execute(f"COPY ({q}) TO ? (FORMAT PARQUET)",[str(path)])
+            tables[name]=query_dicts(d,f"SELECT * FROM ({q})")
+        selected,groups,openings=verify.normalize_core(tables["selection"],tables["turns"],tables["opening_tokens"])
+        uidx={(r["source_row"],r["user_ordinal"]):r for r in tables["turns"]}
+        d.execute("CREATE TEMP VIEW members AS SELECT *,source_row AS path_representative FROM dummy")
+        d.execute("CREATE TEMP VIEW splits AS SELECT family_id,split,TRUE AS passes_recorded_screens FROM dummy")
+        d.execute("CREATE TEMP VIEW rowidx AS SELECT source_row,(CASE WHEN source_row%257=0 THEN 2 ELSE 1 END) AS user_turns FROM dummy")
+        inv=batch/"candidate_dispositions.parquet"
+        d.execute("""COPY (SELECT family_id,source_row,split,opener_domain AS domain,1 AS prompt_len,NULL::INTEGER AS first_hold,
+            'reserved' AS disposition FROM dummy) TO ? (FORMAT PARQUET)""",[str(inv)])
+        projection={"status":"verified_final_dispositions","file":str(batch/"turns.parquet")}
+        require(replay_choice(d,batch,selected,projection)["candidate_families"]==6000,"synthetic choice SQL readback")
+        negative(outcomes,"candidate_choice_omission","family set does not replay",
+                 lambda:replay_choice(d,batch,{n:s for n,s in selected.items() if n!=42},projection))
+        args=[sys.executable,"-B",str(program),*(str(batch/(n+".parquet")) for n in defs),str(batch/"indices")]
+        subprocess.run(args,cwd=HERE,check=True,capture_output=True)
+        owners,_,report=read_queues(batch,d,selected,groups,openings,uidx)
+        require(report["status"]=="verified" and len(owners)==4800,"combined synthetic queue readback")
+        before=file_sha(batch/"indices/receipt.json")
+        def mutate(rel,sql):
+            path=batch/"indices"/rel
+            changed=path.with_suffix(".mutated.parquet")
+            d.execute(f"COPY ({sql}) TO ? (FORMAT PARQUET)",[str(path),str(changed)])
+            changed.replace(path)
+            rp=batch/"indices/receipt.json";ref=read_json(rp)
+            ref["files"][rel].update({"sha256":file_sha(path),"bytes":path.stat().st_size})
+            rp.write_text(json.dumps(ref))
+        rel="heldout/sealed-final-test/final-test-turns.parquet"
+        mutate(rel,"SELECT * REPLACE(CASE WHEN queue_order=0 THEN generation_seed+1 ELSE generation_seed END AS generation_seed) FROM read_parquet(?)")
+        negative(outcomes,"rehash_does_not_legitimize_changed_heldout_seed","stable ID, seed",
+                 lambda:read_queues(batch,d,selected,groups,openings,uidx))
+        return {"status":"pass","synthetic_families":6000,"synthetic_turns":len(uidx),
+                "no_source_text":True,"cpu_queue_writer_sha256":file_sha(program),"ephemeral_receipt_before_mutation_sha256":before,
+                "matched_train_shards":10,"independent_heldout_queues":2,"all_seed_values_and_layouts_reproduced":True}
+
+
+def handoff_controls(outcomes):
+    from frozen_inputs import STRUCT_SHA
+    with TemporaryDirectory(dir=HERE) as tmp,duckdb.connect() as d:
+        batch=Path(tmp);root=batch/"data";root.mkdir()
+        selected={};groups=defaultdict(list);opens={};owners={};uidx={};parts={}
+        for name in ("selection","turns","opening_tokens"):
+            d.execute("COPY (SELECT 1 AS fixture) TO ? (FORMAT PARQUET)",[str(batch/(name+".parquet"))])
+        for n in range(12):
+            split="train" if n<10 else "val" if n==10 else "test"
+            sh=n if n<10 else -1
+            fid=sha(f"handoff-control-{n}".encode());selected[n]={"family_id":fid,"split":split}
+            if n<10:owners[n]=n
+            opens[n]={"opening_ids":[7],"prompt_len":1}
+            name=f"train/shard-{n:02}.parquet" if n<10 else ("validation/heldout.parquet" if n==10 else "sealed-test/heldout.parquet")
+            path=root/name;path.parent.mkdir(exist_ok=True)
+            num=2 if n==0 else 1
+            rows=[]
+            for i in range(num):
+                txt=f"fixture user {n} {i}";u=sha(txt.encode());uidx[n,i]={"text_hash":u,"source_message_index":2*i}
+                groups[n].append({"domain":"chat","user_ordinal":i})
+                rows.append((fid,n,i,2*i,"chat",split,sh,0,txt,bytes.fromhex(u),None if i==0 else i-1,bool(i),
+                             None if i else [7],None if i else 1,f"{fid}:t{i}"))
+            d.execute("""CREATE OR REPLACE TEMP TABLE hand(family_id VARCHAR,source_row BIGINT,user_ordinal BIGINT,
+               source_message_index INTEGER,domain VARCHAR,split VARCHAR,logical_shard INTEGER,queue_order INTEGER,
+               user_content VARCHAR,user_text_sha256 BLOB,parent_user_ordinal INTEGER,recheck_after_regeneration BOOLEAN,
+               offline_opening_ids INTEGER[],offline_opening_length INTEGER,logical_turn_id VARCHAR)""")
+            d.executemany("INSERT INTO hand VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",rows)
+            d.execute("COPY hand TO ? (FORMAT PARQUET)",[str(path)]);parts[name]=file_sha(path)
+        inputs={k+".parquet":file_sha(batch/(k+".parquet")) for k in ("selection","turns","opening_tokens")}
+        rec={"inputs":inputs|{"receipt.json":STRUCT_SHA},"parts":parts}
+        (root/"handoff_readback.json").write_text(json.dumps(rec))
+        _,report=read_handoff(batch,d,selected,groups,opens,owners,uidx)
+        require(report["source_bound_user_messages"]==13,"positive source handoff fixture")
+        rel="sealed-test/heldout.parquet";p=root/rel;new=root/"mutated.parquet"
+        d.execute("COPY (SELECT * REPLACE('train' AS split) FROM read_parquet(?)) TO ? (FORMAT PARQUET)",[str(p),str(new)])
+        new.replace(p);rec["parts"][rel]=file_sha(p);(root/"handoff_readback.json").write_text(json.dumps(rec))
+        negative(outcomes,"heldout_user_payload_relabelled_and_rehashed","crossed family, domain or split",
+                 lambda:read_handoff(batch,d,selected,groups,opens,owners,uidx))
+        return report
+
+
+def main():
+    app=argparse.ArgumentParser(description=__doc__);app.add_argument("opb_root",type=Path);opb=app.parse_args().opb_root.resolve()
+    outcomes={}
+    pinned_inputs(opb)
+    metadata_controls(outcomes)
+    probes=locator_controls(opb,outcomes)
+    artifact_controls(outcomes)
+    queues=queue_controls(outcomes)
+    handoff=handoff_controls(outcomes)
+    code=sorted((sha(f"synthetic-extra:{i}".encode()) for i in range(5)),key=lambda f:sha(("batch-001-selection:42:"+f).encode()))
+    alternate=code[-1]
+    cells=[{"family_id":f,"cell":("code","one",False,True),"v":((1,0,1,0) if f==alternate else (2,0,0,0))} for f in code]
+    for qty,dom,v in ((3,"math",(0,1,0,0)),(2,"stem",(0,0,1,0)),(1,"chat",(0,0,0,1))):
+        cells.extend({"family_id":sha(f"synthetic-{dom}-{i}".encode()),"cell":(dom,"one",False,False),"v":v} for i in range(qty))
+    winners,swaps=pick(cells,(4,3,2,1))
+    require(swaps==1 and alternate in winners and code[-2] not in winners and len(winners)==10,
+            "independent hand-calculated within-cell substitution")
+    values=list(range(32))
+    d=duckdb.connect()
+    try:
+        for char in map(chr,values):
+            for text in (char, r"\u001b"+char, "\\"+char, r"\\u001b"+char, "Ω/"+char):
+                with_text=[{"from":"human","value":text}]
+                require(message_hash(with_text)==d.execute("""SELECT sha256(to_json([{'from':'human','value':?}]))""",[text]).fetchone()[0],
+                        "DuckDB escaped control character mismatch")
+        require(d.execute("SELECT count(DISTINCT v) FROM (VALUES(NULL::INTEGER)) t(v)").fetchone()[0]==0,"NULL shard contrast")
+    finally: d.close()
+    orders={train_order(s,i) for s in range(10) for i in range(480)}
+    require(orders==set(range(4800)) and [train_order(0,0),train_order(1,0),train_order(2,0),train_order(0,100)]==[0,10,200,1000],
+            "global train and calibration order")
+    receipt={"status":"pass","utc":dt.datetime.now(dt.UTC).isoformat(),"negative_controls":outcomes,"rejected":len(outcomes),
+             "actual_source_locator_positive_probes":probes,"actual_source_shards_probed":6,
+             "structural_json_escape_controls":160,"synthetic_family_metadata_rows":30,
+             "queue_writer_interoperability_control":queues,
+             "user_only_handoff_control":handoff,
+             "production_batch_checked":False,"new_admissions":0,
+             "scope":"Temporary fabricated rows and six raw locator probes only. No peer-review files, real selection, generation, or training."}
+    write_json(HERE/"negative_controls.json",receipt)
+    print(f"pass: {len(outcomes)} adverse controls; {probes} raw source shards. {HERE/'negative_controls.json'}")
+
+
+if __name__=="__main__":
+    main()

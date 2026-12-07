@@ -1,0 +1,31 @@
+"""Observe only existing wave inputs. Reconcile compute at stop and read back one connector at a time."""
+import json
+import os
+import subprocess
+import sys
+import wave_paths as w
+from wave_watch import observe
+from wave_readback import readback
+
+
+def close():
+    stop=observe()
+    w.check(stop["provider_state"]=="APP_STATE_STOPPED" and not stop["running_tasks"],"provider still has tasks")
+    child=[str(w.CPU_PY),"-B",str(w.HERE/"wave_funding.py"),"settle"]
+    env={**os.environ,"PYTHONPATH":os.pathsep.join(map(str,(w.REPO,w.HERE,w.HERE.parent))),"PYTHONDONTWRITEBYTECODE":"1"}
+    subprocess.run(child,env=env,check=True,cwd=w.REPO)
+    res=readback()
+    subprocess.run(child,env=env,check=True,cwd=w.REPO)
+    bill=w.read(w.WAVE/"settlement.json");est=w.read(w.PRICE/"estimate.json")
+    progress={slot:{"verified_new_positions":p,"pilot_credit":est["shards"][slot]["credit"],
+                    "remaining_to_1m":max(0,1_000_000-p-est["shards"][slot]["credit"]),"collector_outcome":stop["outcomes"][slot]}
+              for slot,p in res["shard_positions"].items()}
+    result={"run_id":w.RUN,"wave_id":stop["wave_id"],"app_id":stop["app_id"],"volume_id":stop["volume_id"],
+            "status":"wave_stopped_data_verified","remaining_to_first_10m":max(0,10_000_000-res["global_verified_credit"]),
+            "verified_accepted_positions_including_pilot":res["global_verified_credit"],"new_accepted_positions":res["fresh_positions"],
+            "verified_new_retained_replies":res["retained_replies"],"shards":progress,"all_shards_hit_targets":all(v["remaining_to_1m"]==0 for v in progress.values()),
+            "wave_posted_usd":bill["wave_posted_usd"],"remaining_wave_provision_usd":bill["wave_remaining_provision_usd"],"within_caps":bill["within_limits"],
+            "native_report_sha256":w.digest(w.WAVE/"readback/verified-wave.json"),"training_submitted":False,"new_training_exposures":0}
+    w.publish(w.WAVE/"capture-result.json",result);print(json.dumps(result,sort_keys=True),flush=True)
+
+if __name__=="__main__":close()

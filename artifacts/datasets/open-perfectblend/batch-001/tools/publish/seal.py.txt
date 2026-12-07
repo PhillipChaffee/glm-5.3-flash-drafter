@@ -1,0 +1,111 @@
+"""Publish an immutable local staged reserve and verify the actual stage drift or input mismatch."""
+import argparse,csv,gzip,json,os,shutil,tempfile
+from collections import Counter
+from datetime import datetime,timezone
+from hashlib import sha256,file_digest
+from pathlib import Path
+import duckdb
+
+def digest(path):
+    with path.open('rb') as f:return file_digest(f,'sha256').hexdigest()
+def dump(path,value):
+    path.write_text(json.dumps(value,sort_keys=True,indent=2)+'\n')
+def transfer(src,dest):
+    if dest.exists():raise ValueError(f'Overlapping artifact: {dest}')
+    if not src.is_file():raise ValueError(f'Missing input {src}')
+    dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(src,dest)
+def sources(src,dest):
+    for f in sorted(src.rglob('*')):
+        rel=f.relative_to(src)
+        if any(x.startswith('.') or x in ('__pycache__','cpu-env','venv','fixture') for x in rel.parts):continue
+        if f.is_file() and f.suffix in ('.py','.sh'):transfer(f,dest/(str(rel)+'.txt'))
+def check_store(out):
+    info=json.loads((out/'release.json').read_text())
+    expected=set(info['payloads'])
+    present={str(f.relative_to(out)) for f in out.rglob('*') if f.is_file()}-{'release.json'}
+    assert expected==present,(expected-present,present-expected)
+    for key,e in info['payloads'].items():
+        file=out/key;assert file.stat().st_size==e['bytes'] and digest(file)==e['sha256'],key
+    return info
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('work',type=Path);p.add_argument('opb',type=Path);p.add_argument('destination',type=Path)
+    a=p.parse_args();w,root,out=map(Path.resolve,(a.work,a.opb,a.destination));struct=root/'af60f3c18201652a83a93f46fcfee1b646ba3df7-structural-v1';fam=root/'af60f3c-family-audit-v1'
+    if out.exists():print('Reopened published receipt, file hashes and membership:',len(check_store(out)['payloads']),'payloads.');return
+    assert out.parent==root and out.name=='batch-001'
+    assert not [p for p in root.glob('batch-*') if p.is_dir()], 'Existing OPB batch; check admissions before creating another.'
+    stage=Path(tempfile.mkdtemp(prefix='.reserve-preparing-',dir=root))
+    try:
+        batch=w/'final';review=w/'review';sel=w/'selector'
+        transfer(w/'publish/README.txt',stage/'README.txt')
+        for name in ('selection.parquet','turns.parquet','opening_tokens.parquet','selection_receipt.json','selection_diagnostics.json','candidate_dispositions.parquet'):
+            transfer(batch/name,stage/name)
+        for sub in ('data','queues'):
+            for f in sorted((batch/sub).rglob('*')):
+                if f.is_file() and f.suffix in ('.parquet','.json','.jsonl','.tsv','.md'):
+                    transfer(f,stage/sub/(str(f.relative_to(batch/sub))+('.txt' if f.suffix=='.md' else '')))
+        for f in sorted((w/'verification').glob('*')):
+            if f.is_file():transfer(f,stage/'verification'/f.name)
+        assert (stage/'verification/production_checks.json').is_file()
+        for folder in [sel,*sorted(p for p in sel.glob('supplement-*') if p.is_dir())]:
+            wave='wave-00' if folder==sel else folder.name
+            for fn in ('candidates.parquet','candidate_receipt.json','later/followup_cases.parquet','later/followup_receipt.json'):
+                transfer(folder/fn,stage/'selection-evidence'/wave/fn)
+        for f in sorted((w/'compiled-reviews').glob('*')):
+            if f.is_file():transfer(f,stage/'annotations'/f.name)
+        for sub in ('openers','followups'):
+            for f in sorted((review/sub).glob('*.tsv')):transfer(f,stage/'annotations'/sub/f.name)
+        for f in (review/'RUBRIC.md',review/'OPENING.md',review/'returned.json'):
+            transfer(f,stage/'annotations'/(f.name+('.txt' if f.suffix=='.md' else '')))
+        for f in sorted((review/'independent').rglob('*')):
+            rel=f.relative_to(review/'independent')
+            if 'blind' not in rel.parts and f.is_file() and f.suffix in ('.tsv','.json'):
+                transfer(f,stage/'annotations/independent'/rel)
+        for sub in ('scope-screen','scope-supplement'):
+            for f in sorted((w/'checks'/sub).iterdir()):
+                if f.is_file() and f.name in ('holds.json','receipt.json'):transfer(f,stage/'annotations'/sub/f.name)
+        for f in (w/'opening-render/render_receipt.json',w/'render/verified/verification_receipt.json'):
+            transfer(f,stage/'renderer'/f.name)
+        if (w/'opening-render-extra2/render_receipt.json').is_file():transfer(w/'opening-render-extra2/render_receipt.json',stage/'renderer/second_supplement_render_receipt.json')
+        transfer(w/'queues/README.md',stage/'queues/README.md.txt')
+        transfer(w/'queues/synthetic/verified_receipt.json',stage/'verification/queue_negative_controls.json')
+        for f in sorted((w/'checks').glob('*.json')):transfer(f,stage/'verification/independent'/f.name)
+        for f in sorted((w/'checks').glob('*.md')):transfer(f,stage/'verification/independent'/(f.name+'.txt'))
+        for loc,label in ((sel,'selector'),(review,'review'),(w/'render','render'),(w/'queues','queues'),(w/'publish','publish'),(w/'checks','checks')):
+            # Do not walk annotators' private directories or include anything except the public reproduction tools.
+            if label in ('selector','review','publish','queues','render','checks'):
+                for f in sorted(loc.iterdir()):
+                    if f.is_file() and f.suffix in ('.py','.sh'):transfer(f,stage/'tools'/label/(f.name+'.txt'))
+        if (w/'decisions.tsv').is_file():transfer(w/'decisions.tsv',stage/'decisions.tsv')
+        ds=duckdb.connect(config={'threads':2})
+        got=ds.execute('SELECT split,count(*),sum(selected_prefix_turns) FROM read_parquet(?) GROUP BY 1',[str(stage/'selection.parquet')]).fetchall()
+        assert {k:n for k,n,_ in got}=={'train':4800,'val':600,'test':600}
+        parts=list((stage/'data/train').glob('*.parquet'));assert len(parts)==10
+        assert ds.execute('SELECT count(DISTINCT family_id),count(DISTINCT logical_shard),count(DISTINCT split),min(split) FROM read_parquet(?)',[list(map(str,parts))]).fetchone()==(4800,10,1,'train')
+        cov=json.loads((stage/'annotations/review_receipt.json').read_text())
+        assert cov['reviewed_turns_sha256']==digest(stage/'annotations/reviewed_turns.parquet')
+        assert cov['status']=='reviewed_sources' and cov['scope_screen_sha256']==digest(stage/'annotations/scope-screen/holds.json')
+        assert cov['supplement_scope_sha256']==digest(stage/'annotations/scope-supplement/holds.json')
+        for binding in cov['primary_bindings']:
+            assert binding['sha256']==digest(stage/'annotations'/Path(binding['path']).relative_to('review'))
+        assert cov['rubric_sha256']==digest(stage/'annotations/RUBRIC.md.txt')
+        receipt=json.loads((stage/'selection_receipt.json').read_text())
+        assert receipt['frozen_family_release']==digest(fam/'release.json') and receipt['source']==digest(struct/'receipt.json')
+        assert receipt['fresh_tokens_delivered']==receipt['generated_responses']==receipt['jobs_submitted']==0
+        state={'stage':'reserve_prepared_not_dispatched','tranche':'batch-001','prior_fresh_tranche_releases':[],
+            'reserved_families':6000,'admitted_generation_families':0,'generated_responses':0,'committed_fresh_training_tokens':0,
+            'committed_training_exposures':0,'training_checkpoint_ceiling':10000000,'next_tranche_authorized':False,
+            'calibration':{'membership':'queues/calibration/first-200.parquet','user_only_inputs':'data/calibration/first-200.parquet',
+                           'subset_of_train':True,'family_count':200,'physical_workers_for_future_qualification':2,'gpus_each':4,'live_attempts':0},
+            'next_gate':'Confirm natural stop and coherent follow-up, committed native features readable by trainer, correct sampled-vs-teacher supervision, an exact checkpoint stop and restart without duplicated data. Review live usable-token yield before scaling.'}
+        dump(stage/'run-state.json',state)
+        result={'version':out.name,'sealed_utc':datetime.now(timezone.utc).isoformat(),'policy':'reserve 001, 10M fresh; separate split membership, seed 42',
+            'training_authorization':'not launched; only a qualified, separately started run may consume training queues, never final-test inputs',
+            'fresh_tokens_delivered':0,'families_by_split':{k:n for k,n,_ in got},'reviewed_source_turns_by_split':{k:n for k,_,n in got},
+            'source_blend_revision':'af60f3c18201652a83a93f46fcfee1b646ba3df7','structural_receipt_sha256':receipt['source'],'family_release_sha256':receipt['frozen_family_release'],
+            'payloads':{str(f.relative_to(stage)):{'bytes':f.stat().st_size,'sha256':digest(f)} for f in sorted(stage.rglob('*')) if f.is_file()}}
+        dump(stage/'release.json',result);check_store(stage);os.rename(stage,out);print('Sealed',len(result['payloads']),'hashed files at',out)
+    except BaseException:
+        shutil.rmtree(stage,ignore_errors=True);raise
+
+if __name__=='__main__':main()

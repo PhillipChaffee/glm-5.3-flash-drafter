@@ -1,0 +1,90 @@
+"""Check only the released final disposition projection, never peer responses or review workspaces."""
+
+import os
+from pathlib import Path
+
+from frozen_inputs import RELEASE_SHA, STRUCT_SHA, file_sha, query_dicts, read_json, require
+
+
+DOMAIN_LABEL = {"C": "code", "M": "math", "S": "stem", "G": "chat"}
+
+
+def final_dispositions(d, batch, selected, groups, raw_index):
+    """Compare the actual allowed prefix with a distinct, SHA-bound final decision table."""
+    used = []
+    receipt_path = batch / "selection_receipt.json"
+    if not receipt_path.is_file():
+        return {"status": "unproven", "reason": "No selection receipt binding the final disposition table."}, used
+    selection_receipt = read_json(receipt_path)
+    used.append(receipt_path)
+    require(selection_receipt["source"] == STRUCT_SHA and selection_receipt["frozen_family_release"] == RELEASE_SHA
+            and selection_receipt["fresh_tokens_delivered"] == selection_receipt["generated_responses"] ==
+            selection_receipt["jobs_submitted"] == 0, "selection receipt differs from CPU-only pinned reserve")
+    require(selection_receipt["selected_families"] == len(selected) and selection_receipt["selected_source_turns"] ==
+            sum(map(len, groups.values())), "selection receipt count mismatch")
+    inventory = batch / "candidate_dispositions.parquet"
+    if inventory.is_file():
+        used.append(inventory)
+        rows = query_dicts(d, """SELECT family_id,source_row,split,review_id,domain,prompt_len,first_hold,disposition
+                                 FROM read_parquet(?)""", [str(inventory)])
+        require(len(rows) == len({r["family_id"] for r in rows}), "duplicate family in candidate dispositions")
+        reserved = {r["source_row"]:r for r in rows if r["disposition"]=="reserved"}
+        require(len(reserved) == sum(r["disposition"]=="reserved" for r in rows) and set(reserved)==set(selected),
+                "candidate dispositions reserve a different set of families")
+        for n,r in reserved.items():
+            s = selected[n]
+            require((r["family_id"],r["split"],r["domain"]) == (s["family_id"],s["split"],s["opener_domain"]),
+                    "reserved family disposition differs from selection")
+            if r["first_hold"] is not None:
+                require(type(r["first_hold"]) is int and r["first_hold"] == len(groups[n]), "selected prefix crosses a recorded hold")
+            for k,k2 in (("review_id","review_id"),("first_hold","first_held_ordinal"),("prompt_len","prompt_len")):
+                if k2 in s:
+                    require(r[k]==s[k2], "reserved row provenance mismatch")
+    env = os.environ.get("OPB_FINAL_DISPOSITIONS")
+    files = [Path(env).resolve()] if env else []
+    files += [batch/p for p in ("reviewed_turns.parquet","final_dispositions.parquet","annotations/reviewed_turns.parquet",
+                                "evidence/reviewed_turns.parquet","review/reviewed_turns.parquet","reviews/reviewed_turns.parquet",
+                                "source_review/reviewed_turns.parquet","source_reviews/reviewed_turns.parquet")]
+    if batch.name == "final":
+        files.append(batch.parent/"compiled-reviews/reviewed_turns.parquet")
+    product = next((p for p in files if p.is_file()), None)
+    if not product:
+        return {"status":"unproven", "reason":"Missing compiled final disposition table matching selection_receipt.review_digest. Set OPB_FINAL_DISPOSITIONS to that product."}, used
+    require(product.name in {"reviewed_turns.parquet","final_dispositions.parquet"} and
+            file_sha(product) == selection_receipt["review_digest"], "wrong final disposition table/hash")
+    if product.is_relative_to(batch):
+        used.append(product)
+    # Read neither primary_label, reviewer, topics nor any per-reviewer file. NULL domain is itself the hold.
+    rows = query_dicts(d, """
+        SELECT kind,review_id,family_id,source_row,user_ordinal,user_text_sha256,case_sha256,
+               label,domain,review_resolution FROM read_parquet(?)
+        WHERE family_id IN (SELECT family_id FROM chosen)
+    """, [str(product)])
+    decisions = {}
+    for rec in rows:
+        key = rec["source_row"],rec["user_ordinal"]
+        require(key not in decisions and key[0] in selected and rec["family_id"]==selected[key[0]]["family_id"],
+                "duplicate or mismatched compiled final decision")
+        require(rec["label"] in set("CMSGHIEUL") and rec["domain"] == DOMAIN_LABEL.get(rec["label"]),
+                "final label has incompatible domain")
+        decisions[key] = rec
+    require(len(decisions) == sum(r["user_turns"] for r in raw_index.values()), "final decision count differs from full selected raw paths")
+    for n in selected:
+        d_counts = raw_index[n]["user_turns"]
+        require(d_counts and all((n,j) in decisions for j in range(d_counts)), "missing decision in selected source path")
+        held = next((j for j in range(d_counts) if decisions[n,j]["domain"] is None), d_counts)
+        require(held > 0 and held == len(groups[n]), "selected prefix differs from first ineligible/undecided case")
+        for selected_turn in groups[n]:
+            decided = decisions[n,selected_turn["user_ordinal"]]
+            require(decided["domain"] == selected_turn["domain"] and decided["label"] in DOMAIN_LABEL,
+                    "selected domain differs from bound final eligibility decision")
+            for k in ("kind","review_id","user_text_sha256","case_sha256","review_resolution"):
+                if k in selected_turn:
+                    val = selected_turn[k]
+                    require(decided[k] == (bytes(val).hex() if isinstance(val, (bytes,bytearray)) else val),
+                            "selected turn refers to a different final decision")
+                else:
+                    selected_turn[k] = decided[k]
+    return {"status":"verified_final_dispositions", "sha256":selection_receipt["review_digest"],
+            "resolved_source_addresses":len(decisions), "file":str(product),
+            "scope":"Released final code, identity and first hold checked; raw peer reviews were not read."}, used

@@ -1,0 +1,280 @@
+"""Offline, source-ordered accounting for the union of two original native journals."""
+
+from collections import Counter
+from pathlib import Path
+
+from glm_flash_drafter.features import CANONICAL_ARMS
+from gpu.modal_workers.calibration_contract import file_sha, read_json, require
+from gpu.modal_workers.native_capture import NativeCaptureReader
+from gpu.modal_workers.native_wave_imports import CAPTURE_RECIPE_SHA256
+
+SHARDS = ("shard-00", "shard-01")
+DOMAINS = ("code", "math", "stem", "chat")
+SETTLED = {"committed", "held", "rejected", "held_ancestor", "rejected_ancestor"}
+
+
+def states_by_turn(rows, turns, *, all_turns):
+    indexed = {}
+    for row in rows:
+        tid = row["turn_id"]
+        t = turns.get(tid)
+        require(
+            t is not None
+            and tid not in indexed
+            and row["shard"] == SHARDS[t.logical_shard]
+            and all(row[k] == v for k, v in t.address().items())
+            and t.split == "train",
+            "duplicate, foreign or changed source address/seed",
+        )
+        indexed[tid] = row
+    require(not all_turns or set(indexed) == set(turns), "missing frozen source outcomes")
+    return indexed
+
+
+def acknowledge(turn, row, origin, attempted, requests, counts):
+    attempts = row["attempts"]
+    require(len(attempts) <= 1, "duplicate attempt within one volume")
+    counts[origin + "_attempts"] += len(attempts)
+    for a in attempts:
+        if "finish_reason" in a:
+            counts[origin + "_finish_" + str(a["finish_reason"])] += 1
+        if "external_id" not in a:
+            counts["unacknowledged_intents"] += 1
+            continue
+        require(
+            bool(a["external_id"]) and bool(a["internal_id"]) and bool(a["invocation_id"]),
+            "incomplete engine identity",
+        )
+        for kind in ("internal_id", "external_id"):
+            key = (origin, a["invocation_id"], kind, a[kind])
+            require(key not in requests, "duplicate engine request within invocation")
+            requests.add(key)
+        attempted[SHARDS[turn.logical_shard]].add(turn.family_id)
+        counts[origin + "_acknowledged"] += 1
+    return len(attempts)
+
+
+def join_cohort(turns, prior_rows, tail_rows, retry_ids, accepted, checkpoint):
+    """Count a family once at first durable acknowledgment and each complete current reply once."""
+    prior = states_by_turn(prior_rows, turns, all_turns=True)
+    tail = states_by_turn(tail_rows, turns, all_turns=False)
+    interrupted = {k for k, r in prior.items() if r["state"] == "enqueued"}
+    require(
+        interrupted == set(retry_ids) and all(turns[k].user_ordinal == 0 for k in retry_ids),
+        "retry list differs from the externally terminated opening cohort",
+    )
+    old_accepted = {k for k, r in prior.items() if r["state"] == "committed"}
+    require(
+        old_accepted == {k for k, r in accepted.items() if r["origin"] == "v2"},
+        "missing, repeated or relabeled prior acceptance",
+    )
+    attempted = {s: set() for s in SHARDS}
+    requests, retries, states, counts = set(), set(), Counter(), Counter()
+    rows, accepted_invocations = [], {}
+    final_states = {}
+    for t in sorted(turns.values(), key=lambda x: (x.admission_order, x.user_ordinal)):
+        tid, p, n = t.turn_id, prior[t.turn_id], tail.get(t.turn_id)
+        old_n = acknowledge(t, p, "v2", attempted, requests, counts)
+        new_n = acknowledge(t, n, "tail", attempted, requests, counts) if n else 0
+        if n and p["state"] in SETTLED:
+            require(
+                p["state"] == "held" or (n["state"] == p["state"] and not new_n),
+                "tail overrides a settled prior branch",
+            )
+        if old_n and new_n:
+            require(tid in retry_ids and p["attempts"][0]["state"] == "enqueued", "unapproved repeat")
+            if "external_id" in n["attempts"][0]:
+                retries.add(tid)
+        if tid in old_accepted:
+            require(not new_n, "regenerated a V2 accepted turn")
+        parent = tid.rsplit(":t", 1)[0] + f":t{t.user_ordinal - 1}"
+        state = n["state"] if n else p["state"]
+        if t.user_ordinal and parent not in accepted:
+            require(not new_n and tid not in accepted, "attempted descendant without accepted parent")
+            parent_state = final_states[parent]
+            state = (
+                "held_ancestor"
+                if parent_state.startswith("held")
+                else "rejected_ancestor"
+                if parent_state.startswith("rejected")
+                else "awaiting_ancestor"
+            )
+        if tid in accepted:
+            info = accepted[tid]
+            source = p if info["origin"] == "v2" else n
+            require(
+                source
+                and source["state"] == "committed"
+                and len(source["attempts"]) == 1
+                and source["attempts"][0]["state"] == "committed"
+                and bool(source["attempts"][0].get("external_id"))
+                and source["attempts"][0]["output_tokens"]
+                == source["retained_positions"]
+                == info["positions"]
+                and source["attempts"][0]["invocation_id"] == info["generator"],
+                "retained record disagrees with original paid attempt",
+            )
+            accepted_invocations[tid] = info["generator"]
+            state = "committed"
+        require(
+            (state == "committed") == (tid in accepted),
+            "accounted accepted turn missing from native manifest",
+        )
+        final_states[tid] = state
+        states[state] += 1
+        rows.append(
+            {
+                **t.address(),
+                "shard": SHARDS[t.logical_shard],
+                "state": state,
+                "v2_attempts": p["attempts"],
+                "tail_attempts": n["attempts"] if n else [],
+                "retained_positions": accepted.get(tid, {}).get("positions", 0),
+            }
+        )
+    require(
+        checkpoint in old_accepted and not tail.get(checkpoint, {}).get("attempts"),
+        "first checkpoint repeated or lost",
+    )
+    counts.update(
+        retained_replies=len(accepted),
+        fresh_positions=sum(r["positions"] for r in accepted.values()),
+        attempted_families=sum(map(len, attempted.values())),
+    )
+    all_families = {t.family_id for t in turns.values()}
+    attempted_families = set.union(*attempted.values())
+    retained_families = {turns[tid].family_id for tid in accepted}
+    counts.update(
+        unattempted_families=len(all_families - attempted_families),
+        accepted_families=len(retained_families),
+        attempted_zero_yield_families=len(attempted_families - retained_families),
+    )
+    return {
+        "attempted_family_ids": {s: sorted(v) for s, v in attempted.items()},
+        "accepted_turn_invocations": accepted_invocations,
+        "counts": dict(counts),
+        "source_states": dict(states),
+        "frozen_candidate_turns_by_domain": dict(Counter(t.domain for t in turns.values())),
+        "authorized_retries": sorted(retry_ids),
+        "acknowledged_retries": sorted(retries),
+        "unresolved_external_openings": sorted(set(retry_ids) - retries),
+        "order": rows,
+    }
+
+
+def reopen_capture(manifest_root, turns, origins):
+    """Match every sealed record to its own marker, engine result, tensor and accepted ancestors."""
+    root = Path(manifest_root).resolve(strict=True)
+    manifest = read_json(root / "native-capture.json")
+    require(manifest["capture_recipe_sha256"] == CAPTURE_RECIPE_SHA256, "foreign combined native recipe")
+    records = manifest["records"]
+    require(
+        len(records) == len(origins) and {r["record_id"] for r in records} == set(origins),
+        "combined native record set differs from original accepted files",
+    )
+    accepted = {}
+    reader = NativeCaptureReader(root, CANONICAL_ARMS["A"])
+    try:
+        for i, combined in enumerate(records):
+            tid = combined["record_id"]
+            label, origin_root, record = origins[tid]
+            t = turns[tid]
+            require(
+                {**combined, "file": record["file"]} == record
+                and record["split"] == t.split == "train"
+                and (record["family"], record["domain"]) == (t.family_id, t.domain),
+                "changed native record or split",
+            )
+            path = origin_root / record["file"]
+            marker, intent, ack, final = (
+                read_json(path.with_name(n + ".json")) for n in ("accepted", "intent", "enqueued", "final")
+            )
+            require(
+                marker["turn_id"] == tid
+                and marker["file_sha256"] == record["file_sha256"] == file_sha(path)
+                and all(
+                    file_sha(path.with_name(n)) == marker[n]
+                    for n in ("intent.json", "enqueued.json", "final.json")
+                )
+                and ack["intent_sha256"] == marker["intent.json"]
+                and ack["external_id"] == final["request_id"]
+                and all(intent[k] == v for k, v in t.address().items()),
+                "unbound original engine attempt or connector",
+            )
+            sample = reader.read_sample(i)
+            p, y = final["prompt_token_ids"], final["output_token_ids"]
+            require(
+                sample.record_id == tid
+                and sample.token_ids == tuple(p + y)
+                and sample.loss_mask == (0,) * len(p) + (1,) * len(y)
+                and intent["prompt_token_ids"] == p
+                and final["finish_reason"] == "stop",
+                "incorrect original IDs or reply mask",
+            )
+            accepted[tid] = {
+                "origin": label,
+                "generator": intent["invocation_id"],
+                "publisher": marker["accepted_by_invocation"],
+                "positions": len(y),
+                "prompt_len": len(p),
+                "bytes": path.stat().st_size,
+                "file_sha256": record["file_sha256"],
+                "marker_sha256": file_sha(path.with_name("accepted.json")),
+                "parent_markers": intent["parent_markers"],
+                "continuity": intent["continuity"],
+            }
+        digest = reader.manifest_sha256
+    finally:
+        reader.close()
+    for tid, r in accepted.items():
+        t = turns[tid]
+        parents = [f"{t.family_id}:t{n}" for n in range(t.user_ordinal)]
+        require(
+            all(p in accepted for p in parents)
+            and r["parent_markers"] == [accepted[p]["marker_sha256"] for p in parents],
+            "combined capture lacks exact predecessor chain",
+        )
+    return accepted, digest
+
+
+def native_totals(turns, accepted):
+    domains = {d: {"retained_replies": 0, "fresh_positions": 0, "retained_tensor_bytes": 0} for d in DOMAINS}
+    by_shard = dict.fromkeys(SHARDS, 0)
+    by_family = Counter()
+    long, short, successors = [], [], []
+    for tid, r in accepted.items():
+        t = turns[tid]
+        row = domains[t.domain]
+        n = r["positions"]
+        row["retained_replies"] += 1
+        row["fresh_positions"] += n
+        row["retained_tensor_bytes"] += r["bytes"]
+        by_family[t.family_id] += n
+        by_shard[SHARDS[t.logical_shard]] += n
+        (long if r["prompt_len"] > 2048 else short).append(tid)
+        if t.user_ordinal and r["parent_markers"] and r["continuity"] not in (None, "", "opening"):
+            successors.append(tid)
+    positions = sum(by_family.values())
+    for row in domains.values():
+        row["actual_reply_percent"] = 100 * row["retained_replies"] / len(accepted) if accepted else None
+        row["actual_token_percent"] = 100 * row["fresh_positions"] / positions if positions else None
+    return {
+        "accepted_families": len(by_family),
+        "per_family_positions": dict(by_family),
+        "positions_by_shard": by_shard,
+        "retained_positions": positions,
+        "retained_replies": len(accepted),
+        "by_origin": {
+            k: {
+                "retained_replies": sum(r["origin"] == k for r in accepted.values()),
+                "fresh_positions": sum(r["positions"] for r in accepted.values() if r["origin"] == k),
+                "retained_tensor_bytes": sum(r["bytes"] for r in accepted.values() if r["origin"] == k),
+            }
+            for k in sorted({r["origin"] for r in accepted.values()})
+        },
+        "retained_tensor_bytes": sum(r["bytes"] for r in accepted.values()),
+        "by_domain": domains,
+        "long_inputs": sorted(long),
+        "short_inputs": sorted(short),
+        "compatible_successors": sorted(successors),
+    }

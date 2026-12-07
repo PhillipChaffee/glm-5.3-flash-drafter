@@ -1,0 +1,174 @@
+"""Build a source-backed CPU inventory. It does not label, split, select or generate."""
+
+from hashlib import file_digest, sha256
+from pathlib import Path
+import argparse
+import json
+import os
+import shutil
+import tempfile
+from urllib.request import urlopen
+
+import duckdb
+
+REV = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+BASE = "https://huggingface.co/api/datasets/mlabonne/open-perfectblend/tree/"
+SCHEMA = "structural-v1"
+EXPECTED_EXCLUSIONS = "16a43f2d137654bfc54538e2ec598e8f3168d85be125565d07c734239860fd5b"
+
+
+def digest(path):
+    with path.open("rb") as fp:
+        return file_digest(fp, "sha256").hexdigest()
+
+
+def dump(path, value):
+    path.write_text(json.dumps(value,indent=2,sort_keys=True) + "\n")
+
+
+def stats(cursor):
+    return dict(zip([x[0] for x in cursor.description], cursor.fetchone(), strict=True))
+
+
+def verify(version):
+    receipt = json.loads((version/"receipt.json").read_text())
+    assert receipt["source_revision"] == REV and receipt["schema"] == SCHEMA
+    for name, entry in receipt["files"].items():
+        path = version/name
+        assert path.stat().st_size == entry["bytes"] and digest(path) == entry["sha256"], name
+    file_list = [str(version/k) for k in sorted(receipt["files"]) if k.startswith("source/")]
+    d = duckdb.connect(config={"threads": 4})
+    rows = d.execute("SELECT count(*),sum(len(list_filter(conversations,lambda m: m.\"from\"='human'))) FROM read_parquet(?)",[file_list]).fetchone()
+    assert rows == (1420909,1884616)
+    row_file, turn_file = str(version/"source_rows.parquet"), str(version/"user_turns.parquet")
+    readback = d.execute("""SELECT (SELECT count(*) FROM read_parquet(?)), (SELECT count(*) FROM read_parquet(?)),
+                (SELECT count(*) FROM read_parquet(?) AS t ANTI JOIN read_parquet(?) AS r USING (source_row))""",
+                [row_file,turn_file,turn_file,row_file]).fetchone()
+    assert readback == (*rows,0)
+    assert d.execute("SELECT count(*) FROM read_parquet(?) WHERE pilot_opening_match",[row_file]).fetchone()[0]==2276
+    assert d.execute("SELECT count(*) FROM (SELECT source_row,user_ordinal FROM read_parquet(?) GROUP BY ALL HAVING count(*)!=1)",[turn_file]).fetchone()[0]==0
+    d.close()
+    return receipt["catalog_scan"]
+
+
+def build(inputs, parent, exclusion):
+    assert duckdb.__version__ == "2.0.1" and digest(exclusion) == EXPECTED_EXCLUSIONS
+    version = parent/(REV+"-"+SCHEMA)
+    if version.exists():
+        print("Read back the existing catalog:",json.dumps(verify(version),sort_keys=True))
+        return
+    parent.mkdir(parents=True,exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".building-",dir=parent))
+    try:
+        raw = stage/"source"
+        raw.mkdir()
+        with urlopen(f"{BASE}{REV}/data",timeout=15) as response:
+            upstream = sorted(json.load(response),key=lambda f:f["path"])
+        assert [e["path"] for e in upstream]==[f"data/train-{i:05d}-of-00006.parquet" for i in range(6)]
+        inventory, offsets, base = [], [], 0
+        d=duckdb.connect(config={"threads":4,"memory_limit":"4GB"})
+        for i, entry in enumerate(upstream):
+            name = Path(entry["path"]).name
+            src, dst = inputs/name, raw/name
+            assert src.stat().st_size==entry["size"] and digest(src)==entry["lfs"]["oid"], name
+            shutil.copyfile(src,dst)
+            n=d.execute("SELECT count(*) FROM read_parquet(?)",[str(dst)]).fetchone()[0]
+            inventory.append({"path":entry["path"],"sha256":entry["lfs"]["oid"],"bytes":entry["size"],"shard":i,"rows":n,"first_source_row":base})
+            offsets.append((str(dst),i,base))
+            base+=n
+        assert base==1420909
+        dump(stage/"source_manifest.json",{"repository":"mlabonne/open-perfectblend","revision":REV,"shards":inventory})
+        shutil.copyfile(exclusion,stage/"pilot_opening_exclusions.jsonl")
+        d.execute("CREATE TEMP TABLE offsets(filename VARCHAR, source_shard INTEGER, base BIGINT)")
+        d.executemany("INSERT INTO offsets VALUES (?, ?, ?)",offsets)
+        d.execute("""CREATE TEMP TABLE old AS SELECT source_row,opening_sha256 FROM read_json_auto(?)""",[str(exclusion)])
+        d.execute("""CREATE TEMP TABLE rows_index AS WITH x AS (
+              SELECT base+file_row_number AS source_row,source_shard,file_row_number AS row_in_shard,source,conversations,
+                     list_transform(conversations,lambda m:m."from") AS roles
+              FROM read_parquet(?,filename=true,file_row_number=true) JOIN offsets USING(filename)),
+            keyed AS (
+              SELECT source_row, source_shard,row_in_shard,source,
+                unhex(sha256(to_json(conversations))) AS conversation_sha256,
+                unhex(sha256(to_json(list_slice(conversations,1,list_position(roles,'human'))))) AS opening_sha256,
+                unhex(sha256(to_json(list_filter(conversations,lambda m: m."from" IS DISTINCT FROM 'gpt')))) AS source_request_path_sha256,
+                len(roles) AS n_messages,len(list_filter(roles,lambda role: role='human')) AS user_turns,
+                len(list_filter(roles,lambda role: role='gpt')) AS old_replies,
+                len(list_filter(roles,lambda role,i: role IS DISTINCT FROM if(i%2=1,'human','gpt')))>0 AS unexpected_role_sequence,
+                len(list_filter(conversations,lambda m: m."from"='human' AND (m.value IS NULL OR regexp_full_match(m.value,'[\\s\\p{Z}]*')))) AS blank_user_turns,
+                len(list_filter(conversations,lambda m: m."from"='gpt' AND (m.value IS NULL OR regexp_full_match(m.value,'[\\s\\p{Z}]*')))) AS blank_old_replies
+              FROM x)
+            SELECT keyed.*, old.source_row IS NOT NULL AS pilot_opening_match FROM keyed LEFT JOIN old USING(source_row)
+        """,[str(raw/"*.parquet")])
+        assert d.execute("SELECT count(*) FROM rows_index JOIN old USING(source_row) WHERE rows_index.opening_sha256 != unhex(old.opening_sha256)").fetchone()[0]==0
+        d.execute("""CREATE TEMP TABLE turns_index AS WITH x AS (
+                  SELECT base+file_row_number AS source_row, conversations
+                  FROM read_parquet(?, filename=true,file_row_number=true) JOIN offsets USING(filename)),
+                user_messages AS (
+                  SELECT source_row, CAST(pos-1 AS SMALLINT) AS source_message_index, m.value AS body
+                  FROM x, unnest(conversations) WITH ORDINALITY AS t(m,pos) WHERE m."from"='human')
+                SELECT source_row,source_message_index,CAST(row_number() OVER (PARTITION BY source_row ORDER BY source_message_index)-1 AS SMALLINT) AS user_ordinal,
+                       unhex(sha256(body)) AS user_text_sha256, length(body) AS user_chars,octet_length(encode(body)) AS user_utf8_bytes,
+                       (body IS NULL OR regexp_full_match(body,'[\\s\\p{Z}]*')) AS blank_user_text
+                FROM user_messages
+        """,[str(raw/"*.parquet")])
+        for table,name,order in (("rows_index","source_rows","source_row"),("turns_index","user_turns","source_row,user_ordinal")):
+            d.execute(f"COPY (SELECT * FROM {table} ORDER BY {order}) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)",[str(stage/(name+".parquet"))])
+        counts = stats(d.execute("""SELECT count(*) AS source_rows,count(DISTINCT source_row) AS unique_addresses,
+           count(DISTINCT conversation_sha256) AS distinct_complete_conversations,count(DISTINCT opening_sha256) AS distinct_exact_openings,
+           count(DISTINCT source_request_path_sha256) AS distinct_exact_request_paths,countif(user_turns>1) AS multi_user_rows,
+           countif(user_turns=1 AND old_replies=0) AS user_only_rows, sum(user_turns) AS user_messages,sum(old_replies) AS old_replies,
+           sum(blank_user_turns) AS blank_user_turns,sum(blank_old_replies) AS blank_old_replies,countif(blank_user_turns>0) AS rows_with_blank_user,
+           countif(unexpected_role_sequence) AS nonalternating_rows, countif(pilot_opening_match) AS pilot_opening_matched_rows FROM rows_index"""))
+        counts.update(stats(d.execute("""SELECT countif(row_count>1) AS openings_with_multiple_rows,
+               countif(paths>1) AS openings_with_multiple_request_paths,
+               sum(paths) AS distinct_paths_counted_by_opening FROM
+             (SELECT opening_sha256,count(*) AS row_count,count(DISTINCT source_request_path_sha256) AS paths
+              FROM rows_index GROUP BY opening_sha256)""")))
+        role_counts = d.execute("""SELECT m."from", count(*) FROM read_parquet(?),unnest(conversations) t(m) GROUP BY 1 ORDER BY 1""",[str(raw/"*.parquet")]).fetchall()
+        assert dict(role_counts)=={'human':1884616, 'gpt':1822492}
+        assert counts["unique_addresses"]==counts["distinct_complete_conversations"]==1420909
+        assert (counts["distinct_exact_openings"],counts["pilot_opening_matched_rows"])==(888588,2276)
+        assert d.execute("SELECT count(*) FROM turns_index WHERE blank_user_text").fetchone()[0]==counts["blank_user_turns"]
+        # Compare indexed slots back to their original nested messages at deterministic addresses.
+        verified,errors=d.execute("""WITH checkpoints AS (
+            SELECT * FROM turns_index WHERE source_row % 2003 = 0 OR source_row IN (0,1420908)),
+            original AS (SELECT base+file_row_number AS source_row,conversations FROM
+            read_parquet(?,filename=true,file_row_number=true) JOIN offsets USING(filename))
+            SELECT count(*),countif(m."from"!='human' OR sha256(m.value)!=lower(hex(user_text_sha256))) FROM
+            (SELECT c.*, conversations[c.source_message_index+1] AS m FROM checkpoints c JOIN original USING(source_row))
+            """,[str(raw/"*.parquet")]).fetchone()
+        assert verified>700 and errors==0
+        d.close()
+        dump(stage/"schema.json",{"schema":SCHEMA,"catalog_contains":"Structural input inventory only; no semantic eligibility, family split, tranche admission, generated data or feature tensors.",
+                "source_locator":"Zero-based source_shard, row_in_shard in sorted source_manifest.json; source_row is the prefix sum plus row_in_shard.",
+                "user_turn_locator":"(source_row, user_ordinal); source_message_index addresses the original ordered message list. All indices zero-based.",
+                "identity_encoding":"SHA-256 of DuckDB 2.0.1 to_json of unmodified ordered {from,value} structs; compare against versioned fixtures before porting.",
+                "source_request_path_sha256":"Same encoding as conversation digest, but omit historical gpt messages. A candidate regrouping key only. Never proves that a follow-up remains valid.",
+                "user_text_sha256":"SHA-256 of original UTF-8 user text; no trim for identity. blank_* checks null or entirely RE2 ASCII whitespace/Unicode separator characters.",
+                "pilot_opening_match":"Historical exact opening match from pinned exclusion receipt; not a full semantic or benchmark decontamination flag."})
+        file_hashes={str(p.relative_to(stage)):{"bytes":p.stat().st_size,"sha256":digest(p)} for p in sorted(stage.rglob("*")) if p.is_file()}
+        for e in inventory:
+            f=file_hashes["source/"+Path(e['path']).name]
+            assert f=={"bytes":e["bytes"],"sha256":e["sha256"]}
+        receipt={"source_revision":REV,"schema":SCHEMA,"duckdb":duckdb.__version__,"catalog_scan":counts,
+                "roles":dict(role_counts),"independent_locator_comparison":{"user_messages_compared":verified,"mismatches":errors},
+                "files":file_hashes,"build_script_sha256":sha256(Path(__file__).read_bytes()).hexdigest()}
+        dump(stage/"receipt.json",receipt)
+        verify(stage)
+        os.rename(stage,version)
+    except BaseException:
+        shutil.rmtree(stage,ignore_errors=True)
+        raise
+    print("Published structural research catalog",version)
+    print(json.dumps(receipt["catalog_scan"],indent=2,sort_keys=True))
+    print("bytes:",json.dumps({k:v["bytes"] for k,v in file_hashes.items() if k.endswith("parquet") and not k.startswith("source/")}))
+    print("source message locators independently compared:",verified)
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--raw-dir",required=True,type=Path)
+    parser.add_argument("--artifact-dir",required=True,type=Path)
+    parser.add_argument("--pilot-exclusions",required=True,type=Path)
+    args=parser.parse_args()
+    build(args.raw_dir.resolve(),args.artifact_dir.resolve(),args.pilot_exclusions.resolve())

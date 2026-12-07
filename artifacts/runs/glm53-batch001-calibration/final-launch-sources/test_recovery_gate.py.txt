@@ -1,0 +1,39 @@
+"""Drive the prerecovery gate with real collector-format receipts, including independent negative controls."""
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace as NS
+from pilot_recovery_gate import accepted_checkpoint
+
+root=Path(__file__).resolve().parent/"new-schema-fixture/capture"
+queue_path=Path("/tmp/opencode-scratch/combined-regen-capture/collector-69640/queues/shard-00.json")
+queue=json.loads(queue_path.read_bytes());qsha=hashlib.sha256(queue_path.read_bytes()).hexdigest()
+marker,=root.glob("shard-00/turns/5de3a*:t0/attempt-0001/accepted.json")
+intent=json.loads((marker.parent/"intent.json").read_bytes())
+inv=intent["invocation_id"];idir=root/"shard-00/invocations"/inv
+end=json.loads((idir/"end.json").read_bytes())
+ticket={"capture_id":intent["capture_id"],"call":"offline","lease_id":"offline-lease"}
+names=[root/"shard-00/owner.json",idir/"start.json",idir/"end.json",*(p for p in marker.parent.iterdir() if p.is_file())]
+content={"capture/"+p.relative_to(root).as_posix():p for p in names}
+
+class Snapshot:
+    def __init__(self,*,drop=False,corrupt=False):self.drop=drop;self.corrupt=corrupt
+    def listdir(self,folder,*,recursive):
+        return [NS(type=NS(name="FILE"),path=n,size=p.stat().st_size) for n,p in content.items() if not(self.drop and n.endswith("accepted.json"))]
+    def read_file(self,name):
+        data=content[name].read_bytes()
+        if self.corrupt and name.endswith("/intent.json"):data=data.replace(b'"split":"train"',b'"split":"other"')
+        yield data
+
+def check(v,t,res):
+    return accepted_checkpoint(v,queue,qsha,t,{"result":res},intent["capture_recipe_sha256"])
+s=check(Snapshot(),ticket,end)
+assert s["marker_sha256"]==hashlib.sha256(marker.read_bytes()).hexdigest() and s["preresume_transfer_bytes"]<4*2**20
+for vol,t,res in [(Snapshot(drop=True),ticket,end),(Snapshot(corrupt=True),ticket,end),(Snapshot(),{**ticket,"capture_id":"foreign"},end),
+                  (Snapshot(),ticket,{**end,"observed_committed_turns":2}),(Snapshot(),ticket,{**end,"status":"complete"}),
+                  (Snapshot(),ticket,{**end,"accepted_events":[{**end["accepted_events"][0],"marker_sha256":"0"*64}]})]:
+    try:check(vol,t,res)
+    except ValueError:pass
+    else:raise AssertionError("incorrect recovery signal admitted the next phase")
+print(json.dumps({"actual_remote_calls":0,"scope":"collector fixture, real committed bytes","marker_sha256":s["marker_sha256"],
+                  "turn_id":s["turn_id"],"peek_bytes":s["preresume_transfer_bytes"],"rejected_controls":6}))

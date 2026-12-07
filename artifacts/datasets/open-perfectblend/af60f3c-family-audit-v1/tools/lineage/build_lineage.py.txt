@@ -1,0 +1,131 @@
+"""Build exact source-parent relationships. All joins use the unmodified original strings."""
+
+import argparse
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import duckdb
+
+from common import META, MM_FILE, OUTPUTS, ROOT, SNAPSHOT, UI_FILE, ULTRA, dump, validate_inputs
+from lineage_metrics import measure
+from recover_texts import build_math_body_evidence, build_text_evidence
+
+
+def load(d, snapshot):
+    manifest = json.loads((snapshot / "source_manifest.json").read_text())
+    shards = [(str(snapshot / "source" / Path(s["path"]).name), s["shard"], s["first_source_row"])
+              for s in manifest["shards"]]
+    d.execute("CREATE TEMP TABLE offsets(filename VARCHAR,source_shard INTEGER,base BIGINT)")
+    d.executemany("INSERT INTO offsets VALUES (?,?,?)", shards)
+    # A parameterized CREATE VIEW is not supported; table-function variables are bound as values.
+    d.execute("SET VARIABLE raw_glob=?", [str(snapshot / "source/*.parquet")])
+    d.execute("""CREATE TEMP VIEW raw AS SELECT base+file_row_number source_row,source_shard,
+          file_row_number row_in_shard,source,conversations
+        FROM read_parquet(getvariable('raw_glob'),filename=true,file_row_number=true) JOIN offsets USING(filename)""")
+    d.execute("SET VARIABLE index_path=?", [str(snapshot / "source_rows.parquet")])
+    d.execute("CREATE TEMP VIEW opb_index AS FROM read_parquet(getvariable('index_path'))")
+    d.execute("""CREATE TEMP TABLE topic AS SELECT source_row,source,source_shard,row_in_shard,
+          conversations[1].value q,conversations[2].value answer,
+          unhex(sha256(q)) q_sha,unhex(sha256(answer)) answer_sha,
+          unhex(sha256(to_json(conversations))) conversation_sha,
+          len(conversations)=2 AND conversations[1]."from"='human' AND conversations[2]."from"='gpt' pair_shape
+        FROM raw WHERE source IN (?,?)""", [META, ULTRA])
+    assert d.execute("""WITH ix AS (FROM opb_index WHERE source IN (?,?)), turns AS (
+         SELECT * FROM read_parquet(?) WHERE user_ordinal=0)
+        SELECT count(*)=count(DISTINCT t.source_row) AND count(*)=count(DISTINCT ix.source_row)
+          AND bool_and(t.source=ix.source AND t.source_shard=ix.source_shard AND t.row_in_shard=ix.row_in_shard
+                   AND t.conversation_sha=ix.conversation_sha256 AND t.pair_shape AND ix.n_messages=2
+                   AND t.q_sha IS NOT DISTINCT FROM turns.user_text_sha256)
+          AND count(*)=count(turns.source_row) AND count(*)=658309
+        FROM topic t FULL JOIN ix USING(source_row) LEFT JOIN turns ON turns.source_row=t.source_row""",
+        [META, ULTRA, str(snapshot / "user_turns.parquet")]).fetchone()[0]
+    d.execute("""CREATE TEMP TABLE mm AS SELECT ordinality-1 upstream_row,* EXCLUDE(ordinality) FROM read_json(
+          ?,format='array',columns={query:'VARCHAR',response:'VARCHAR',type:'VARCHAR',original_question:'VARCHAR'})
+          WITH ORDINALITY""", [str(MM_FILE)])
+    d.execute("""CREATE TEMP TABLE ui AS SELECT file_row_number upstream_row,* EXCLUDE(file_row_number)
+        FROM read_parquet(?,file_row_number=true)""", [str(UI_FILE)])
+    d.execute("""CREATE TEMP TABLE parents AS SELECT *,unhex(sha256(q)) q_sha,unhex(sha256(answer)) answer_sha
+        FROM (SELECT ? source,upstream_row,query q,response answer,'text:'||sha256(original_question) parent_key FROM mm
+              UNION ALL SELECT ?,upstream_row,instruction,response,'ultrainteract:'||parent_id FROM ui)""",
+              [META, ULTRA])
+
+
+def build_relations(d):
+    # These predicates are for holds, never keys. No trimmed/lowercased value participates in a join.
+    d.execute(r"""CREATE MACRO is_placeholder(s) AS (
+        s IS NULL OR regexp_full_match(s,'[\s\p{P}\p{Z}]*')
+        OR regexp_full_match(lower(trim(s)),
+          '(unknown|none|null|nil|nan|n/?a|tbd|placeholder|question|original_question|missing|\[removed\]|\[deleted\])'))""")
+    d.execute(r"""CREATE MACRO has_unsafe_bytes(s) AS (
+        contains(s,chr(65533)) OR regexp_matches(s,'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]'))""")
+    build_text_evidence(d)
+    d.execute("""CREATE TEMP TABLE pair_probes AS SELECT t.source_row,p.upstream_row,p.parent_key,
+               (t.q=p.q AND t.answer=p.answer) exact_strings
+        FROM topic t JOIN parents p ON t.source=p.source AND t.q_sha=p.q_sha AND t.answer_sha=p.answer_sha""")
+    d.execute("""CREATE TEMP TABLE candidates AS SELECT * EXCLUDE(exact_strings) FROM pair_probes WHERE exact_strings""")
+    d.execute("""CREATE TEMP TABLE per_row AS SELECT source_row,count(*) n_candidates,count(parent_key) n_keyed,
+               count(DISTINCT parent_key) n_parents,min(parent_key) parent_key
+        FROM candidates GROUP BY source_row""")
+    # Individually unambiguous pairs can still disagree on the parent of the identical opening.
+    d.execute("""CREATE TEMP TABLE conflicting_openings AS SELECT q_sha,q FROM topic JOIN candidates USING(source_row)
+        GROUP BY q_sha,q HAVING count(DISTINCT parent_key)>1""")
+    d.execute("""CREATE TEMP TABLE decision AS SELECT t.source_row,t.source,p.parent_key,
+      CASE
+        WHEN NOT t.pair_shape THEN 'known:unsupported_source_shape'
+        WHEN p.source_row IS NULL THEN 'unknown:no_exact_query_answer_match'
+        WHEN p.n_parents>1 THEN 'unknown:multiple_exact_parents'
+        WHEN p.n_keyed<p.n_candidates THEN 'unknown:missing_parent_on_exact_match'
+        WHEN c.q_sha IS NOT NULL THEN 'known:incompatible_parents_for_identical_opening'
+        WHEN starts_with(p.parent_key,'ultrainteract:') AND
+             (NOT regexp_full_match(split_part(p.parent_key,':',2),'[0-9a-f]{64}') OR
+              split_part(p.parent_key,':',2)=repeat(left(split_part(p.parent_key,':',2),1),64))
+             THEN 'known:malformed_or_placeholder_parent_id'
+        WHEN e.parent_key IS NOT NULL AND is_placeholder(e.parent_text) THEN 'known:placeholder_parent_text'
+        WHEN e.parent_key IS NOT NULL AND has_unsafe_bytes(e.parent_text) THEN 'known:unsafe_parent_text_bytes'
+        WHEN is_placeholder(t.q) THEN 'known:blank_or_placeholder_opening'
+        WHEN has_unsafe_bytes(t.q) THEN 'known:unsafe_opening_text_bytes'
+        WHEN is_placeholder(t.answer) AND regexp_full_match(t.answer,'[\\s\\p{Z}]*')
+             THEN 'known:blank_historical_answer'
+        ELSE NULL END AS reason
+      FROM topic t LEFT JOIN per_row p USING(source_row) LEFT JOIN text_evidence e ON e.parent_key=p.parent_key
+      LEFT JOIN conflicting_openings c ON c.q_sha=t.q_sha AND c.q=t.q""")
+    build_math_body_evidence(d)
+    assert d.execute("""SELECT count(*)=count(DISTINCT source_row) AND
+          count(*)=(SELECT count(*) FROM topic) AND countif(reason IS NULL AND parent_key IS NULL)=0 FROM decision""").fetchone()[0]
+    assert d.execute("SELECT count(*)=count(DISTINCT (source_row,upstream_row)) FROM candidates").fetchone()[0]
+
+
+def build(snapshot, output):
+    assert duckdb.__version__ == "2.0.1"
+    examples = validate_inputs(snapshot)
+    assert output == ROOT or output.is_relative_to(ROOT)
+    output.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output, prefix=".lineage-build-") as temp:
+        with duckdb.connect(str(Path(temp) / "build.duckdb"), config={
+            "threads": 2, "memory_limit": "3GB", "temp_directory": str(Path(temp) / "spill")}) as d:
+            load(d, snapshot)
+            build_relations(d)
+            metrics = measure(d, examples)
+            # A total order and one writer pin row-group layout as well as row identity.
+            d.execute("SET threads=1")
+            for name, (select, order) in OUTPUTS.items():
+                filename = name + ".parquet"
+                path = Path(temp) / filename
+                d.execute(f"COPY ({select} ORDER BY {order}) TO ? "
+                          "(FORMAT PARQUET,COMPRESSION ZSTD,ROW_GROUP_SIZE 65536)", [str(path)])
+                metric_count = d.execute(f"SELECT count(*) FROM ({select})").fetchone()[0]
+                assert d.execute("SELECT count(*) FROM read_parquet(?)", [str(path)]).fetchone()[0] == metric_count
+                metrics.setdefault("output_rows", {})[filename] = metric_count
+        for name in OUTPUTS:
+            (Path(temp) / (name + ".parquet")).replace(output / (name + ".parquet"))
+        dump(output / "build_metrics.json", metrics)
+    print(json.dumps(metrics["output_rows"], sort_keys=True), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", type=Path, default=SNAPSHOT)
+    parser.add_argument("--out", type=Path, default=ROOT)
+    args = parser.parse_args()
+    build(args.snapshot.resolve(), args.out.resolve())

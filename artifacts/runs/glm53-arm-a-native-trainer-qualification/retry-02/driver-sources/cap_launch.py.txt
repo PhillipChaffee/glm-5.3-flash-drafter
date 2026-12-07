@@ -1,0 +1,184 @@
+"""One explicit future dispatch. Admission only reads the separately managed canonical budget."""
+import datetime
+import signal
+import time
+from contextlib import contextmanager
+from decimal import Decimal as D
+from importlib.metadata import version
+from pathlib import Path
+import cap_contract as c
+
+CONTROL = c.HERE / "control"
+LEDGER = c.HIST / "budget.json"
+RATES = {"h200_gpu_second": ".001386", "cpu_core_second": ".0000131", "ram_gib_second": ".00000222",
+         "storage_gib_month": ".09", "egress_gib": ".10"}
+
+
+def plan():
+    stage = c.frozen_stage()
+    recipe = c.capture_recipe(stage)
+    return dict(run_id=c.RUN, capture_recipe_sha256=c.sha(c.canonical(recipe)), volume=c.VOLUME, environment="main",
+                stage_sha256=c.STAGE_DIGEST, approved_scope="one ephemeral TP4 call; one independent Volume get",
+                script_hashes={f: c.digest(c.HERE / f) for f in
+                               ("qualification", "cap_launch.py", "cap_readback.py", "cap_teacher.py", "qualify.py")},
+                rates=RATES, max_gpu_functions=1, startup_timeout_s=c.STARTUP, timeout_s=c.LIMIT,
+                teardown_allowance_s=c.TAIL, write_window_s=c.WRITE_WINDOW, per_turn_tensor_bytes=c.MAX_FILE,
+                max_volume_bytes=c.MAX_TOTAL, max_json_bytes=c.MAX_JSON, compute_bound_usd=str(c.COMPUTE_BOUND),
+                one_month_storage_usd=".18", egress_with_SDK_retries_usd="1.00", other_allowance_usd=".25",
+                whole_incremental_hard_cap_usd=str(c.HARD_CAP), proposed_cumulative_cap_usd=str(c.CUMULATIVE_CAP),
+                max_retention_days=30, training_budget_usd="0", automatically_chain=False)
+
+
+def money(value):
+    x = D(str(value))
+    c.require(x.is_finite() and x >= 0, "invalid budget/rate amount")
+    return x
+
+
+def timestamp(value):
+    x = datetime.datetime.fromisoformat(value)
+    c.require(x.utcoffset() == datetime.timedelta(0), "explicit UTC timestamp required")
+    return x.timestamp()
+
+
+def admit(approval, ledger, ledger_digest, now, *, starting):
+    p = plan()
+    required = {"decision": "authorize-one-native-qualification", "run_id": c.RUN, "experiment_id": c.EXPERIMENT,
+                "plan_sha256": c.sha(c.canonical(p)), "ledger_sha256": ledger_digest, "volume": c.VOLUME,
+                "incremental_hard_cap_usd": str(c.HARD_CAP), "cumulative_cap_usd": str(c.CUMULATIVE_CAP),
+                "retention_max_days": 30, "provider_billing_and_idle_capacity_checked": True,
+                "authoritative_reservation_exclusive": True, "one_readback_only": True, "training_authorized": False}
+    c.require(all(approval.get(key) == value for key, value in required.items()), "missing or mismatched explicit approval")
+    for field in ("authorized_by", "authorization_ref", "billing_evidence_ref", "retention_owner"):
+        c.require(isinstance(approval.get(field), str) and approval[field].strip() and
+                  "<" not in approval[field], "named external approval/billing/retention evidence required")
+    c.require(type(approval["turn_limit"]) is int and approval["turn_limit"] in (1, 2), "invalid approved turn count")
+    issued, expires = timestamp(approval["issued_utc"]), timestamp(approval["expires_utc"])
+    c.require(issued <= now < expires <= issued + c.STARTUP + c.LIMIT + c.TAIL + 600, "expired, future or overlong approval")
+    if starting:
+        c.require(now - issued <= 300 and expires - now >= c.STARTUP + c.LIMIT + c.TAIL + 400,
+                  "approval too old or insufficient time to capture and retrieve")
+    c.require(approval["rates_checked_utc"] and issued - 300 <= timestamp(approval["rates_checked_utc"]) <= now and
+              approval["rate_usd"].keys() == RATES.keys() and
+              all(money(approval["rate_usd"][k]) <= money(v) for k, v in RATES.items()), "unsafe or stale rates")
+    cap = money(ledger["cap_usd"])
+    spent = money(ledger["spent_usd"])
+    storage = money(ledger["storage_gib"]) * D(".09")
+    c.require(ledger["experiment_id"] == c.EXPERIMENT and cap == c.CUMULATIVE_CAP and
+              spent >= c.EXPECTED_SPENT - D(".00000001"), "historical ledger reset or cumulative ceiling differs")
+    c.require(any(money(x["new_cap_usd"]) == cap and x["reason"].strip() for x in ledger["cap_approvals"]),
+              "missing existing cap increase approval")
+    active = ledger["reservations"]
+    c.require(set(active) == {c.RUN} and active[c.RUN]["stage"] == "stage_4" and
+              money(active[c.RUN]["estimated_usd"]) == c.HARD_CAP and
+              c.RUN not in [x["run_id"] for x in ledger["completed_runs"]], "missing exclusive whole-run reservation")
+    c.require(spent + storage + c.HARD_CAP <= cap, "insufficient headroom including storage and reservations")
+    c.require(issued - 600 <= timestamp(active[c.RUN]["reserved_at"]) <= now, "stale or future reservation")
+    c.require(c.COMPUTE_BOUND + D(".18") + D("1.00") + D(".25") <= c.HARD_CAP, "components exceed hard cap")
+    return p
+
+
+def authorized(approval_path, starting):
+    c.require(approval_path is not None, "explicit approval file required; nothing submitted")
+    c.require(approval_path.resolve(strict=True).parent == c.HERE, "approval must be supplied in this scratch unit")
+    c.require(0 < approval_path.stat().st_size <= c.MAX_JSON, "invalid approval file size")
+    data = approval_path.read_bytes()
+    approval = c.loads(data)
+    raw = LEDGER.read_bytes()
+    p = admit(approval, c.loads(raw), c.sha(raw), time.time(), starting=starting)
+    return approval, p, c.sha(data)
+
+
+@contextmanager
+def alarm(seconds):
+    def expired(*_):
+        raise TimeoutError("local wall-clock deadline")
+    old = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, max(.01, seconds))
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def modal_client():
+    c.require(version("modal") == "1.5.3", "unsupported launcher SDK")
+    import modal
+    return modal
+
+
+def submit(approval_path):
+    approval, p, approval_sha = authorized(approval_path, starting=True)
+    for name, wanted in c.ASSETS.items():
+        c.require(c.digest(c.HERE / "assets" / name) == wanted, "staged asset differs: " + name)
+    modal = modal_client()
+    CONTROL.mkdir(exist_ok=True)
+    # Survives timeouts, Ctrl-C, ambiguous responses and process restarts. Never retry a claim.
+    c.put_json(CONTROL / "submit.intent.json", {"approval_sha256": approval_sha,
+               "plan": p, "claimed_at": time.time(), "turn_limit": approval["turn_limit"]})
+    launched = time.time()
+    start_by = launched + c.STARTUP
+    finish_by = launched + c.STARTUP + c.LIMIT
+    call = None
+    with alarm(c.STARTUP):
+        # Only this explicitly authorized branch can write to a remote service or spawn a function.
+        output = modal.Volume.from_name(c.VOLUME, environment_name="main", version=2, create_if_missing=True)
+        output.hydrate()
+        c.require(not output.listdir("/"), "dedicated output volume is not empty; no retry or overwrite")
+        weights = modal.Volume.from_name(c.WEIGHTS_VOLUME, environment_name="main", create_if_missing=False)
+        weights.hydrate()
+        c.require(weights.object_id == c.WEIGHTS_ID, "wrong weights volume ID")
+        image = modal.Image.from_id(c.IMAGE)
+        for rel in (*c.WORKER_FILES, "stage.json", *("assets/" + name for name in c.ASSETS)):
+            image = image.add_local_file(c.HERE / rel, "/root/" + rel, copy=False)
+        from cap_worker import execute_allocation
+        app = modal.App(c.RUN, include_source=False)
+        worker = app.function(image=image, gpu="H200:4", cpu=(8, 8), memory=(96 * 1024, 96 * 1024),
+                              min_containers=0, buffer_containers=0, max_containers=1, scaledown_window=2,
+                              single_use_containers=True, retries=0, timeout=c.LIMIT, startup_timeout=c.STARTUP,
+                              serialized=True, include_source=False, volumes={"/weights": weights.read_only(), "/capture": output},
+                              env={"VLLM_DEEP_GEMM_WARMUP": "skip", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                                   "HF_HUB_DISABLE_TELEMETRY": "1", "TOKENIZERS_PARALLELISM": "false",
+                                   "PYTHONPATH": "/root"})(execute_allocation)
+    ticket = {"run_id": c.RUN, "turn_limit": approval["turn_limit"], "recipe": p["capture_recipe_sha256"],
+              "hard_cap_usd": str(c.HARD_CAP), "launched_at": launched, "start_before": start_by,
+              "finish_before": finish_by, "volume_id": output.object_id, "approval_sha256": approval_sha}
+    remote_finished = False
+    # Unattached Apps never continue intentionally after a launcher disconnects.
+    try:
+        with alarm(finish_by + c.TAIL - time.time()), app.run(environment_name="main", detach=False):
+            c.require(authorized(approval_path, starting=True) == (approval, p, approval_sha),
+                      "authorization changed during setup")
+            c.require(time.time() < start_by - 30, "unsafe App/queue delay; no GPU call submitted")
+            c.put_json(CONTROL / "app.json", {"app": app.app_id, "volume_id": ticket["volume_id"],
+                       "run_id": c.RUN, "recipe": ticket["recipe"], "start_before": start_by, "finish_before": finish_by})
+            try:
+                call = worker.spawn(ticket)
+                c.put_json(CONTROL / "call.json", {"app": app.app_id, "call": call.object_id, **ticket})
+                while time.time() < finish_by:
+                    try:
+                        result = call.get(timeout=min(20, max(.01, finish_by - time.time())))
+                    except TimeoutError as exc:
+                        if type(exc) is not TimeoutError:
+                            raise
+                        continue
+                    c.require(result["run_id"] == c.RUN and result["volume_id"] == ticket["volume_id"] and
+                              result["recipe"] == ticket["recipe"], "unexpected remote result identity")
+                    remote_finished = True
+                    c.put_json(CONTROL / "worker-result.json", result)
+                    break
+                c.require(remote_finished, "whole allocation deadline; cancelling")
+            finally:
+                if call is not None and not remote_finished:
+                    call.cancel(terminate_containers=True)
+        c.put_json(CONTROL / "closed.json", {"call": call.object_id, "worker_returned": remote_finished})
+    finally:
+        print("Leave the reservation in place for the separate Volume get and billing reconciliation.", flush=True)
+    print("Worker result:", result["status"], "— independent readback is required.")
+
+
+def verify_pins_for_sealer():
+    sha = c.digest(c.REPO / "gpu/modal_workers/native_capture.py")
+    c.require(sha == "0834a75f3e5d316b91faee6daa259cbc338167b42320acf772baf8e7a6e5bd7d",
+              "native reader changed since c1b6c149; review before sealing")

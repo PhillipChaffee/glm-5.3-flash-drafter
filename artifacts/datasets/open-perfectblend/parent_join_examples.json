@@ -1,0 +1,25 @@
+{
+  "blend_revision": "af60f3c18201652a83a93f46fcfee1b646ba3df7",
+  "examples": {
+    "metamath": {
+      "blend_source_row": 1,
+      "upstream_row": 118851,
+      "upstream_revision": "aa4f34d3d2d3231299b5b03d9b3e5a20da45aa18",
+      "provider": "meta-math/MetaMathQA",
+      "url": "https://datasets-server.huggingface.co/rows?dataset=meta-math%2FMetaMathQA&config=default&split=train&offset=118851&length=1",
+      "joined_query_and_source_answer": true,
+      "parent_field": "original_question",
+      "parent_field_populated": true
+    },
+    "ultrainteract": {
+      "blend_source_row": 2,
+      "upstream_row": 8470,
+      "upstream_revision": "2b102e45f52d1f28b69db810e0d2f48db456272e",
+      "provider": "openbmb/UltraInteract_sft",
+      "url": "https://datasets-server.huggingface.co/rows?dataset=openbmb%2FUltraInteract_sft&config=default&split=train&offset=8470&length=1",
+      "joined_query_and_source_answer": true,
+      "parent_field": "parent_id",
+      "parent_field_populated": true
+    }
+  }
+}

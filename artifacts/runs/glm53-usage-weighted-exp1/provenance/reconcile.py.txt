@@ -1,0 +1,74 @@
+import collections
+import datetime
+import decimal
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+from glm_flash_drafter.budget import BudgetLedger, MODAL_TOPOLOGIES, StageTopology
+from gpu.modal_workers.common import atomic_write_json
+
+EXP="glm53-usage-weighted-exp1"
+H200_S=0.001386
+CPU_S=0.0000131
+MEM_S=0.00000222
+def filtered_billing(app_id):
+    now=datetime.datetime.now(datetime.UTC)
+    end=(now.date()+datetime.timedelta(days=1)).isoformat()
+    cmd=["/Users/phillipchaffee/.local/bin/modal","billing","report","--start","2026-12-02",
+         "--end",end,"-r","h","--show-resources","--json"]
+    data=json.loads(subprocess.check_output(cmd,text=True))
+    def get(r,key):return r.get(key,r.get(key.replace("_"," ").title()))
+    return [{"resource":get(r,"resource"),"cost":str(get(r,"cost")),"interval":get(r,"interval_start")}
+            for r in data if get(r,"object_id")==app_id]
+
+def main(path,at_end):
+    j=lambda f:json.loads((path/f).read_text())
+    ledger=BudgetLedger(path/"budget.json",experiment_id=EXP)
+    assert ledger.summary().cap_usd==125 and not ledger.summary().active_reservations
+    raw=j("budget.json"); entries={r['run_id']:r for r in raw['completed_runs']}
+    def post(id,elapsed,gpu,cpu,storage=0):
+        if id in entries:return
+        if gpu+cpu+storage*.09<=1e-12:return
+        stage="usage_weighted_reconciliation"
+        MODAL_TOPOLOGIES[stage]=StageTopology(stage,"cpu",0,.01)
+        ledger.reserve_run(id,stage,max(.001,gpu+cpu+storage*.09),experiment_id=EXP)
+        ledger.record_actual(id,elapsed,gpu,cpu,storage,experiment_id=EXP)
+    offline=j("prepare_call.json")["app"]
+    scope={offline:{"name":"offline","ids":['prepare_v1',*[f'offline_{a}_v1' for a in 'AGB']]}}
+    if (path/'retry_ag_calls.json').is_file():
+        assert (path/'retry_ag_consolidation.json').is_file()
+        scope[j('retry_ag_calls.json')['app']]={'name':'retry_ag','ids':['offline_A_v2','offline_G_v2']}
+    training_seconds=sum(entries[n]["elapsed_seconds"] for n in scope[offline]["ids"] if n!='prepare_v1')
+    correction=training_seconds*H200_S-sum(entries[n]["gpu_usd"] for n in scope[offline]["ids"])
+    post("correct_offline_h200_list_rate",0,max(0,correction),0)
+    scope[offline]["ids"].append("correct_offline_h200_list_rate")
+    if at_end:
+        for name in ["evidence_audit_v1","serving_v1"]:
+            if (path/(name+"_call.json")).is_file() and name in entries:
+                scope[j(name+"_call.json")['app']]={"name":name,"ids":[name]}
+    snapshots={}
+    for app_id,rec in scope.items():
+        bill=filtered_billing(app_id); totals=collections.Counter()
+        for row in bill:totals[row['resource']]+=float(row['cost'])
+        gpu=sum(v for r,v in totals.items() if 'H200' in r)
+        host=sum(v for r,v in totals.items() if 'H200' not in r and not any(x in r.lower() for x in ('storage','volume')))
+        current=json.loads((path/'budget.json').read_text())['completed_runs']
+        scope_rows=[r for r in current if r["run_id"] in rec['ids'] or r['run_id'].startswith("provider_"+rec['name']+"_")]
+        g=sum(r["gpu_usd"] for r in scope_rows);c=sum(r["cpu_ram_usd"] for r in scope_rows)
+        extra_g=max(0,gpu-g);extra_c=max(0,host-c)
+        roundname="closeout" if at_end else "pre_audit"
+        post("provider_"+rec['name']+'_'+roundname,0,extra_g,extra_c)
+        snapshots[app_id]={"rows":bill,"published":dict(totals),"estimated_pre_adjustment":{"gpu":g,"cpu_ram":c},
+                          "increment_used":{"gpu":extra_g,"cpu_ram":extra_c}}
+    atomic_write_json(path/("cost_reconciliation_"+("closeout" if at_end else "pre_audit")+".json"), {
+                "as_of":datetime.datetime.now(datetime.UTC).isoformat(),"pricing_url":"https://modal.com/pricing",
+                "h200_per_second":H200_S,"gpu_rate_correction":correction,"provider":snapshots,
+                "note":"Hourly records can lag until the interval closes. Uses the greater published or measured resource charges. No unrelated apps included.",
+                "ledger":ledger.summary().to_dict()})
+    print("Reconciled: current H200 rate",H200_S*3600,"USD/GPU-hour; offline GPU correction",round(correction,2),
+          "ledger",ledger.summary().to_dict())
+
+if __name__=="__main__": main(Path(sys.argv[1]),"--closeout" in sys.argv[2:])

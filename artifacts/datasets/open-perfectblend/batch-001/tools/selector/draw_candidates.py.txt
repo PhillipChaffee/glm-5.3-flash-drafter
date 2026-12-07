@@ -1,0 +1,109 @@
+"""Predeclare retrieval strata, then draw a seed-42 review bank from already split, unsampled families."""
+import argparse
+from collections import Counter
+from hashlib import sha256,file_digest
+import json
+from pathlib import Path
+
+import duckdb
+
+SPLIT_SHA="9a46d17e74cbe29cdebb126b43bbb0c9ebacc50e82064f9f0ea3f44298701c43"
+SOURCE_SHA="177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad"
+RESERVE={'train':4800,'val':600,'test':600}
+# Retrieval requests are deliberately larger than the final per-domain counts. They are not labels.
+DRAW={'train':{'code':2460,'math':1700,'stem':1520,'chat':540,'discovery':180},
+      'val':{'code':325,'math':225,'stem':200,'chat':75,'discovery':25},
+      'test':{'code':325,'math':225,'stem':200,'chat':75,'discovery':25}}
+TECH=r"\b(?:write|debug|implement|fix|refactor|modify|create|compile|convert|translate|design|optimi[sz]e|complete|explain)\b.{0,65}\b(?:function|class|method|program|script|python|javascript|typescript|c\+\+|java code|query|algorithm|code|pseudocode|regex|api|sql|html|css|react component)\b|\b(?:code snippet|function signature|programming language|stack trace|runtime error|sql query|python function|unit tests?)\b"
+SCI=r"\b(?:mechanic(?:s|al)|torque|fluid dynamics|thermodynamic\w*|turbine|semiconductor|aerodynamic\w*|electromagnet\w*|photosynth\w*|biochem\w*|ecology|ecological|geolog\w*|climat\w*|solar panels?|solar cells?|photovoltaic\w*|electrical|astrophys\w*|orbitals?|exoplanet\w*|quantum|nuclear fission|entropy|heat transfer|heat exchang\w*|electrochem\w*|electric circuits?|circuits?|ohm.?s law|transistors?|capacitors?|chemical reaction|oxidation|crystal lattice|covalent|chemistry|molecules?|molecular|neuroscien\w*|biolog\w*|mitosis|ecosystems?|plant growth|biodiversity|antibod\w*|immunolog\w*|geotechnical|materials science|civil engineering|structural engineering|paleontol\w*|agricultur\w*|hydrolog\w*|plate tectonic\w*|gravitational|spacecraft|vaccin\w*|wave propagation|aerospace|wastewater|pollut\w*|renewable energy|energy storage|machine learning|neural network\w*|control systems?|biomechanic\w*|pneumatic\w*|energy efficiency|friction|conductivity|viscosity)\b"
+EXPLAIN=r"\b(?:explain|how|why|describe|what|compare|design|discuss|analy[sz]e|which|evaluate|effect|impact|experiment|difference|process|cause|use|role|principle|function of|understand|advantage|mechanism|science)\b"
+MATH=r"\b(?:evaluate the integral|solve (?:for|the equation)|what is the (?:sum|product|probability)|how many|calculate|find the (?:value|area|radius)|prove (?:that|the)|solve this|divisib\w*|total number of|express your answer|simplify your answer)\b"
+NATURAL=r"\b(?:electrons?|ions?|atoms?|atomic|elements?|isotope|protein\w*|enzymes?|cells?|organs?|organism\w*|tissues?|species|bacteria|fungi|astronom\w*|planets?|galax\w*|stars?|nebula\w*|humidity|meteorolog\w*|gravity|magnet\w*|friction|stress and strain|materials?|crystall\w*|plant\w*|animals?|immune system|receptors?|blood flow|respirat\w*|atmospher\w*|weather patterns?|neuron\w*|cardiovascular|solar system|volcano\w*|earthquake\w*|erosion|enzyme kinetics|water cycle|battery|batteries|pressure vessel|catalysts?|phase transition|radiation|combustion|resistance|electrical power|physics|newton\w*|energy conversion|environmental science|neural networks?|artificial intelligence|optics|telescop\w*|wavelengths?|spectr\w*)\b"
+NON_EXPLAIN=r"\b(?:write (?:a |an |me a )?(?:story|poem|essay|speech|news article|article|email|letter|blog|novel|program|script|function|code)|translate|translation|roleplay|imagine you are|summari[sz]e the (?:text|article|following)|product description|business plan|press release|multiple[ -]choice|who (?:is|was)|movie|book review|social media|marketing|sales pitch|purchase|investment|the following (?:article|conversation)|answer: [a-z]{2})\b"
+
+def hexdigest(path):
+    with path.open('rb') as f:return file_digest(f,'sha256').hexdigest()
+
+def main():
+    app=argparse.ArgumentParser()
+    for item in ('root','work'):app.add_argument(item,type=Path)
+    app.add_argument('--supplement',type=int,default=0);app.add_argument('--offset',type=int,default=8100)
+    app.add_argument('--extra',nargs=3,type=int,metavar=('TRAIN','VAL','TEST'))
+    args=app.parse_args();root,w=args.root.resolve(),args.work.resolve()
+    structural=root/'af60f3c18201652a83a93f46fcfee1b646ba3df7-structural-v1';family=root/'af60f3c-family-audit-v1'
+    assert hexdigest(structural/'receipt.json')==SOURCE_SHA and hexdigest(family/'release.json')==SPLIT_SHA
+    output=w/'selector' if not args.supplement else w/'selector'/f'supplement-{args.supplement:02d}';output.mkdir(exist_ok=True)
+    for name in ('candidates.parquet','candidate_receipt.json'):assert not (output/name).exists(),name
+    manifest=json.loads((structural/'source_manifest.json').read_text())
+    d=duckdb.connect(config={'threads':4,'memory_limit':'4GB'})
+    d.execute('CREATE TEMP TABLE offsets(filename VARCHAR,base BIGINT)')
+    d.executemany('INSERT INTO offsets VALUES (?,?)',[(str(structural/'source'/Path(s['path']).name),s['first_source_row']) for s in manifest['shards']])
+    d.execute("""CREATE TEMP TABLE chosen_path AS SELECT m.family_id,m.source_row,m.source,s.split,r.user_turns,r.source_shard,r.row_in_shard,
+        r.opening_sha256,r.source_request_path_sha256 FROM read_parquet(?) m JOIN read_parquet(?) s USING(family_id) JOIN read_parquet(?) r USING(source_row)
+        WHERE s.passes_recorded_screens AND r.blank_user_turns=0 AND m.source_row=m.path_representative
+        QUALIFY row_number() OVER (PARTITION BY m.family_id ORDER BY sha256('batch-001-path:42:'||m.family_id||':'||lower(hex(m.source_request_path_sha256))),m.source_row)=1""",
+        [str(family/'families/family_members.parquet'),str(family/'families/family_splits.parquet'),str(structural/'source_rows.parquet')])
+    d.execute("""CREATE TEMP TABLE raw_inputs AS SELECT base+file_row_number AS source_row,conversations FROM read_parquet(?,filename=true,file_row_number=true)
+        JOIN offsets USING(filename)""",[str(structural/'source/*.parquet')])
+    d.execute("""CREATE TEMP TABLE pickable AS WITH texts AS (
+        SELECT p.*,h.task_hint,lower(r.conversations[1].value) AS opener,length(r.conversations[1].value) AS nch
+        FROM chosen_path p JOIN raw_inputs r USING(source_row) JOIN read_parquet(?) h USING(source_row) WHERE h.user_ordinal=0),
+        cues AS (SELECT *, CASE WHEN nch<=2800 THEN opener ELSE left(opener,2200)||' '||right(opener,600) END AS ref FROM texts)
+        SELECT * EXCLUDE(opener,ref),CASE
+            WHEN regexp_matches(ref,?) THEN 'code'
+            WHEN regexp_matches(ref,?) AND regexp_matches(ref,?) AND NOT regexp_matches(ref,?) THEN 'stem'
+            WHEN task_hint='code' THEN 'code'
+            WHEN task_hint='math' OR regexp_matches(ref,?) OR source IN ('meta-math/MetaMathQA','HuggingFaceH4/orca-math-word-problems-200k') THEN 'math'
+            WHEN task_hint='stem' THEN 'stem'
+            WHEN task_hint='chat' THEN 'chat'
+            ELSE 'discovery' END AS route,
+            CASE WHEN nch<=6000 THEN 'a' WHEN nch<=24576 THEN 'b' ELSE 'c' END AS char_band,
+            user_turns>1 AS multiturn,sha256('batch-001-review-v1:42:'||family_id) AS digest FROM cues""",
+        [str(family/'evidence/turn_hints.parquet'),TECH,SCI,EXPLAIN,MATH,MATH])
+    requested=DRAW
+    if args.supplement:
+        requested={split:({'targeted-stem':n} if n else {}) for split,n in zip(('train','val','test'),args.extra or (950,155,155),strict=True)}
+        predecessors=[w/'selector/candidates.parquet',*sorted(z for z in (w/'selector').glob('supplement-*/candidates.parquet') if z.parent.name<output.name)]
+        d.execute("""CREATE TEMP TABLE targeted AS WITH x AS (SELECT p.*,lower(trim(r.conversations[1].value)) AS prompt FROM pickable p JOIN raw_inputs r USING(source_row)
+            ANTI JOIN read_parquet(?) previous USING(family_id) WHERE p.nch<=2500)
+            SELECT * EXCLUDE(prompt) REPLACE('targeted-stem' AS route) FROM x WHERE regexp_matches(prompt,?,'s') AND regexp_matches(prompt,?)
+                AND NOT regexp_matches(prompt,?,'s') AND NOT regexp_matches(prompt,?,'s') AND NOT regexp_matches(prompt,?)""",
+            [[str(z) for z in predecessors],r"^(?:(?:please|briefly|in (?:simple|layman.s) terms|can you|could you|i.d like to know|help me understand)[\s,:-]+){0,3}(?:how|why|what|explain|describe|compare|differentiate|define|discuss|which|is it possible|what.s)\b",
+             "(?:"+SCI+"|"+NATURAL+")",NON_EXPLAIN,TECH,MATH])
+        d.execute('DROP TABLE pickable');d.execute('ALTER TABLE targeted RENAME TO pickable')
+        if args.supplement>=2:
+            d.execute(r"""DELETE FROM pickable WHERE user_turns!=1 OR source='Post-training-Data-Flywheel/AutoIF-instruct-61k'
+              OR source_row NOT IN (SELECT source_row FROM raw_inputs WHERE length(conversations[1].value)<=850
+                 AND NOT regexp_matches(lower(conversations[1].value),'\b(?:essay|story|poem|fiction|tourism|career|companies|business|marketing|blog|government|policy|legislation|economic|tourist|financial|industry trends|human resources|sustainability goals|advertising|book|historical events|ad campaign)\b'))""")
+    d.execute('CREATE TEMP TABLE limits(split VARCHAR,route VARCHAR,n BIGINT)')
+    d.executemany('INSERT INTO limits VALUES (?,?,?)',[(split,domain,n) for split,dom in requested.items() for domain,n in dom.items()])
+    # Sublinear stratum weights give small sources and long inputs a place without equalizing rare and common cells.
+    d.execute("""CREATE TEMP TABLE sk AS WITH strat AS (SELECT *,row_number() OVER (PARTITION BY split,route,source,char_band,multiturn ORDER BY digest,family_id) AS i,
+        count(*) OVER (PARTITION BY split,route,source,char_band,multiturn) AS cell_count FROM pickable)
+        SELECT * EXCLUDE(i,cell_count),row_number() OVER(PARTITION BY split,route ORDER BY i/pow(cell_count,.66),digest,family_id) AS route_rank
+        FROM strat""")
+    d.execute("""CREATE TEMP TABLE intake AS SELECT sk.* EXCLUDE(task_hint), ?+row_number() OVER(
+        ORDER BY sha256('batch-001-blind:42:'||family_id),family_id) AS review_id FROM sk JOIN limits USING(split,route) WHERE route_rank<=n""",[args.offset if args.supplement else 0])
+    counts={k:dict((b,n) for a,b,n in d.execute('SELECT split,route,count(*) FROM intake GROUP BY 1,2').fetchall() if a==k) for k in RESERVE}
+    assert counts==requested,counts
+    d.execute('COPY (SELECT * FROM intake ORDER BY review_id) TO ? (FORMAT PARQUET,COMPRESSION ZSTD)',[str(output/'candidates.parquet')])
+    blinded=output/'blind';blinded.mkdir(exist_ok=True)
+    q=d.execute("""SELECT i.review_id,i.source_row,i.user_turns,r.conversations FROM intake i JOIN raw_inputs r USING(source_row) ORDER BY review_id""")
+    # An opener review is blind to historical answers, source, retrieval route, split, and held-out membership.
+    h=sha256();nf=0;nu=0
+    while rows:=q.fetchmany(250):
+        for id,row,nt,msgs in rows:
+            assert msgs[0]['from']=='human' and sum(m['from']=='human' for m in msgs)==nt
+            vals={"id":id,"request":msgs[0]['value']};b=(json.dumps(vals,ensure_ascii=False,separators=(',',':'))+'\n').encode()
+            (blinded/f"{id:05d}.json").write_bytes(b);h.update(b);nf+=1;nu+=nt
+    assert nf==sum(sum(x.values()) for x in requested.values())
+    rec={"policy":"reserve-001-v1","source_sha256":SOURCE_SHA,"family_release_sha256":SPLIT_SHA,"seed":42,"target_families":RESERVE,
+         "candidate_count":nf,"source_turns_in_candidate_paths":nu,"inspection_packet_sha256":h.hexdigest(),"candidate_table_sha256":hexdigest(output/'candidates.parquet'),
+         "candidate_counts":counts,"prospective_openers_only":True,"pickable_families":d.execute('SELECT count(*) FROM pickable').fetchone()[0],
+         "eligibility":"Retrieval strata are unreviewed, not task labels. Final ranks use the independent digest, not performance or reviewer completion time.",
+         "routing":{"code":TECH,"stem":SCI,"explanation":EXPLAIN,"math":MATH},"weight":"Per source/character-length band/single vs multi, rank by within-cell position divided by cell_count^0.66. Actual token lengths are determined with the pinned renderer later.",
+         "first_admission":"No prior fresh-tranche release; earlier pilot/generation and serving exclusions are inherited from the family audit.",
+         "trial":"First 10,000,000 usable training positions; no generation or training submission."}
+    (output/'candidate_receipt.json').write_text(json.dumps(rec,indent=2,sort_keys=True)+'\n');print(json.dumps({k:rec[k] for k in ('candidate_count','source_turns_in_candidate_paths','inspection_packet_sha256','candidate_counts')},indent=2))
+
+if __name__=='__main__':main()

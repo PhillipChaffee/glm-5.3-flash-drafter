@@ -1,0 +1,907 @@
+"""Read the fixed V2+tail pilot locally. Print measurements; never book, launch, or write a record."""
+
+import argparse
+import json
+import sys
+import time
+from datetime import UTC, datetime
+from decimal import Decimal as D
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE.parent))
+
+from gpu.modal_workers.calibration_contract import capture_recipe, file_sha, require
+from gpu.modal_workers.calibration_queue import load_queue
+from pilot_projection import forecast, frozen_reserve
+from pilot_settlement import decimal, read
+from tail_metrics_cohort import SHARDS, SETTLED, join_cohort, native_totals, reopen_capture
+from tail_metrics_evidence import (
+    AUTH,
+    CAPTURE,
+    MANIFEST,
+    RUNS,
+    TASKS,
+    TAIL_RUN,
+    checked_tail_transfer,
+    joined_storage,
+    pinned,
+    prior_clocks,
+    read_baseline,
+    paid_roots,
+    tail_clock,
+    volume_storage,
+)
+from tail_metrics_financial_join import budget_baseline, finance_join
+
+PLAN = "9fa5093525ffc07c0cf85b0d6860edcb881a3af8733d8bedff43aff4c6cf83e9"
+POLICY = "propose-one-retry-for-every-external-cutoff"
+BATCH = RUNS.parents[1] / "artifacts/datasets/open-perfectblend/batch-001"
+DEFAULT_QUEUES = HERE.parent / "replacement/pilot-queues"
+
+
+def timing(workers, accepted, *, first_submit, verified_end, get_end):
+    points = {k: dict(w) for k, w in workers.items()}
+    by_inv = {w["invocation_id"]: k for k, w in points.items() if w["invocation_id"]}
+    require(
+        len(by_inv) == sum(bool(w["invocation_id"]) for w in points.values()),
+        "shared invocation across segments",
+    )
+    positions = dict.fromkeys(points, 0)
+    for r in accepted.values():
+        k = by_inv.get(r["generator"])
+        require(k is not None and points[k]["phase"] == r["origin"], "unmapped acceptance on paid timeline")
+        positions[k] += r["positions"]
+    intervals = []
+    for k, w in points.items():
+        begin, end = decimal(w["start_unix"]), decimal(w["interval_end_unix"])
+        require(
+            0 < begin < end <= decimal(verified_end) + 1, "worker timing exceeds independent verification"
+        )
+        elapsed = end - begin
+        w["retained_positions"] = positions[k]
+        w["positions_per_interval_second"] = float(D(positions[k]) / elapsed)
+        if w.get("last_observed_active_unix"):
+            live = decimal(w["last_observed_active_unix"]) - begin
+            w["observed_activity_seconds_lower_bound"] = str(live)
+            w["positions_per_function_second_bounds"] = [
+                float(D(positions[k]) / elapsed),
+                float(D(positions[k]) / live),
+            ]
+        intervals.append((begin, end))
+    union = []
+    for l, r in sorted(intervals):
+        if union and l <= union[-1][1]:
+            union[-1] = (union[-1][0], max(union[-1][1], r))
+        else:
+            union.append((l, r))
+    unique_s = sum(r - l for l, r in union)
+    n = sum(positions.values())
+    endpoint = decimal(verified_end)
+    origin = decimal(first_submit)
+    require(
+        origin <= min(l for l, _ in intervals)
+        and max(r for _, r in intervals) <= decimal(get_end) + 1
+        and decimal(get_end) <= endpoint,
+        "invalid durable/readback timing order",
+    )
+    shards = {}
+    for s in SHARDS:
+        ws = [w for w in points.values() if w["shard"] == s]
+        sec = sum(decimal(w["interval_seconds"]) for w in ws)
+        p = sum(w["retained_positions"] for w in ws)
+        shards[s] = {
+            "retained_positions": p,
+            "summed_interval_seconds": str(sec),
+            "positions_per_interval_second": float(D(p) / sec) if sec else None,
+            "includes_external_App_stop_bound": any(w["function_end_unix"] is None for w in ws),
+            "call_ids": [w["call_id"] for w in ws],
+        }
+    overlaps = {}
+    for phase, slots in (
+        ("v2", ("v2/shard0-resume", "v2/shard1-collect")),
+        ("tail", ("tail/tail-shard-00", "tail/tail-shard-01")),
+    ):
+        if not all(k in points for k in slots):
+            continue
+        pair = [points[k] for k in slots]
+        start = max(decimal(w["start_unix"]) for w in pair)
+        upper = min(decimal(w["interval_end_unix"]) for w in pair)
+        lower = min(decimal(w.get("last_observed_active_unix", w["interval_end_unix"])) for w in pair)
+        overlaps[phase] = {
+            "overlap_seconds_lower_bound": str(max(D(0), lower - start)),
+            "overlap_seconds_upper_bound": str(max(D(0), upper - start)),
+        }
+    return {
+        "worker_timelines": points,
+        "per_logical_worker": shards,
+        "pair_overlap_by_phase": overlaps,
+        "submit_unix": str(origin),
+        "verified_end_unix": str(endpoint),
+        "get_finished_unix": str(get_end),
+        "submit_through_verified_readback_wall_seconds": str(endpoint - origin),
+        "positions_per_verified_wall_second": float(D(n) / (endpoint - origin)),
+        "summed_worker_intervals_seconds": str(sum(r - l for l, r in intervals)),
+        "union_worker_intervals_seconds": str(unique_s),
+        "positions_per_union_worker_wall_second": float(D(n) / unique_s),
+        "known_function_seconds_only": str(
+            sum(
+                (
+                    decimal(w["function_seconds"])
+                    for w in points.values()
+                    if w["function_seconds"] is not None
+                ),
+                D(0),
+            )
+        ),
+        "missing_function_ends": [k for k, w in points.items() if w["function_end_unix"] is None],
+        "method": "Wall includes downtime and independent durable readback. Worker interval union removes overlap. "
+        "Terminated V2 intervals use the provider App stop plus one second for its timestamp precision; neither call has an inferred function end.",
+    }
+
+
+def combined_projection(native, source, bill, store, reserve, workers_timing, marker, ids):
+    """Reuse the fixed-200 formulas only after qualifying *the union* and accounting for its six calls."""
+    if bill["source"] == "offline-fixture":
+        require(
+            all(ids[k].startswith("fixture:") for k in ("v2", "tail")),
+            "synthetic forecast requires segregated fixture identities",
+        )
+    else:
+        require(
+            bill["source"] == "modal-billing-report"
+            and ids["v2"] == CAPTURE
+            and file_sha(RUNS / "glm53-batch001-calibration-tail/combined-finance.json")
+            == ids["finance_sha256"],
+            "no verified paid settlement for this combined forecast",
+        )
+    require(
+        native["retained_positions"] > 0
+        and [len(source["attempted_family_ids"][s]) for s in SHARDS] == [100, 100]
+        and set(source["source_states"]) <= SETTLED
+        and native["long_inputs"]
+        and native["short_inputs"]
+        and native["compatible_successors"]
+        and bill["settled"]
+        and marker["verified_once"]
+        and len(workers_timing["worker_timelines"]) == 6
+        and set(source["acknowledged_retries"]) == set(source["authorized_retries"])
+        and len(source["acknowledged_retries"]) == 32
+        and ids["v2"] != ids["tail"],
+        "combined fixed-200 gate is not qualified",
+    )
+    # The arithmetic helper also labels durations as function clocks. Do not send the two
+    # missing V2 clocks through it. Compute the real rates above and replace its timing section.
+    with_clocks = {
+        k: w for k, w in workers_timing["worker_timelines"].items() if w["function_seconds"] is not None
+    }
+    result = forecast(
+        {
+            "schema": "qualified-fixed-200-union-arithmetic-input-v1",
+            "segments": {"original": ids["v2"], "continuation": ids["tail"]},
+            "status": "qualified",
+            "eligibility_failures": [],
+            "source_accounting": source,
+            "independent_native": native,
+            "finance": bill,
+            "storage": store,
+            "reserve": reserve,
+            "recovery": marker,
+            "recipe": capture_recipe(),
+            "timing": {"worker_timelines": with_clocks},
+            "evidence": {"capture_id": ids["tail"], "source_order_sha256": source["source_order_sha256"]},
+            "billing_sha256": ids["finance_sha256"],
+        }
+    )
+    billed = decimal(bill["paid_equivalent_worker_seconds"])
+    result.update(
+        schema="fixed-200-v2-plus-tail-step-5-v1",
+        source_capture_ids={k: ids[k] for k in ("v2", "tail")},
+        capture_id=ids["tail"],
+        combined_native_manifest_sha256=ids["combined_manifest"],
+        source_order_path="inline:source_accounting.order",
+        requested_H200_if_separately_approved=40,
+        required_separate_workers=10,
+        gpus_per_worker=4,
+        dispatch_authorized=False,
+        pilot_throughput={
+            **workers_timing,
+            "billed_four_H200_worker_seconds": str(billed),
+            "positions_per_billed_4xH200_worker_second": float(D(native["retained_positions"]) / billed),
+            "billed_H200_gpu_seconds": str(4 * billed),
+        },
+    )
+    result["cap_method"] = (
+        "Ceiling of 1.5x projected compute plus 1.5x peak-based 30-day retention plus 1.5x five-attempt transfer. Prior pilot holds are separate liabilities, not future spend. No amount is authorized."
+    )
+    return result
+
+
+def cohort_failures(native, source, close_ok):
+    failures = []
+    if any(source["counts"].get(k) for k in ("tail_finish_error", "tail_finish_abort")):
+        failures.append("tail engine aborted or errored")
+    if [len(source["attempted_family_ids"][s]) for s in SHARDS] != [100, 100]:
+        failures.append("not exactly 100+100 acknowledged fixed families")
+    if set(source["source_states"]) - SETTLED or source["counts"].get("unacknowledged_intents"):
+        failures.append("unsettled or ambiguous source outcomes")
+    if source["unresolved_external_openings"]:
+        failures.append("not all 32 externally interrupted openings have an acknowledged tail disposition")
+    if not native["long_inputs"]:
+        failures.append("no independently retained >2048-token input")
+    if not native["short_inputs"] or not native["compatible_successors"]:
+        failures.append("missing short input or actual compatible follow-up")
+    if not close_ok:
+        failures.append("no clean, independently stopped pair of tail worker returns")
+    return failures
+
+
+def partial_result(base, turns, accepted, source, workers, apps, cpu, *, combined=None):
+    nat = native_totals(turns, accepted)
+    verified = base["obs"]["timing"]
+    first_submit = read(base["old"] / "control/submit.intent.json")["utc_unix"]
+    clock = (
+        timing(
+            workers,
+            accepted,
+            first_submit=first_submit,
+            verified_end=D(verified["verification_finished_unix_ns"]) / 10**9,
+            get_end=base["down"]["to_unix"],
+        )
+        if combined is None
+        else None
+    )
+    storage = joined_storage({"v2": base["validated_v2_storage"]})
+    p = nat["retained_positions"]
+    return {
+        "schema": "fixed-200-tail-measurements-v1",
+        "status": "measured_partial",
+        "dispatch_authorized": False,
+        "ten_worker_authorized": False,
+        "paid_wave_calls": 0,
+        "approved_scope": {
+            "tail_calls": 2,
+            "lifetime_gpu_calls": 6,
+            "tail_reservation_limit_usd": "69",
+            "all_pilot_cap_usd": "108",
+            "cumulative_cap_usd": "148.59",
+        },
+        "source": "paid-v2-verified-prefix" if combined is None else "paid-v2-plus-tail",
+        "evidence": {
+            "v2_capture_id": CAPTURE,
+            "v2_native_manifest_sha256": MANIFEST,
+            "combined_manifest_sha256": combined,
+        },
+        "measurements": nat,
+        "source_accounting": source,
+        "worker_timing": clock,
+        "stopped_apps": apps,
+        "storage": storage,
+        "finance": budget_baseline(base, cpu),
+        "checkpoint": {
+            **base["checkpoint"],
+            "verified_once": True,
+            "marker_sha256": base["mark"]["marker_sha256"],
+        },
+        "progress": {
+            "verified_fresh_positions": p,
+            "global_remaining": max(0, 10_000_000 - p),
+            "on_pace_after_completed_200": 10_000_000 * 200 / 4800,
+            "completed_200_denominator_available": False,
+            "positions_per_observed_attempted_family": p / source["counts"]["attempted_families"]
+            if source["counts"]["attempted_families"]
+            else None,
+        },
+        "qualification_failures": cohort_failures(nat, source, False),
+        "step5_quote": None,
+    }
+
+
+def check_signed_attempts(rows, base, turns, tail_root, uid):
+    old = {r["turn_id"]: r for r in base["order"]}
+    result = []
+    expected = sorted(turns.values(), key=lambda t: (t.admission_order, t.user_ordinal))
+    for r, t in zip(rows, expected, strict=True):
+        require(
+            all(r[k] == v for k, v in t.address().items())
+            and r["source_capture_id"] == CAPTURE
+            and r["tail_capture_id"] == uid
+            and r["original"]["source_state"] == old[t.turn_id]["state"],
+            "combined source ledger differs from pinned V2 and frozen address",
+        )
+        n = r["continuation"]
+        if n:
+            result.append(n)
+            if t.turn_id in base["retry"] and n["attempts"]:
+                old_dir = (
+                    base["prior"]
+                    / "download/capture"
+                    / SHARDS[t.logical_shard]
+                    / "turns"
+                    / t.turn_id
+                    / old[t.turn_id]["attempts"][0]["attempt"]
+                )
+                new_dir = (
+                    tail_root / SHARDS[t.logical_shard] / "turns" / t.turn_id / n["attempts"][0]["attempt"]
+                )
+                before, after = read(old_dir / "intent.json"), read(new_dir / "intent.json")
+                require(
+                    {p.name for p in old_dir.iterdir()} == {"intent.json", "enqueued.json"}
+                    and r["original"]["external_origin"]["attempt"]
+                    == old_dir.relative_to(base["prior"] / "download/capture").as_posix()
+                    and r["original"]["external_origin"]["intent_sha256"] == file_sha(old_dir / "intent.json")
+                    and r["original"]["external_origin"]["ack_sha256"] == file_sha(old_dir / "enqueued.json")
+                    and all(
+                        before[k] == after[k] for k in (*t.address(), "prompt_token_ids", "parent_markers")
+                    )
+                    and after["capture_id"] == uid
+                    and before["capture_id"] == CAPTURE,
+                    "changed retry seed, prompt, lineage or original receipt",
+                )
+    return result
+
+
+def partial_timing(workers, accepted, first_submit, end, down):
+    known = {w["invocation_id"] for w in workers.values() if w["invocation_id"]}
+    known_rows = {t: r for t, r in accepted.items() if r["generator"] in known}
+    measured = timing(
+        workers, known_rows, first_submit=first_submit, verified_end=end, get_end=down["to_unix"]
+    )
+    measured["unmapped_positions"] = sum(r["positions"] for t, r in accepted.items() if t not in known_rows)
+    measured["positions_per_verified_wall_second"] = float(
+        D(sum(r["positions"] for r in accepted.values())) / (end - decimal(first_submit))
+    )
+    measured["as_of"] = "end of this local combined readback; delayed reruns include intervening idle time"
+    return measured
+
+
+def verify_attempt_clocks(source, workers):
+    """Tie original per-attempt timestamps to the same paid invocation and logical shard."""
+    mapped = {w["invocation_id"]: w for w in workers.values() if w["invocation_id"]}
+    for row in source["order"]:
+        for phase in ("v2", "tail"):
+            for a in row[phase + "_attempts"]:
+                if not a.get("invocation_id"):
+                    continue
+                w = mapped[a["invocation_id"]]
+                times = [
+                    decimal(a[k]) / 10**9
+                    for k in ("intent_time_ns", "enqueue_time_ns", "final_time_ns")
+                    if k in a
+                ]
+                require(
+                    w["phase"] == phase
+                    and w["shard"] == row["shard"]
+                    and times == sorted(times)
+                    and decimal(w["start_unix"]) - D(".000001")
+                    <= min(times)
+                    <= max(times)
+                    <= decimal(w["interval_end_unix"]) + 1,
+                    "attempt outside its paid phase, shard or observed clock",
+                )
+
+
+def host_stop(tail, uid):
+    close = read(tail / "control/stopped.json")
+    require(
+        close["provider_state"] == "APP_STATE_STOPPED"
+        and int(close["running_tasks"]) == 0
+        and close["ten_worker_calls"] == 0
+        and close["capture_id"] == uid
+        and close["run_id"] == TAIL_RUN
+        and close["app_id"].startswith("ap-"),
+        "missing zero-task tail App stop",
+    )
+    app = {
+        "app_id": close["app_id"],
+        "description": TAIL_RUN,
+        "state": "stopped",
+        "tasks": 0,
+        "created_at": datetime.fromtimestamp(close["created_unix"], UTC).isoformat(),
+        "stopped_at": datetime.fromtimestamp(close["stopped_unix"], UTC).isoformat(),
+    }
+    return close, {close["app_id"]: app}
+
+
+def verification_clock(identity, start, tick, down, args):
+    require(
+        bool(args.clock_report) == bool(args.clock_report_sha256),
+        "saved clock requires an independently retained report digest",
+    )
+    now = time.time_ns()
+    if args.clock_report:
+        clock = pinned(args.clock_report.resolve(strict=True), args.clock_report_sha256)[
+            "independent_verification_clock"
+        ]
+    else:
+        clock = {
+            "identity": identity,
+            "started_unix_ns": start,
+            "finished_unix_ns": now,
+            "monotonic_duration_ns": time.monotonic_ns() - tick,
+        }
+    elapsed = clock["finished_unix_ns"] - clock["started_unix_ns"]
+    require(
+        clock["identity"] == identity
+        and 0 < clock["monotonic_duration_ns"]
+        and abs(elapsed - clock["monotonic_duration_ns"]) < 10**9
+        and decimal(down["to_unix"])
+        <= D(clock["started_unix_ns"]) / 10**9
+        <= D(clock["finished_unix_ns"]) / 10**9
+        <= D(now) / 10**9,
+        "unbound or impossible combined verification clock",
+    )
+    return clock
+
+
+def independent_audit_failures(summary):
+    failures = list(summary["issues"])
+    finance = summary.get("financial") or {}
+    if summary["qualification"] != "qualified" or finance.get("settled") is not True:
+        failures.append("independent combined native/financial audit is not qualified")
+    return failures
+
+
+def observe(args):
+    start_ns, tick = time.time_ns(), time.monotonic_ns()
+    paid_roots(args.runs)
+    auth = None
+    if args.audit is not None:
+        require(
+            args.plan and args.audit_sha256 and args.authority_sha256,
+            "supply independently pinned combined reader and paid authority",
+        )
+        plan_dir = args.plan.resolve(strict=True)
+        auth = pinned(plan_dir / "authority.json", args.authority_sha256)
+        paid_authority(auth)
+    base = read_baseline(args.runs)
+    workers, apps, cpu = prior_clocks(base)
+    queues = args.queues.resolve(strict=True)
+    qs = [load_queue(queues / (s + ".json")) for s in SHARDS]
+    turns = {t.turn_id: t for q in qs for t in q.turns}
+    require(len(turns) == 246 and all(len(q.families) == 100 for q in qs), "not the frozen 100+100/246 pilot")
+    root = base["prior"] / "download/capture"
+    prior_origins = {k: ("v2", root, r) for k, r in base["records"].items()}
+    base["validated_v2_storage"] = volume_storage(base["prior"], base["down"], root, check_all=True)
+    baseline, manifest = reopen_capture(root, turns, prior_origins)
+    require(manifest == MANIFEST, "wrong V2 sealed manifest")
+    src = join_cohort(turns, base["order"], [], base["retry"], baseline, base["mark"]["turn_id"])
+    verify_attempt_clocks(src, workers)
+    out = partial_result(base, turns, baseline, src, workers, apps, cpu)
+    require(
+        (len(baseline), src["counts"]["fresh_positions"], src["counts"]["attempted_families"])
+        == (91, 161064, 121)
+        and [len(src["attempted_family_ids"][s]) for s in SHARDS] == [70, 51]
+        and baseline[base["mark"]["turn_id"]]["marker_sha256"] == base["mark"]["marker_sha256"]
+        and out["measurements"]["long_inputs"] == [],
+        "reopened V2 measurements differ from the approved partial baseline",
+    )
+    out["worker_timing"]["v2_submit_through_first_verified_v2_readback"] = base["obs"]["timing"][
+        "positions_per_verified_wall_second"
+    ]
+    out["finance"]["posted_usd_per_million_observed_positions"] = str(
+        decimal(out["finance"]["posted_usd"]) * 10**6 / 161064
+    )
+    reserve = frozen_reserve(args.batch, src["attempted_family_ids"], queues)
+    out["remaining_frozen_reserve"] = reserve
+    out["shard_remaining_position_targets"] = {
+        f"shard-{i:02d}": max(
+            0, 1_000_000 - out["measurements"]["positions_by_shard"].get(f"shard-{i:02d}", 0)
+        )
+        for i in range(10)
+    }
+    if args.audit is None:
+        optional = (
+            args.audit_sha256,
+            args.plan,
+            args.authority_sha256,
+            args.combined,
+            args.statement,
+            args.clock_report,
+            args.clock_report_sha256,
+        )
+        require(not any(optional), "combined evidence options require --audit")
+        out["qualification_failures"].append(
+            "combined native seal and authenticated tail outcomes not supplied"
+        )
+        return out
+    # With no complete immutable tail transfer, report the verified prefix and no extrapolation.
+    tail = base["tail"]
+    download = tail / "download"
+    tr = download / "capture"
+    if not (tail / "volume-readback.json").is_file():
+        out["qualification_failures"].append("no independently transferred tail volume")
+        return out
+    down = checked_tail_transfer(tail, read(tail / "volume-readback.json"))
+    uid = down["capture_id"]
+    require(
+        uid not in (CAPTURE, base["finance"]["v1_capture_id"])
+        and down["volume_id"] != base["down"]["volume_id"]
+        and read(tr / "calibration-run.json") == {"capture_id": uid},
+        "foreign tail namespace",
+    )
+    plan = pinned(plan_dir / "wave-inputs.json", PLAN)
+    funding = read(tail / "funding-handoff.json")
+    require(
+        plan["policy"] == auth["policy"] == POLICY
+        and plan["task_returns_sha256"] == auth["task_returns_sha256"] == TASKS
+        and auth["decision"] == "authorize-separate-two-shard-continuation"
+        and auth["capture_id"] == uid
+        and auth["source_capture_id"] == CAPTURE
+        and auth["plan_sha256"] == PLAN
+        and auth["shards"] == list(SHARDS)
+        and auth["source_volume_id"] == base["down"]["volume_id"]
+        and auth["output_volume_id"] == down["volume_id"]
+        and auth["funding_sha256"] == file_sha(tail / "funding-handoff.json")
+        and auth["reservation_id"] == funding["parent_claim_sha256"]
+        and auth["approval_ref"] == AUTH
+        and auth["ten_worker_authorized"] is False
+        and decimal(auth["reserved_usd"]) == decimal(funding["reserved_usd"]) == 69,
+        "foreign tail authority",
+    )
+    audit = args.audit.resolve(strict=True)
+    summary = pinned(audit / "report.json", args.audit_sha256)
+    require(
+        summary["source_manifest_sha256"] == MANIFEST
+        and summary["source_capture_id"] == CAPTURE
+        and summary["tail_capture_id"] == uid
+        and summary["plan_sha256"] == PLAN
+        and summary["policy"] == POLICY
+        and summary["ten_worker_dispatch_authorized"] is False,
+        "unrelated combined reader audit",
+    )
+    combined = (args.combined or audit / "combined-capture").resolve(strict=True)
+    accepted, mf, src, inv = independent_union(base, qs, turns, plan_dir, audit, combined, tr, uid, summary)
+    out = partial_result(base, turns, accepted, src, workers, apps, cpu, combined=mf)
+    nat = out["measurements"]
+    require(
+        all(
+            summary["shards"][s]["attempted_families"] == len(src["attempted_family_ids"][s]) for s in SHARDS
+        ),
+        "combined per-shard denominators differ",
+    )
+    reserve = frozen_reserve(args.batch, src["attempted_family_ids"], queues)
+    out["remaining_frozen_reserve"] = reserve
+    out["shard_remaining_position_targets"] = {
+        s: max(0, 1_000_000 - nat["positions_by_shard"].get(s, 0)) for s in reserve["shards"]
+    }
+    out["progress"]["completed_200_denominator_available"] = src["counts"]["attempted_families"] == 200
+    failures = out["qualification_failures"] = cohort_failures(
+        nat, src, all(summary["shards"][s]["clean_worker_return"] for s in SHARDS)
+    )
+    failures.extend(independent_audit_failures(summary))
+    require(
+        sorted(summary["compatible_successors"]) == sorted(nat["compatible_successors"]),
+        "combined multi-turn proof differs",
+    )
+    require(
+        not summary.get("financial")
+        or summary["financial"].get("settled") is True
+        or "Financial reconciliation is missing or unsettled" in summary["issues"],
+        "inconsistent independent finance gate",
+    )
+    out["storage"] = store = joined_storage(
+        {**out["storage"]["volumes"], "tail": volume_storage(tail, down, tr, check_all=True)}
+    )
+    clock_id = {
+        "v2_manifest": MANIFEST,
+        "tail_capture": uid,
+        "tail_get": file_sha(tail / "volume-readback.json"),
+        "combined_manifest": mf,
+        "origin_index_sha256": summary["combined_native"]["origins_sha256"],
+        "union_sha256": file_sha(audit / "union.json"),
+        "attempts_sha256": file_sha(audit / "attempts.json"),
+    }
+    clock_file = verification_clock(clock_id, start_ns, tick, down, args)
+    out["independent_verification_clock"] = clock_file
+    out["evidence"].update(clock_id)
+    out["evidence"].update(
+        authority_sha256=args.authority_sha256,
+        independent_audit_sha256=args.audit_sha256,
+        plan_sha256=PLAN,
+        original_report_sha256=base["scope"]["prior_partial_observations_sha256"],
+    )
+    out["progress"]["difference_from_completed_200_pace"] = (
+        nat["retained_positions"] - 10_000_000 * 200 / 4800
+    )
+    verified_at = D(clock_file["finished_unix_ns"]) / 10**9
+    first_submit = read(base["old"] / "control/submit.intent.json")["utc_unix"]
+    out["worker_timing"] = partial_timing(workers, accepted, first_submit, verified_at, down)
+    bill = None
+    if args.statement and (tail / "combined-finance.json").is_file():
+        bill = out["finance"] = finance_join(base, args.statement, workers, apps, down)
+        out["evidence"].update(
+            settlement_sha256=file_sha(tail / "combined-finance.json"),
+            provider_statement_sha256=file_sha(args.statement.resolve(strict=True)),
+        )
+        failures.extend(bill["pending"])
+        ref = summary.get("financial")
+        if ref:
+            require(
+                ref["receipt_sha256"] == out["evidence"]["settlement_sha256"]
+                and ref["provider_export_sha256"] == out["evidence"]["provider_statement_sha256"]
+                and decimal(ref["posted_total_usd"]) == decimal(bill["published_total_usd"]),
+                "independent audit and applied tail settlement cover different charges",
+            )
+    try:
+        close, provider_apps = host_stop(tail, uid)
+        additional = tail_clock(
+            tail, down, inv, PLAN, auth, args.authority_sha256, provider_apps, partial_reasons=failures
+        )
+    except (FileNotFoundError, KeyError) as exc:
+        failures.append("missing tail terminal/paid call evidence: " + str(exc))
+        return out
+    workers = {**workers, **additional}
+    require(
+        len({w["call_id"] for w in workers.values()})
+        == len({w["input_id"] for w in workers.values()})
+        == len({w["lease_id"] for w in workers.values()})
+        == len(workers),
+        "repeated lifetime GPU call/input/lease identity",
+    )
+    require({w["app_id"] for w in additional.values()} <= {close["app_id"]}, "wrong closed tail App")
+    require(
+        down["provider_stopped"]["app_id"] == close["app_id"]
+        and abs(down["provider_stopped"]["stopped_unix"] - close["stopped_unix"]) <= 1,
+        "GET and closeout disagree about the stopped provider App",
+    )
+    out["stopped_apps"] = {**apps, close["app_id"]: provider_apps[close["app_id"]]}
+    out["tail_closeout"] = {
+        "app_id": close["app_id"],
+        "state": close["provider_state"],
+        "tasks": close["running_tasks"],
+        "stopped_unix": close["stopped_unix"],
+        "dispositions": close["outcomes"],
+    }
+    if len(workers) != 6:
+        failures.append("not six uniquely reconciled lifetime GPU calls with the two tail returns")
+        out["worker_timing"] = partial_timing(workers, accepted, first_submit, verified_at, down)
+        out["worker_timing"]["missing_tail_function_ends"] = [
+            {"slot": s, "function_end_unix": None, "host_outcome": v}
+            for s, v in close["outcomes"].items()
+            if "tail/" + s not in additional
+        ]
+        return out
+    verify_attempt_clocks(src, workers)
+    if any(w["status"] not in {"complete", "blocked"} for w in additional.values()):
+        failures.append("nonclean tail terminal status")
+    if any(x["sampled_peak_private_spool_bytes"] is None for x in store["shards"].values()):
+        failures.append("missing spool measurement")
+    clock = out["worker_timing"] = timing(
+        workers,
+        accepted,
+        first_submit=read(base["old"] / "control/submit.intent.json")["utc_unix"],
+        verified_end=verified_at,
+        get_end=down["to_unix"],
+    )
+    clock["as_of"] = (
+        "bound combined readback finish; retain the first verification clock before waiting for finance"
+    )
+    clock["data_complete_rate_from_v2_submit_through_final_get"] = float(
+        D(nat["retained_positions"])
+        / (decimal(down["to_unix"]) - decimal(base["obs"]["timing"]["submit_unix"]))
+    )
+    clock["positions_per_wall_second_v2_submit_through_combined_verification"] = float(
+        D(nat["retained_positions"]) / (verified_at - decimal(base["obs"]["timing"]["submit_unix"]))
+    )
+    tail_start = decimal(read(tail / "control/submit.intent.json")["utc_unix"])
+    tail_positions = sum(v["positions"] for v in accepted.values() if v["origin"] == "tail")
+    require(
+        tail_start <= min(decimal(w["start_unix"]) for w in additional.values()),
+        "tail submit after paid starts",
+    )
+    clock["tail_new_positions_per_wall_second_through_combined_verification"] = float(
+        D(tail_positions) / (verified_at - tail_start)
+    )
+    if decimal(clock["pair_overlap_by_phase"]["tail"]["overlap_seconds_lower_bound"]) <= 0:
+        failures.append("no observed overlap of the two tail workers")
+    if bill is None:
+        failures.append("missing settled tail finance or local provider export")
+        return out
+    if not bill["settled"]:
+        failures.append("financial evidence not qualified")
+    if not failures:
+        src["source_order_sha256"] = file_sha(audit / "attempts.json")
+        ids = {
+            "tail": uid,
+            "v2": CAPTURE,
+            "combined_manifest": mf,
+            "finance_sha256": file_sha(tail / "combined-finance.json"),
+        }
+        out["step5_quote"] = combined_projection(
+            nat, src, bill, store, reserve, clock, out["checkpoint"], ids
+        )
+        out["status"] = "qualified_combined_stop_for_separate_approval"
+    return out
+
+
+def independent_union(base, qs, turns, plan_dir, audit, combined, tr, uid, summary):
+    """Validate the collector's combined published bytes and journal-derived counts; no qualification."""
+    from gpu.modal_workers.calibration_readback import REFERENCE_ASSETS
+    from gpu.modal_workers.calibration_tail import tail_journal
+    from gpu.modal_workers.continuation_plan import load_shard_plan
+    from gpu.modal_workers.native_wave_journal import replay_journal
+    from dataclasses import asdict
+
+    audit_rows = read(audit / "attempts.json")
+    staged_dispositions = {}
+    new = []
+    origins = {k: ("v2", base["prior"] / "download/capture", r) for k, r in base["records"].items()}
+    inv = {}
+    for q in qs:
+        info, shard = load_shard_plan(plan_dir, PLAN, q)
+        staged = pinned(plan_dir / (q.name + ".json"), info["shards"][q.name]["file_sha256"])
+        staged_dispositions.update({r["turn_id"]: r for r in staged["dispositions"]})
+        if not (tr / q.name).exists():
+            continue
+        rec = replay_journal(
+            tail_journal(tr, q, info, PLAN, shard, REFERENCE_ASSETS, create=False), shard
+        ).verified
+        require(
+            set(inv).isdisjoint(rec.runs) and set(base["report"]["invocations"]).isdisjoint(rec.runs),
+            "duplicate invocation across tail/pilot owners",
+        )
+        new.extend(rec.order)
+        inv.update(rec.runs)
+        for r in rec.records:
+            require(r.record_id not in origins, "duplicate retained logical turn across volumes")
+            origins[r.record_id] = ("tail", tr, asdict(r))
+    require(
+        all(row["original"] == staged_dispositions[row["turn_id"]] for row in audit_rows),
+        "reader changed original policy/evidence",
+    )
+    audited = check_signed_attempts(audit_rows, base, turns, tr, uid)
+    require(
+        sorted(new, key=lambda r: r["turn_id"]) == sorted(audited, key=lambda r: r["turn_id"])
+        and sorted(new, key=lambda r: r["turn_id"])
+        == sorted(read(audit / "tail-source-order.json"), key=lambda r: r["turn_id"]),
+        "combined attempts ledger differs from independent raw journal replay",
+    )
+    accepted, mf = reopen_capture(combined, turns, origins)
+    native_seal = summary["combined_native"]
+    require(
+        native_seal["manifest_sha256"] == mf
+        and native_seal["origins_sha256"] == file_sha(combined / "native-origins.json")
+        and native_seal["retained_replies"] == len(origins)
+        and native_seal["fresh_positions"] == summary["fresh_positions"],
+        "trainer seal differs from independent combined audit",
+    )
+    combined_rows = read(audit / "union.json")
+    require(
+        len(combined_rows) == len(accepted) and len({r["turn_id"] for r in combined_rows}) == len(accepted),
+        "bad union membership",
+    )
+    for r in combined_rows:
+        a = accepted[r["turn_id"]]
+        kind, _, record = origins[r["turn_id"]]
+        require(
+            (
+                r["capture_id"],
+                r["marker_sha256"],
+                r["tensor_sha256"],
+                r["positions"],
+                r["file"],
+                r["parent_markers"],
+            )
+            == (
+                CAPTURE if kind == "v2" else uid,
+                a["marker_sha256"],
+                a["file_sha256"],
+                a["positions"],
+                record["file"],
+                a["parent_markers"],
+            ),
+            "combined ledger origin or marker differs",
+        )
+    require(
+        summary["controlled_marker_sha256"]
+        == base["mark"]["marker_sha256"]
+        == accepted[base["mark"]["turn_id"]]["marker_sha256"]
+        and len(accepted) == summary["retained_replies"]
+        and sum(a["positions"] for a in accepted.values()) == summary["fresh_positions"],
+        "combined source audit/first checkpoint differs",
+    )
+    src = join_cohort(turns, base["order"], new, base["retry"], accepted, base["mark"]["turn_id"])
+    return accepted, mf, src, inv
+
+
+def paid_authority(auth):
+    """Keep known mock authorities out even before a paid download exists."""
+    fields = ("approved_by", "approval_ref", "reservation_id")
+    require(
+        all(isinstance(auth.get(k), str) and auth[k].strip() for k in fields),
+        "no signed tail authority identity",
+    )
+    text = " ".join(auth[k] for k in fields).casefold()
+    require(
+        not any(w in text for w in ("fixture", "mock", "synthetic", "no-money", "offline-only"))
+        and not auth.get("fixture_only")
+        and not auth.get("synthetic"),
+        "fixture authority cannot enter paid postflight",
+    )
+    require(
+        auth["approval_ref"] == AUTH
+        and auth["approved_by"] == "operator"
+        and auth["ten_worker_authorized"] is False
+        and decimal(auth["reserved_usd"]) == 69,
+        "not the separately approved paid tail authority",
+    )
+
+
+def measured_units(out):
+    """Report observed units even without a forecast; do not divide V2-only bills by union tokens."""
+    n = out["measurements"]["retained_positions"]
+    units = {
+        "retained_tensor_bytes_per_position": out["measurements"]["retained_tensor_bytes"] / n if n else None,
+        "downloaded_volume_bytes_per_position": out["storage"]["all_downloaded_volume_bytes"] / n
+        if n
+        else None,
+        "sampled_peak_volume_bytes_per_position": out["storage"][
+            "sum_of_individual_volume_high_water_bytes_including_shared"
+        ]
+        / n
+        if n
+        else None,
+    }
+    bill = out["finance"]
+    if n and (out["source"] == "paid-v2-verified-prefix" or bill.get("source") == "modal-billing-report"):
+        seconds = decimal(bill["paid_equivalent_worker_seconds"])
+        units.update(
+            posted_usd_per_million_verified_positions=str(decimal(bill["published_total_usd"]) * 10**6 / n),
+            posted_compute_usd_per_million_verified_positions=str(
+                decimal(bill["published_compute_usd"]) * 10**6 / n
+            ),
+            positions_per_equivalent_billed_four_H200_worker_second=float(D(n) / seconds)
+            if seconds
+            else None,
+            scope="all posted V1, CPU, V2"
+            + (" and tail" if out["source"] != "paid-v2-verified-prefix" else ""),
+        )
+    else:
+        units["missing_finance"] = (
+            "No combined cost or billed-second denominator until both paid volumes are reconciled."
+        )
+    out["observed_units"] = units
+    return out
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    for name, default in (
+        ("runs", RUNS),
+        ("queues", DEFAULT_QUEUES),
+        ("batch", BATCH),
+        ("audit", None),
+        ("combined", None),
+        ("plan", None),
+        ("statement", None),
+    ):
+        p.add_argument("--" + name, type=Path, default=default)
+    p.add_argument("--audit-sha256")
+    p.add_argument("--authority-sha256")
+    p.add_argument("--clock-report", type=Path)
+    p.add_argument("--clock-report-sha256")
+    a = p.parse_args(argv)
+    try:
+        result = measured_units(observe(a))
+    except (ValueError, KeyError, OSError, ImportError, TypeError, ArithmeticError) as e:
+        print(
+            json.dumps(
+                {
+                    "status": "invalid_or_unavailable_evidence",
+                    "step5_quote": None,
+                    "dispatch_authorized": False,
+                    "ten_worker_authorized": False,
+                    "error": f"{type(e).__name__}: {e}",
+                },
+                indent=2,
+            )
+        )
+        return 3
+    print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
+    return 0 if result["step5_quote"] is not None else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

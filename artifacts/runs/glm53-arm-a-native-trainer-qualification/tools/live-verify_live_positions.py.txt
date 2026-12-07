@@ -1,0 +1,45 @@
+"""Independent raw-ID and original-anchor alignment audit on a true Volume readback."""
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import torch
+from glm_flash_drafter.features import CANONICAL_ARMS
+from gpu.modal_workers.native_capture import NativeCaptureReader
+from gpu.modal_workers import stage3_train as worker
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument("root",type=Path);p.add_argument("receipt",type=Path);a=p.parse_args()
+    root=a.root.resolve();reader=NativeCaptureReader(root,CANONICAL_ARMS["A"])
+    seal=json.loads((root/"seal-readback.json").read_text());teacher=json.loads((root/"teacher-cpu.json").read_text())
+    volume=json.loads((root/"volume-get.json").read_text());assert seal["scope"]=="real-volume-get" and teacher["passed"] and reader.manifest_sha256==teacher["manifest_sha256"]==seal["manifest_sha256"]
+    raw={r["turn_id"]:json.loads((root/r["raw_file"]).read_text()) for r in volume["committed_markers"]}
+    verified=[]
+    try:
+        rt=worker._WorkerRuntime(torch,None,"cpu")
+        assert not list(reader.iter_split("val")) and not list(reader.iter_split("test"))
+        for ix,sample in reader.iter_split("train"):
+            record=raw[sample.record_id];got=[]
+            ctx,teach=worker._decode_sample_tensors(rt,sample,3)
+            assert teach.shape[1]==len(sample.token_ids)-1 and torch.equal(teach,ctx[:,:,-4096:])
+            for blk in worker._extract_anchor_blocks(sample):
+                for j,flag in enumerate(blk.valid_mask):
+                    if flag:
+                        k=blk.anchor_pos+j
+                        assert k<teach.shape[1] and blk.prev_token_ids[j]==sample.token_ids[k]
+                        assert blk.target_token_ids[j]==sample.token_ids[k+1]
+                        got.append((k+1,blk.target_token_ids[j]))
+            ids=record['generated_ids'];pp=len(record['prompt_token_ids'])
+            assert got==list(enumerate(ids,start=pp))
+            assert got[-1]==(pp+len(ids)-1,record['terminal_label']) and len(got)==record['feature_rows']-pp+1
+            verified.append({'global_sample_index':ix,'turn_id':sample.record_id,'prompt_len':pp,'complete_generated_positions':len(got),
+                    'feature_rows':teach.shape[1],'first_label_position':got[0][0],'last_label_position':got[-1][0],
+                    'terminal_label':got[-1][1],'recorded_finish':record['finish_reason'],'all_sampled_history_ids_match':True,
+                    'direct_teacher_is_last_raw_arm_a_column':True,'original_context_is_full_capture':True})
+    finally: reader.close()
+    assert len(verified)==len(raw)>0
+    out={'scope':'real, naturally stopped native vLLM input; independent persistent volume readback; not full calibration',
+         'manifest_sha256':seal['manifest_sha256'],'app_call':volume['call'],'records':verified,'complete_native_positions':sum(r['complete_generated_positions'] for r in verified)}
+    a.receipt.parent.mkdir(parents=True,exist_ok=True);a.receipt.write_text(json.dumps(out,sort_keys=True,indent=2)+'\n');print(json.dumps(out,sort_keys=True))
+
+if __name__=='__main__':main()

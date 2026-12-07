@@ -1,0 +1,40 @@
+"""Reopen immutable checkpoints and compare frozen tensors directly to the published target shards."""
+from hashlib import sha256,file_digest
+import json
+from pathlib import Path
+import sys
+import torch
+from safetensors import safe_open
+
+w=Path(sys.argv[1]).resolve();capture=Path(sys.argv[2]).resolve();base=Path(sys.argv[3]).resolve();rolling=base/'restart/A'
+torch.set_num_threads(3)
+control=json.loads((base/'control.json').read_text())
+target_index=json.loads((w/'frozen-weights/model.safetensors.index.json').read_text())['weight_map']
+mapping={'embed_tokens.weight':'model.language_model.embed_tokens.weight','lm_head.weight':'lm_head.weight','teacher_norm.weight':'model.language_model.norm.weight'}
+def dig(tensor):
+    return sha256(memoryview(tensor.reshape(-1).view(torch.uint8).numpy())).hexdigest()
+frozen={}
+for key,upstream in mapping.items():
+    with safe_open(str(w/'frozen-weights'/target_index[upstream]),framework='pt',device='cpu') as f:
+        frozen[key]=dig(f.get_tensor(upstream))
+assert frozen==control['frozen_tensors']
+milestones={}
+for n in (3,11):
+    path=rolling/'milestones'/str(n)
+    assert (path/'.sealed-endpoint').is_file()
+    cp=torch.load(path/'checkpoint.pt',weights_only=True,mmap=True,map_location='cpu')
+    state={k:cp[k] for k in ('step','tokens_seen','sample_index','block_index','block_offset','final_loss','training_stream_sha256','training_recipe_sha256')}
+    assert state['tokens_seen']==n and (state['sample_index'],state['block_index'],state['block_offset'])==((0,0,3) if n==3 else (1,0,0))
+    assert {k:dig(cp['model_state_dict'][k]) for k in mapping}==frozen
+    expected=control['first_fc'] if n==3 else control['fc_sha256']
+    assert expected==dig(cp['model_state_dict']['fc.weight'])
+    state.update(fc_sha256=expected,sha256=file_digest((path/'checkpoint.pt').open('rb'),'sha256').hexdigest(),
+                 artifact_size_bytes=(path/'checkpoint.pt').stat().st_size,
+                 metadata_sha256=file_digest((path/'resume_metadata.json').open('rb'),'sha256').hexdigest())
+    milestones[str(n)]=state
+    del cp
+result={'source':'synthetic-format-fixture; no live execution','milestones':milestones,'official_frozen_tensor_hashes':frozen,
+        'unchanged_in_both_immutable_milestones':True,'capture_file_sha256':file_digest((capture/'native-capture.json').open('rb'),'sha256').hexdigest(),
+        'capture_manifest_semantic_sha256':json.loads((capture/'native-capture.json').read_text())['manifest_sha256']}
+assert milestones['3']['training_stream_sha256']==milestones['11']['training_stream_sha256'] and milestones['3']['training_recipe_sha256']==milestones['11']['training_recipe_sha256']
+(w/'immutable-readback.json').write_text(json.dumps(result,indent=2,sort_keys=True)+'\n');print("Both milestones verified; three full frozen parameters match the published BF16 tensors in both.")

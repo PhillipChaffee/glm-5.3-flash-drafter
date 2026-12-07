@@ -1,0 +1,279 @@
+"""Arm A one-pass capture: one correctness request followed by independent real prompt batches."""
+
+import collections
+import datetime
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+import modal
+
+EXP = "glm53-arm-a-combined-capture"
+IMAGE = "im-fCBjQGbNaxANP6uXkwNCfE"
+TARGET = Path("/weights/weights/target")
+PRIOR = Path("/prior")
+OUTPUT = Path("/capture")
+LAYERS = (42, 43, 44)
+BOUNDARIES = (43, 44, 45)
+EOS = (154820, 154827, 154829)
+MAX_OUT = 32768
+LIMIT = 1940
+STARTUP = 150
+MAX_PERSISTED = 10 * 2**30
+CAP = 20.
+CPUS, RAM = 8, 96
+RATE = 4*.001386 + CPUS*.0000131 + RAM*.00000222
+SOURCE_VOL = modal.Volume.from_name("glm53-layer-stream-exp1-cache", version=2).read_only()
+TARGET_VOL = modal.Volume.from_name("glm-serve-weights").read_only()
+RESULT_VOL = modal.Volume.from_name(EXP, version=2, create_if_missing=True)
+image = modal.Image.from_id(IMAGE).add_local_python_source("glm_flash_drafter","gpu")
+if modal.is_local():
+    image=image.add_local_file(Path.cwd()/"gpu/requirements-gpu.in","/root/gpu/requirements-gpu.in")
+app=modal.App(EXP)
+
+def save_json(path, data):
+    tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(data,indent=2,allow_nan=False,sort_keys=True)+"\n")
+    tmp.replace(path)
+
+def retain(result_dir, name, obj):
+    save_json(result_dir/name,obj);RESULT_VOL.commit()
+
+def stream_hash(path):
+    with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+
+def input_plan():
+    from glm_flash_drafter.regeneration import assign_prompt_family_splits
+    rows=[json.loads(l) for l in (PRIOR/"prompts/openperfectblend.jsonl").read_text().splitlines() if l.strip()]
+    journal=[json.loads(l) for l in (PRIOR/"regen/journal.jsonl").read_text().splitlines() if l.strip()]
+    old={r["turn_id"].split(":",1)[0] for r in journal}
+    available=[r for r in rows if r["family_id"] not in old]
+    splits=assign_prompt_family_splits([r["family_id"] for r in available],seed=42)
+    seen=set(); batches=[[],[]]
+    for domain,n in (("code",6),("math",5),("stem",3),("chat",2)):
+        candidates=sorted((r for r in available if r["domain"]==domain),
+                          key=lambda r:hashlib.sha256(("combined-arm-a-v1:"+r["turn_id"]).encode()).digest())
+        picked=0
+        for r in candidates:
+            if r["family_id"] in seen:continue
+            seen.add(r["family_id"]);batches[picked%2].append({**r,"split":splits[r["family_id"]]});picked+=1
+            if picked==n*2:break
+        assert picked==n*2
+    assert [len(b) for b in batches]==[16,16]
+    return batches
+
+def validate_record(out, expected, folder, connector, *, outputs=True):
+    import torch
+    ids=list(out.outputs[0].token_ids)
+    if list(out.prompt_token_ids)!=expected or not ids or out.outputs[0].finish_reason not in ("stop","length"):
+        raise ValueError("Empty, unfinished, or mis-associated completion")
+    full=expected+ids
+    path=Path(out.kv_transfer_params["hidden_states_path"]).resolve()
+    if path.parent!=folder.resolve():raise ValueError("Unexpected connector output directory")
+    saved=connector.load_hidden_states(str(path))
+    want=full[:-1] if outputs else expected
+    features=saved["hidden_states"]
+    assert saved["token_ids"].tolist()==want
+    assert features.dtype==torch.bfloat16 and tuple(features.shape)==(len(want),3,4096)
+    for chunk in features.split(512):
+        if not torch.isfinite(chunk).all():raise ValueError("Non-finite captured features")
+    return path,features,ids
+
+def feature_agreement(x,ref):
+    import torch
+    xx=x.float();yy=ref.float()
+    cos=torch.nn.functional.cosine_similarity(xx,yy,dim=-1)
+    rel=(xx-yy).norm(dim=-1)/yy.norm(dim=-1).clamp(min=1e-12)
+    return {"min_cos":float(cos.min()),"mean_cos":float(cos.mean()),"max_relative_l2":float(rel.max())}
+
+def qualify(llm, vllm, connector, spool):
+    import torch
+    from safetensors import safe_open
+    from glm_flash_drafter.features import CANONICAL_ARMS
+    from glm_flash_drafter.feature_cache import FeatureCacheReader,CachedSampleView
+    from gpu.modal_workers.common import resolve_fast_read_plan,decode_sample_features
+    from gpu.modal_workers.stage3_train import _extract_anchor_blocks
+
+    fs,flags=resolve_fast_read_plan(PRIOR/"cache",CANONICAL_ARMS["A"])
+    reader=FeatureCacheReader(PRIOR/"cache",fs)
+    try:cached=reader.read_sample(7)
+    finally:reader.close()
+    assert cached.record_id=="opb_107:t0"
+    length=next(i for i,v in enumerate(cached.loss_mask) if v)
+    prompt=list(cached.token_ids[:length])
+    ref=decode_sample_features(cached.feature_bytes,len(cached.token_ids),fs,flags,4096,torch).reshape(-1,3,4096)
+    teacher=torch.frombuffer(bytearray(cached.teacher_bytes),dtype=torch.bfloat16).reshape(-1,4096)
+    assert torch.equal(ref[:length,-1,:],teacher[:length])
+    def gen(p,params):return llm.generate(prompts=[{"prompt_token_ids":p}],sampling_params=params,use_tqdm=False)[0]
+    on=gen(prompt,vllm.SamplingParams(temperature=0,ignore_eos=True,max_tokens=16,logprobs=3,
+           extra_args={"kv_transfer_params":{"include_output_tokens":True}}))
+    path,h,ids=validate_record(on,prompt,spool,connector)
+    context=prompt+ids[:-1]
+    again=gen(context,vllm.SamplingParams(temperature=0,max_tokens=1,logprobs=3,
+             extra_args={"kv_transfer_params":{"include_output_tokens":False}}))
+    rp,rh,_=validate_record(again,context,spool,connector,outputs=False)
+    # Check generated positions against a teacher-forced pass, and validate the layer
+    # identities independently using the original Transformers feature cache.
+    hf_rows=slice(2,length)
+    hf={str(l):feature_agreement(h[hf_rows,j],ref[hf_rows,j]) for j,l in enumerate(LAYERS)}
+    replay={str(l):feature_agreement(h[length-1:,j],rh[length-1:,j]) for j,l in enumerate(LAYERS)}
+    index=json.loads((TARGET/"model.safetensors.index.json").read_text())["weight_map"]
+    cfg=json.loads((TARGET/"config.json").read_text())["text_config"]
+    def tensor(k):
+        with safe_open(TARGET/index[k],framework="pt",device="cpu") as handle:return handle.get_tensor(k)
+    norm=tensor("model.language_model.norm.weight");head=tensor("lm_head.weight")
+    # The last supplied state predicts the terminal generated label. Do not
+    # pad the file with a fabricated state for that final label.
+    last=h[length-1:,-1,:]; normalized=torch.nn.functional.rms_norm(last.float(),(4096,),eps=cfg["rms_norm_eps"]).to(last.dtype)*norm
+    logits=torch.nn.functional.linear(normalized.float(),head.float())
+    logp=logits.log_softmax(-1); emitted=torch.tensor(ids)
+    chosen=logp[torch.arange(len(ids)),emitted]
+    engine_logp=torch.tensor([d[tok].logprob for d,tok in zip(on.outputs[0].logprobs,ids,strict=True)])
+    offset_scores={}
+    for off in (-1,0,1):
+        pos=torch.arange(1,len(ids)-1)
+        offset_scores[str(off)]=float((logp[pos+off,emitted[pos]]-engine_logp[pos]).abs().mean())
+    exported_ids=prompt+ids
+    view=CachedSampleView(0,"probe","probe","train",tuple(exported_ids),tuple([1]*len(exported_ids)),
+                          tuple([0]*length+[1]*len(ids)),b"",b"")
+    blocks=_extract_anchor_blocks(view);recovered=[]
+    for block in blocks:
+        for k,valid in enumerate(block.valid_mask):
+            if valid:
+                ix=block.anchor_pos+k
+                assert 0<=ix<len(h) and block.target_token_ids[k]==exported_ids[ix+1]
+                recovered.append(block.target_token_ids[k])
+    assert recovered==ids
+    info={"prompt_tokens":length,"generated_tokens":len(ids),"feature_shape":list(h.shape),
+          "matched_all_input_token_ids":True,"training_labels_including_last":len(recovered),
+          "hf_reference_by_decoder":hf,"decode_vs_replay_by_decoder":replay,
+          "teacher_top1_match":int((logits.argmax(-1)==emitted).sum()),
+          "teacher_chosen_logp_max_error":float((chosen-engine_logp).abs().max()),
+          "mean_logp_error_by_row_offset":offset_scores}
+    info["passed"]=(all(x["min_cos"]>=.98 and x["max_relative_l2"]<=.20 for x in hf.values()) and
+                    all(x["min_cos"]>=.995 and x["max_relative_l2"]<=.10 for x in replay.values()) and
+                    info["teacher_top1_match"]>=len(ids)-1 and info["teacher_chosen_logp_max_error"]<=.25 and
+                    offset_scores["0"]<min(offset_scores["-1"],offset_scores["1"]))
+    del h,rh
+    connector.cleanup_hidden_states(str(path));connector.cleanup_hidden_states(str(rp))
+    return info
+
+def collect_batch(llm,vllm,connector,spool,root,batch,batch_no):
+    """Time from real prompts to aligned, read-back features and committed Volume files."""
+    from safetensors import safe_open
+    params=[vllm.SamplingParams(temperature=1.,top_p=.95,max_tokens=MAX_OUT,
+            seed=4700+batch_no*16+j,stop_token_ids=list(EOS),
+            extra_args={"kv_transfer_params":{"include_output_tokens":True}}) for j in range(len(batch))]
+    start=time.monotonic()
+    outputs=llm.generate(prompts=[{"prompt_token_ids":r["prompt_token_ids"]} for r in batch],sampling_params=params,use_tqdm=False)
+    returned=time.monotonic()
+    records=[];seen=set()
+    for r,out in zip(batch,outputs,strict=True):
+        prompt=r["prompt_token_ids"]
+        f,hs,ids=validate_record(out,prompt,spool,connector)
+        if str(f) in seen:raise ValueError("Connector reused a file across requests")
+        seen.add(str(f)); reason=out.outputs[0].finish_reason; accepted=reason=="stop"
+        row={k:r[k] for k in ("turn_id","family_id","domain","split")}
+        row.update(prompt_len=len(prompt),output_len=len(ids),feature_rows=hs.shape[0],finish_reason=reason,
+                   stop_reason=out.outputs[0].stop_reason,terminal_label=ids[-1],usable_training_labels=len(ids) if accepted and r["split"]=="train" else 0)
+        if accepted:
+            name=f"b{batch_no:02d}-{len(records):02d}.safetensors";dest=root/name
+            if sum(x.stat().st_size for x in root.iterdir() if x.is_file())+f.stat().st_size>MAX_PERSISTED:
+                raise ValueError("Pilot's persistent storage limit reached; no extra files written")
+            shutil.copyfile(f,dest)
+            with safe_open(dest,framework="pt",device="cpu") as written:
+                assert written.get_slice("hidden_states").get_shape()==list(hs.shape)
+                assert written.get_tensor("token_ids").tolist()==(prompt+ids)[:-1]
+                tail=written.get_slice("hidden_states")[-1:]
+                assert tail.equal(hs[-1:])
+            row.update(file=name,stored_bytes=dest.stat().st_size,generated_ids=ids)
+        del hs
+        connector.cleanup_hidden_states(str(f))
+        records.append(row)
+    manifest={"batch":batch_no,"boundaries":list(BOUNDARIES),"decoder_indices":list(LAYERS),"records":records,
+              "row_contract":"Each feature row j describes token j and supplies the teacher for token j+1. Full sequence is file.token_ids + [terminal_label]. Supervise rows j >= prompt_len - 1. Column 2 is also the raw teacher."}
+    save_json(root/f"manifest-{batch_no}.json",manifest); RESULT_VOL.commit()
+    elapsed=time.monotonic()-start
+    compact=[{k:v for k,v in r.items() if k!="generated_ids"} for r in records]
+    return {"batch":batch_no,"elapsed_seconds":elapsed,"generate_return_seconds":returned-start,
+            "responses":len(records),"accepted":sum(r["finish_reason"]=="stop" for r in records),
+            "all_output_tokens":sum(r["output_len"] for r in records),"usable_train_tokens":sum(r["usable_training_labels"] for r in records),
+            "accepted_all_splits":sum(r["output_len"] for r in records if r["finish_reason"]=="stop"),
+            "stored_bytes":sum(r.get("stored_bytes",0) for r in records),"records":compact}
+
+@app.function(image=image, gpu="H200:4", cpu=(CPUS,CPUS),memory=(RAM*1024,RAM*1024),timeout=LIMIT,startup_timeout=STARTUP,
+              env={"VLLM_DEEP_GEMM_WARMUP":"skip"},
+              scaledown_window=2,retries=0,max_containers=1,single_use_containers=True,
+              volumes={"/weights":TARGET_VOL,"/prior":SOURCE_VOL,"/capture":RESULT_VOL})
+def run(run_id):
+    start=time.monotonic(); root=OUTPUT/run_id;root.mkdir(parents=True,exist_ok=False)
+    result={"status":"starting","run_id":run_id,"batches":[],"image_id":IMAGE,"scope":"raw-mean Arm A"}
+    try:
+        import torch,vllm
+        from vllm.distributed.kv_transfer.kv_connector.v1 import example_hidden_states_connector as conn
+        assert vllm.__version__=="0.34.0" and len(subprocess.check_output(["nvidia-smi","-L"],text=True).splitlines())==4
+        result.update(vllm=vllm.__version__,torch=str(torch.__version__),gpus=subprocess.check_output(["nvidia-smi","--query-gpu=name,uuid,driver_version","--format=csv,noheader"],text=True).splitlines(),
+                      load=subprocess.check_output(["uptime"],text=True).strip(),cpu_count=os.cpu_count())
+        assert all("H200" in v for v in result["gpus"])
+        torch.set_num_threads(CPUS)
+        batches=input_plan()
+        spec={"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":list(BOUNDARIES)}}}
+        with tempfile.TemporaryDirectory(prefix="glm53-one-pass-") as sp:
+            spool=Path(sp)
+            kwargs={"model":str(TARGET),"tensor_parallel_size":4,"dtype":"auto","max_model_len":40960,
+                    "max_num_batched_tokens":16384,"max_num_seqs":16,"enable_chunked_prefill":True,
+                    "kernel_config":{"enable_jit_warmup":False,"enable_flashinfer_autotune":False},
+                    "enable_prefix_caching":False,"gpu_memory_utilization":.92,"speculative_config":spec,
+                    "kv_transfer_config":{"kv_connector":"ExampleHiddenStatesConnector","kv_role":"kv_producer",
+                                          "kv_connector_extra_config":{"shared_storage_path":str(spool),"use_synchronization_lock":True,"num_writer_threads":4}}}
+            result["engine_kwargs"]=kwargs
+            assert all(sum(len(r["prompt_token_ids"]) for r in b)<=kwargs["max_num_batched_tokens"] for b in batches)
+            result["selection"]=[[(r["turn_id"],r["domain"],len(r["prompt_token_ids"]),r["split"]) for r in b] for b in batches]
+            retain(root,"plan.json",result)
+            t0=time.monotonic();llm=vllm.LLM(**kwargs);result["engine_setup_seconds"]=time.monotonic()-t0
+            print("Arm A extractor initialized on real GLM, running independent checks",flush=True)
+            t0=time.monotonic();gate=qualify(llm,vllm,conn,spool);result["qualification_seconds"]=time.monotonic()-t0
+            result["qualification"]=gate;retain(root,"qualification.json",gate)
+            if not gate["passed"]:raise ValueError(f"Extraction correctness gate failed: {gate}")
+            print("Arm A extraction gate passed",json.dumps(gate),flush=True)
+            for i,batch in enumerate(batches,1):
+                if i>1 and time.monotonic()-start+max(1.35*result["batches"][-1]["elapsed_seconds"],450)+70>LIMIT:
+                    result["early_stop"]="Not enough time reserved for another complete batch";break
+                m=collect_batch(llm,vllm,conn,spool,root,batch,i);result["batches"].append(m);retain(root,f"batch-{i}.json",m)
+                retain(root,"durable_progress.json",{**result,"status":"verified_partial","elapsed_seconds":time.monotonic()-start})
+                print(f"Committed batch {i}: {m['accepted']}/16 stopped; {m['usable_train_tokens']} usable training tokens in {m['elapsed_seconds']:.2f}s",flush=True)
+            if sum(b["usable_train_tokens"] for b in result["batches"])==0:raise ValueError("No complete, retained training labels; cannot price this path")
+            result["status"]="verified"
+    except Exception:
+        result.update(status="failed",error=traceback.format_exc())
+    result["elapsed_seconds"]=time.monotonic()-start
+    result["volume_bytes"]=sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+    retain(root,"result.json",result)
+    return result
+
+@app.local_entrypoint()
+def main(out_dir:str,run_id:str="raw-a-v2"):
+    from glm_flash_drafter.budget import BudgetLedger
+    out=Path(out_dir);out.mkdir(parents=True,exist_ok=True)
+    ledger=BudgetLedger(out/"budget.json",experiment_id=EXP,initial_cap_usd=CAP)
+    assert ledger.summary().cap_usd==CAP
+    # Two batches of at most 16 turns, bounded output length and input lengths.
+    max_storage=MAX_PERSISTED/2**30+.10
+    reserved=(LIMIT+STARTUP+35)*RATE+.09*max_storage+.25
+    ledger.reserve_run(run_id,"stage_4",reserved,experiment_id=EXP)
+    call=run.spawn(run_id)
+    save_json(out/(run_id+"-call.json"),{"app":app.app_id,"call":call.object_id,"cap_usd":CAP,
+                                       "reserve_usd":reserved,"gpu_timeout_seconds":LIMIT,"utc":datetime.datetime.now(datetime.UTC).isoformat()})
+    print(f"Submitted combined regen and capture: {app.app_id} {call.object_id}, reserve ${reserved:.2f}",flush=True)
+    result=call.get();save_json(out/(run_id+".json"),result)
+    sec=result["elapsed_seconds"]
+    ledger.record_actual(run_id,sec,4*.001386*sec,(CPUS*.0000131+RAM*.00000222)*sec,
+                         result["volume_bytes"]/2**30,experiment_id=EXP)
+    print("Result",result["status"],"runtime",round(sec,1),"compute estimate",round(sec*RATE,2),flush=True)
+    if result["status"]!="verified":raise RuntimeError(result.get("error","failed"))

@@ -1,0 +1,34 @@
+# Independent CPU readback
+
+`cpu_preflight.json` records the frozen input hashes, the historical source records, and the checks on the full family ledger. It does not record a new admission. `negative_controls.json` records the executed controls. The queue interoperability control used fabricated metadata and no prompt text.
+
+From the worktree root:
+
+```sh
+checks=/tmp/opencode-scratch/combined-regen-capture/selection-research-16278/reserve-001/checks
+opb="$PWD/artifacts/datasets/open-perfectblend"
+"$checks/verify_reserve.py" "$opb" /absolute/path/to/batch
+```
+
+`batch` must contain `selection.parquet`, `turns.parquet`, and `opening_tokens.parquet`. For a full readback, it also needs the published candidate dispositions, selection receipt, final disposition table, train and held-out queues, and user-only source package. The published `annotations/`, `queues/`, and `data/` layout is recognized. For the staging `final/` layout, the verifier also recognizes its sibling `compiled-reviews/reviewed_turns.parquet`. `OPB_FINAL_DISPOSITIONS` can point to the compiled final product elsewhere if it matches the selection receipt. The verifier never opens individual reviewer response files.
+
+The command prints the path to `reserve_readback_<batch-path-hash>.json` in `checks/`. It leaves the batch untouched.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The CPU reserve checks passed for the named bytes. |
+| 1 | A required table is missing, malformed, or contradicts verified evidence. |
+| 2 | The three core tables passed, but additional evidence for the full check is missing. See `unproven` in the receipt. |
+
+The verifier checks the actual selected file and row, raw user message and ordinal, canonical branch, frozen split, known holds, reviewed case (including original preceding messages), and first ineligible turn. It replays the family choice from the published candidate bank and the final admission order. It renders each unmodified opening with the pinned tokenizer and checks every opening ID. In the queue and user-only packages it checks all ten training partitions, both held-out partitions, calibration membership, stable turn IDs, seeds, and dispatch flags. It checks the final decisions against their source addresses; it does not certify the semantic judgment of a reviewer.
+
+Only the local CPU libraries are used. On this machine the launcher uses the cached Python 3.13 environment. Set `OPB_PYTHON` to another Python with DuckDB, Jinja2, and tokenizers if needed. For a moved copy of the frozen inputs, `OPB_TARGET_DIR` can identify the pinned target tokenizer directory.
+
+To repeat the historical preflight or controls:
+
+```sh
+"$checks/cpu-python.sh" "$checks/preflight.py" "$opb"
+"$checks/cpu-python.sh" "$checks/verify_controls.py" "$opb"
+```
+
+The preflight needs the original local sibling evidence and the specified worktree revision. The later verifier rehashes the frozen snapshots, checks the known memberships, and flags newly visible unclassified admission artifacts. No check grants permission to generate or train. No response lengths, retained positions, or target outputs are measured.

@@ -1,0 +1,178 @@
+{
+  "checkpoints": {
+    "1000": {
+      "planned_task_counts": {
+        "chat": 119,
+        "code": 476,
+        "math": 357,
+        "stem": 237
+      },
+      "planned_task_percent": {
+        "chat": 10.01,
+        "code": 40.03,
+        "math": 30.03,
+        "stem": 19.93
+      },
+      "planned_turns": 1189,
+      "reference_fixed_opener_cycle": {
+        "chat": 10.93,
+        "code": 41.68,
+        "math": 25.2,
+        "stem": 22.19
+      }
+    },
+    "200": {
+      "planned_task_counts": {
+        "chat": 25,
+        "code": 103,
+        "math": 61,
+        "stem": 57
+      },
+      "planned_task_percent": {
+        "chat": 10.16,
+        "code": 41.87,
+        "math": 24.8,
+        "stem": 23.17
+      },
+      "planned_turns": 246,
+      "reference_fixed_opener_cycle": {
+        "chat": 10.16,
+        "code": 41.87,
+        "math": 24.8,
+        "stem": 23.17
+      }
+    },
+    "2000": {
+      "planned_task_counts": {
+        "chat": 240,
+        "code": 958,
+        "math": 718,
+        "stem": 478
+      },
+      "planned_task_percent": {
+        "chat": 10.03,
+        "code": 40.02,
+        "math": 29.99,
+        "stem": 19.97
+      },
+      "planned_turns": 2394,
+      "reference_fixed_opener_cycle": {
+        "chat": 11.26,
+        "code": 41.75,
+        "math": 25.24,
+        "stem": 21.75
+      }
+    },
+    "3000": {
+      "planned_task_counts": {
+        "chat": 362,
+        "code": 1446,
+        "math": 1086,
+        "stem": 723
+      },
+      "planned_task_percent": {
+        "chat": 10.01,
+        "code": 39.98,
+        "math": 30.02,
+        "stem": 19.99
+      },
+      "planned_turns": 3617,
+      "reference_fixed_opener_cycle": {
+        "chat": 11.86,
+        "code": 41.26,
+        "math": 25.58,
+        "stem": 21.3
+      }
+    },
+    "3600": {
+      "planned_task_counts": {
+        "chat": 434,
+        "code": 1736,
+        "math": 1302,
+        "stem": 869
+      },
+      "planned_task_percent": {
+        "chat": 10.0,
+        "code": 39.99,
+        "math": 29.99,
+        "stem": 20.02
+      },
+      "planned_turns": 4341,
+      "reference_fixed_opener_cycle": {
+        "chat": 11.75,
+        "code": 41.21,
+        "math": 25.58,
+        "stem": 21.46
+      }
+    },
+    "4000": {
+      "planned_task_counts": {
+        "chat": 488,
+        "code": 1940,
+        "math": 1448,
+        "stem": 968
+      },
+      "planned_task_percent": {
+        "chat": 10.07,
+        "code": 40.05,
+        "math": 29.89,
+        "stem": 19.98
+      },
+      "planned_turns": 4844,
+      "reference_fixed_opener_cycle": {
+        "chat": 11.76,
+        "code": 41.18,
+        "math": 25.5,
+        "stem": 21.56
+      }
+    },
+    "4800": {
+      "planned_task_counts": {
+        "chat": 680,
+        "code": 2423,
+        "math": 1509,
+        "stem": 1279
+      },
+      "planned_task_percent": {
+        "chat": 11.54,
+        "code": 41.13,
+        "math": 25.62,
+        "stem": 21.71
+      },
+      "planned_turns": 5891,
+      "reference_fixed_opener_cycle": {
+        "chat": 11.54,
+        "code": 41.13,
+        "math": 25.62,
+        "stem": 21.71
+      }
+    },
+    "500": {
+      "planned_task_counts": {
+        "chat": 59,
+        "code": 237,
+        "math": 178,
+        "stem": 118
+      },
+      "planned_task_percent": {
+        "chat": 9.97,
+        "code": 40.03,
+        "math": 30.07,
+        "stem": 19.93
+      },
+      "planned_turns": 592,
+      "reference_fixed_opener_cycle": {
+        "chat": 11.25,
+        "code": 41.8,
+        "math": 24.6,
+        "stem": 22.35
+      }
+    }
+  },
+  "input_families": 4800,
+  "method": "Keep first 200 entries unchanged. Then select the least-admitted logical shard, ties by shard number. Within it select among four stable opener-domain lane heads to minimize squared deviation in planned reviewed response counts from 4:3:2:1. Tie-break immutable queue_order then family ID. Preserve source prefixes, every family remains with its original shard.",
+  "shuffled_source_agrees": true,
+  "status": "offline projection, not accepted replies",
+  "table_sha256": "56e304368e0ca7299bcd929577eab8bbc79affa535ae367ea187560d9fa60959",
+  "use": "The training source files use admission_order. queue_order/train_order are the candidate baseline, not the post-calibration order. Do not fill quotas from whichever requests complete first. Compare actual committed reply mix and yield after calibration."
+}

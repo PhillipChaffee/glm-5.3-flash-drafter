@@ -1,0 +1,176 @@
+"""Read the public queue indices, compare with raw-derived identities, and independently reproduce their recipes."""
+
+import json
+from collections import Counter, defaultdict
+from fractions import Fraction
+
+from frozen_inputs import REV, TARGET_SHA, file_sha, query_dicts, read_json, require, sha
+
+
+CYCLE = ("code", "math", "stem", "code", "chat", "math", "code", "stem", "code", "math")
+MIX = Counter(CYCLE)
+POLICY = {
+    "id": "first-10m-opb-generation-v1", "target": "zai-org/GLM-5.3-Flash",
+    "target_revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+    "tokenizer_sha256": TARGET_SHA["tokenizer.json"], "chat_template_sha256": TARGET_SHA["chat_template.jinja"],
+    "temperature": 1.0, "top_p": 0.95, "reasoning_effort": "max", "clear_thinking": False,
+    "max_output_tokens": 32768, "stop_token_ids": [154820, 154827, 154829],
+}
+HELD = {"val": "heldout/validation/validation-", "test": "heldout/sealed-final-test/final-test-"}
+
+
+def json_sha(obj):
+    return sha(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode())
+
+
+def turn_seed(fid, ordinal):
+    h = json_sha(["opb-turn-seed-v1", 42, REV, json_sha(POLICY), fid, ordinal])
+    return int(h[:16], 16) % (1 << 63)
+
+
+def queue_layout(batch):
+    # The producer accepts an arbitrary output directory under batch_root. Never traverse review/ or other work areas.
+    candidates = [batch, *(p for p in batch.iterdir() if p.is_dir() and not p.name.startswith(".") and
+                            not any(t in p.name.lower() for t in ("review", "annotation", "case", "blind", "example", "synthetic")))]
+    roots = [p for p in candidates if (p / "train").is_dir() and ((p / "train/shard-00").is_dir() or (p / "heldout").is_dir())]
+    require(len(roots) <= 1, "ambiguous physical reserve queue roots")
+    return roots[0] if roots else None
+
+
+def train_order(shard, queue_order):
+    group, offset = divmod(queue_order, 10)
+    if group < 10:
+        if shard < 2:
+            return (2*group+shard)*10+offset
+        return 200+(8*group+shard-2)*10+offset
+    return (10*group+shard)*10+offset
+
+
+def families_in_queue(selected, groups, openings):
+    """Get expected family order from immutable ranks, independently of any producer output."""
+    cells = defaultdict(lambda: defaultdict(list))
+    for n, s in selected.items():
+        band = int(openings[n]["prompt_len"] > 2048) + int(openings[n]["prompt_len"] > 8192)
+        key = (band, s["source"], len(groups[n]) > 1)
+        cells[s["split"], s["opener_domain"]][key].append((s["selection_rank"],s["family_id"],n))
+    arrivals = defaultdict(list)
+    for (split, dom), domain_cells in cells.items():
+        modulo = 10 if split == "train" else 1
+        dealt = defaultdict(list)
+        total = 0
+        for key, vals in sorted(domain_cells.items()):
+            for _, _, n in sorted(vals):
+                dealt[total % modulo, key].append(n)
+                total += 1
+        for (shard, key), vals in dealt.items():
+            phase = int(json_sha(["opb-cell-v1",42,split,shard,dom,*key])[:8], 16)
+            for j, n in enumerate(vals):
+                arrivals[split,shard,dom].append((Fraction((j<<32)+phase, len(vals)),
+                                                   selected[n]["selection_rank"], selected[n]["family_id"], n))
+    expected = {}
+    for split in ("train", "val", "test"):
+        for shard in (range(10) if split == "train" else range(1)):
+            streams = {dom: iter(x[-1] for x in sorted(arrivals[split,shard,dom])) for dom in MIX}
+            cycles = 48 if split == "train" else 60
+            expected[split,shard] = [next(streams[dom]) for _ in range(cycles) for dom in CYCLE]
+    return expected
+
+
+def read_queues(batch, d, selected, groups, openings, turn_index):
+    base = queue_layout(batch)
+    if not base:
+        return {}, [], {"status": "unproven", "reason": "Physical train/held-out queue indices not present."}
+    manifest = read_json(base / "receipt.json")
+    require((manifest["schema"], manifest["status"],manifest["dispatch_authorized"],manifest["generation_performed"],
+             manifest["source_revision"],manifest["recipe_sha256"],manifest["root_seed"],manifest["seed_namespace"]) ==
+            ("opb-first-10m-reserve-queues-v1","candidate_indices_only",False,False,REV,json_sha(POLICY),42,"opb-turn-seed-v1"),
+            "queue publication receipt is not the pinned, dispatch-disabled recipe")
+    require(json_sha(manifest["recipe"]) == json_sha(POLICY), "generation recipe or stop set differs")
+    require(manifest["domain_cycle"] == list(CYCLE) and manifest["candidate_family_caps"] == {"train":4800,"val":600,"test":600},
+            "wrong queue cycle or split caps")
+    seen, used, calibration, owners, projection = set(), [base/"receipt.json"], [], {}, {}
+
+    def read(rel):
+        p = base / rel
+        require(rel in manifest["files"] and file_sha(p) == manifest["files"][rel]["sha256"] and
+                p.stat().st_size == manifest["files"][rel]["bytes"], "queue file missing or corrupt: " + rel)
+        rows = query_dicts(d, "SELECT * FROM read_parquet(?)", [str(p)])
+        require(len(rows) == manifest["files"][rel]["rows"], "queue row count contradicts receipt: " + rel)
+        used.append(p)
+        seen.add(rel)
+        return rows
+
+    for key in ("selection", "turns", "opening_tokens"):
+        p = batch / (key + ".parquet")
+        require(manifest["inputs"][key] == {"sha256": file_sha(p), "bytes": p.stat().st_size},
+                "queue built from different batch table: " + key)
+    expected = families_in_queue(selected, groups, openings)
+    turn_ids, seeds = set(), set()
+    null_ix = 0
+    for (split, q), seq in expected.items():
+        is_train = split == "train"
+        shard = q if is_train else None
+        path = f"train/shard-{q:02d}/" if is_train else HELD[split]
+        rows = sorted(read(path+"families.parquet"), key=lambda r:r["queue_order"])
+        turns = sorted(read(path+"turns.parquet"), key=lambda r:(r["queue_order"], r["user_ordinal"]))
+        require(len(rows) == len(seq), "wrong per-shard or held-out family count")
+        cursor = 0
+        for ix, (n, r) in enumerate(zip(seq, rows, strict=True)):
+            s = selected[n]
+            fid, train_ix = s["family_id"], train_order(q,ix) if is_train else None
+            locator = {"family_id":fid, "source_row":n, "split":split, "queue_order":ix, "train_order":train_ix,
+                       "logical_shard":shard, "dispatch_authorized":False}
+            plen = openings[n]["prompt_len"]
+            fields = dict(locator, source=s["source"],opener_domain=s["opener_domain"],selection_rank=s["selection_rank"],
+                          prompt_len=plen, length_band="<=2048" if plen<=2048 else ("2049..8192" if plen<=8192 else ">8192"),
+                          prefix_turns=len(groups[n]), requires_long_context_qualification=plen>8192)
+            require(all(k in r and r[k] == v for k,v in fields.items()), "physical family, split isolation, source order or shard recipe mismatch")
+            require(r["dispatch_authorized"] is False, "queue family dispatch authorized")
+            projection[n] = (fid,n,split,shard if is_train else -1,ix)
+            if is_train:
+                owners[n] = q
+                if train_ix < 200:
+                    calibration.append(r)
+            for src in groups[n]:
+                require(cursor < len(turns), "physical turn queue omitted part of a family")
+                t = turns[cursor]
+                cursor += 1
+                ordinal = src["user_ordinal"]
+                tid, seed = f"{fid}:t{ordinal}", turn_seed(fid,ordinal)
+                bindings = dict(locator, user_ordinal=ordinal, domain=src["domain"], turn_id=tid, generation_seed=seed,
+                                requires_accepted_predecessor=ordinal>0, requires_long_context_qualification=(plen>8192 if not ordinal else None))
+                require(all(k in t and t[k] == v for k,v in bindings.items()),
+                        "turn in wrong queue, stable ID, seed, predecessor, qualification or split mismatch")
+                require(t["dispatch_authorized"] is False and tid not in turn_ids and seed not in seeds, "authorized or duplicate turn ID/seed")
+                turn_ids.add(tid)
+                seeds.add(seed)
+                actual_ix = turn_index[n,ordinal]["source_message_index"]
+                if t["source_message_index"] is None:
+                    require(src.get("source_message_index") is None, "source message index lost in handoff")
+                    null_ix += 1
+                else:
+                    require(t["source_message_index"] == actual_ix, "queue source message index does not name the raw user turn")
+        require(cursor == len(turns), "extra physical turns outside the selected prefix")
+    actual_calibration = sorted(read("calibration/first-200.parquet"), key=lambda r:r["train_order"])
+    require(len(calibration) == 200 and actual_calibration == sorted(calibration,key=lambda r:r["train_order"]),
+            "calibration set is not exactly the first 200 training candidates")
+    require(len(turn_ids) == manifest["distinct_turn_ids"] == len(seeds) == manifest["distinct_generation_seeds"],
+            "queue manifest ID/seed count mismatch")
+    if "all_assignments.parquet" in manifest["files"]:
+        unified = read("all_assignments.parquet")
+        require(len(unified) == len(projection) and
+                {tuple(r[k] for k in ("family_id","source_row","split","logical_shard","queue_order")) for r in unified}
+                == set(projection.values()), "all-split packaging index differs from separate train and held-out queues")
+    require(seen == set(manifest["files"]), "unverified or missing artifacts in queue receipt")
+    directory_files = {str(p.relative_to(base)) for subtree in ("train","heldout","calibration")
+                       for p in (base/subtree).rglob("*.parquet")}
+    if (base/"all_assignments.parquet").exists():
+        directory_files.add("all_assignments.parquet")
+    require(directory_files == seen, "unlisted train/held-out/calibration Parquet file")
+    return owners, used, {
+        "status":"verified", "queue_root":str(base), "train_shards":10, "validation_queues":1, "sealed_final_test_queues":1,
+        "family_files":12, "turn_files":12, "payloads_rehashed":len(seen), "source_bound_turn_ids":len(turn_ids),
+        "generation_seeds_recomputed":len(seeds), "source_message_indices_recovered_where_queue_null":null_ix,
+        "all_queue_orders_reproduced": True, "calibration_counted_once":200,
+        "recipe_sha256":json_sha(POLICY), "reserve_is_dispatch_authorization":False,
+    }

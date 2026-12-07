@@ -1,0 +1,100 @@
+"""Finish an existing fixed-200 run. The observer has no submission operation."""
+import argparse
+from datetime import datetime,UTC
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import tail_host as h
+from tail_limits import OPERATOR_SCOPE,PLAN_SHA,RUN,SLOTS
+
+CPU=h.HERE.parent/"cpu-env/bin/python"
+DEPS="/tmp/opencode-scratch/combined-regen-capture/collector-69640/deps"
+
+
+def local(label,command,directory,*,allowed=(0,)):
+    env={**os.environ,"PYTHONDONTWRITEBYTECODE":"1","PYTHONSAFEPATH":"1","CUDA_VISIBLE_DEVICES":"","OMP_NUM_THREADS":"2",
+         "TRANSFORMERS_OFFLINE":"1","HF_HUB_OFFLINE":"1","TOKENIZERS_PARALLELISM":"false",
+         "PYTHONPATH":os.pathsep.join(map(str,(h.CODE,h.HERE,h.HERE.parent,DEPS)))}
+    with (directory/(label+".stdout")).open("xb") as out,(directory/(label+".stderr")).open("xb") as err:
+        process=subprocess.run(list(map(str,command)),cwd=h.REPO,env=env,stdout=out,stderr=err)
+    if process.returncode not in allowed:
+        last=(directory/(label+".stderr")).read_text(errors="replace")[-1600:]
+        raise RuntimeError(f"{label} exited {process.returncode}: {last}")
+    return (directory/(label+".stdout")).read_text()
+
+
+def closeout(directory,statement,down):
+    from tail_watch import named_inputs
+    app,calls=named_inputs();stop=h.read(h.CTL/"stopped.json");uid=down["capture_id"]
+    h.check(stop["app_id"]==app["app_id"] and stop["capture_id"]==uid and stop["provider_state"]=="APP_STATE_STOPPED" and stop["running_tasks"]==0,
+            "unconfirmed stop")
+    binding={}
+    for slot,i in SLOTS.items():
+        result=h.CTL/slot/(slot+".result.json")
+        k=f"leases/{slot}/returned.json"
+        if slot not in calls or k not in down["objects"] or not result.exists():return None
+        raw=h.OUTPUT/"download"/k
+        h.check(h.digest(raw)==down["objects"][k]["sha256"] and h.read(result)==h.read(raw),"remote and downloaded returns differ")
+        returned=h.read(raw);call=calls[slot]
+        if "error" in returned or not stop["outcomes"][slot].get("successful"):return None
+        h.check(returned["capture_id"]==uid and returned["output_volume_id"]==down["volume_id"] and returned["call_id"]==call["call_id"] and
+                returned["app_id"]==app["app_id"] and returned["plan_sha256"]==PLAN_SHA and returned["input_id"].startswith("in-"),
+                "return not bound to correct continuation and provider input")
+        binding[f"shard-{i:02d}"]={**{key:returned[key] for key in ("app_id","call_id","input_id","slot")},"return_sha256":h.digest(raw)}
+    out=directory/"closeout.json"
+    h.put(out,{"plan_sha256":PLAN_SHA,"capture_id":uid,"volume_id":down["volume_id"],"calls":binding,
+           "stopped_apps":{app["app_id"]:{"app_id":app["app_id"],"state":"stopped","tasks":"0"}},
+           "billing_export":{"path":str(statement.relative_to(h.OUTPUT)),"sha256":h.digest(statement)}})
+    return out
+
+
+def measure():
+    from export_tail_charges import export
+    prefix="postflight-"+datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    directory=h.OUTPUT/prefix
+    directory.mkdir(exist_ok=False)
+    down=h.read(h.OUTPUT/"volume-readback.json");fund=h.read(h.OUTPUT/"funding-handoff.json")
+    h.check(down["run_id"]==fund["run_id"]==RUN and fund["approval_sha256"]==OPERATOR_SCOPE and down["ten_worker_approval"] is False,"foreign observations")
+    statement=export()
+    local("settlement",[CPU,"-B",h.HERE/"tail_finance.py","settle","--records",h.RECORDS,"--statement",statement,"--apply"],directory,allowed=(0,2))
+    finance=h.OUTPUT/"combined-finance.json"
+    bill=h.read(finance);close=closeout(directory,statement,down)
+    extra=[]
+    if close:
+        extra+=["--closeout-path",close,"--closeout-sha256",h.digest(close)]
+        if not bill["pending"]:
+            extra+=["--finance-path",finance,"--finance-sha256",h.digest(finance)]
+    audit=directory/"readback"
+    local("union-reader",[CPU,"-B","-m","gpu.modal_workers.continuation_audit",h.PREVIOUS,h.RAW_QUEUES,h.INPUTS/"wave-inputs.json",PLAN_SHA,
+          h.OUTPUT/"download",audit,*extra],directory)
+    authority=h.digest(h.INPUTS/"authority.json")
+    text=local("measurements",[CPU,"-B",h.HERE/"tail_metrics.py","--audit",audit,"--audit-sha256",h.digest(audit/"report.json"),
+               "--plan",h.INPUTS,"--queues",h.RAW_QUEUES,"--authority-sha256",authority,"--statement",statement],directory,allowed=(0,2))
+    metrics=json.loads(text);native=h.read(audit/"report.json");quote=metrics.get("step5_quote")
+    h.check(quote is None or native["qualification"]=="qualified" and not bill["pending"] and bill["within_caps"],"quote lacks full native and financial evidence")
+    h.put(directory/"measurements.json",metrics)
+    evidence={"app":h.read(h.CTL/"app.json")["app_id"],"run_id":RUN,"capture_id":down["capture_id"],"volume_id":down["volume_id"],
+              "native_qualification":native["qualification"],"fresh_positions":native["fresh_positions"],"retained_replies":native["retained_replies"],
+              "attempted_by_shard":{s:x["attempted_families"] for s,x in native["shards"].items()},"posted_pilot_usd":bill["combined_published_pilot_usd"],
+              "billing_pending":bill["pending"],"forecast_present":quote is not None,"ten_worker_authorized":False,"directory":directory.name,
+              "native_sha256":h.digest(audit/"report.json"),"metrics_sha256":h.digest(directory/"measurements.json")}
+    h.put(directory/"completion.json",evidence)
+    print(json.dumps(evidence,sort_keys=True),flush=True)
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser();parser.add_argument("operation",choices=["finish","measure"])
+    args=parser.parse_args()
+    if args.operation=="finish":
+        from tail_watch import observe
+        from tail_get import get
+        observe()
+        until=time.monotonic()+600
+        while not get():
+            if time.monotonic()>=until:raise RuntimeError("saved and stopped; waiting only for delayed provider graph. Rerun finish against existing bytes")
+            time.sleep(15)
+    measure()

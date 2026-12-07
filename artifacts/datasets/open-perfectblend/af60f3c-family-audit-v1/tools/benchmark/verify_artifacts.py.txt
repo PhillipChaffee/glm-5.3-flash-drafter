@@ -1,0 +1,192 @@
+"""Read back every reported hold, every registry alias, and the parent CLI's fixture outputs."""
+
+import hashlib
+import json
+import os
+from collections import Counter
+from pathlib import Path
+
+from build_registry import FILES
+from index_prompts import load_prompts, make_views, tokens, trigrams
+from io_util import CATALOG, HERE, db, dump, require, sha_file
+from stage_catalog_inputs import verify as verify_structural_files
+from test_controls import distance_oracle
+
+
+def verify_registry(conn):
+    actual_rows = {}
+    for name in FILES:
+        file = HERE / "source" / name
+        require(sha_file(file) == FILES[name][1], name)
+        for line, row in enumerate(file.read_bytes().splitlines(), 1):
+            actual_rows[name, line] = json.loads(row)["prompt"]
+    to_resolve = dict(actual_rows)
+    registry = HERE / "benchmark_registry.parquet"
+    for bid, raw, names, locations, alias_count in conn.execute("SELECT * FROM read_parquet(?)", [str(registry)]).fetchall():
+        aliases = json.loads(locations)
+        require(bid == "specbench:" + hashlib.sha256(raw.encode()).hexdigest(), "registry ID mismatch")
+        require(len(aliases) == alias_count and set(names) == {e["file"][:-6] for e in aliases}, "registry alias provenance mismatch")
+        for loc in aliases:
+            require(to_resolve.pop((loc["file"], loc["line"])) == raw, "wrong literal scoring input in registry")
+    require(not to_resolve, "missing scoring locations")
+    return len(actual_rows), len(set(actual_rows.values()))
+
+
+def literal_without_transport(text, prompt):
+    if (prompt.files & {"HumanEval", "tool_call"} or prompt.categories & {"coding", "extraction"}
+            or any(x in prompt.text for x in ("```", "\t", "\n    "))):
+        return text.replace("\r\n", "\n").strip("\n")
+    return " ".join(text.split())
+
+
+def verify_hits(conn):
+    path = HERE / "benchmark_hits.parquet"
+    report = json.loads((HERE / "benchmark_coverage.json").read_text())
+    require(sha_file(path) == report["benchmark_hits_sha256"], "hit file hash mismatch")
+    turns = CATALOG / "user_turns.parquet"
+    orphans = conn.execute("""
+        SELECT count(*) FROM read_parquet(?) h ANTI JOIN read_parquet(?) u
+        USING(source_row,user_ordinal,source_message_index,user_text_sha256)
+    """, [str(path), str(turns)]).fetchone()[0]
+    require(orphans == 0, "held turn missing from structural index")
+    prompts = load_prompts()
+    views = {(prompts[v.prompt].bid,v.kind): (prompts[v.prompt], v.t) for v in make_views(prompts)}
+    cur = conn.execute("""
+        SELECT h.*, c.body FROM read_parquet(?) h LEFT JOIN read_parquet(?) c USING(user_text_sha256)
+        ORDER BY reason,sha256(hex(h.user_text_sha256)||h.benchmark_id),source_row
+    """, [str(path), str(HERE / "catalog_texts.parquet")])
+    names = [c[0] for c in cur.description]
+    seen, checked, examples = set(), Counter(), {}
+    for values in cur.fetchall():
+        h = dict(zip(names, values, strict=True))
+        body, bid, reason = h["body"], h["benchmark_id"], h["reason"]
+        key = (h["source_row"], h["user_ordinal"], bid)
+        require(key not in seen and hashlib.sha256(body.encode()).digest() == h["user_text_sha256"], f"wrong text or repeated hold: {key}")
+        seen.add(key)
+        p, vt = views[bid, h["match_view"]]
+        t = tokens(body)
+        a,b,x,y = (h[k] for k in ("text_start_token","text_end_token","view_start_token","view_end_token"))
+        require(0 <= a < b <= len(t) == h["text_tokens"] and 0 <= x < y <= len(vt) == h["view_tokens"], (key, "offsets"))
+        require(h["disposition"] == ("exclude" if reason.startswith("confirmed_") else "quarantine"), (key, "disposition"))
+        if reason.startswith("confirmed_"):
+            require(h["match_view"] == "full" and (x,y) == (0,len(vt)), (key, "confirmed partial match"))
+            if reason == "confirmed_exact_whole":
+                require(body == p.text, (key, "not literal exact"))
+            elif reason == "confirmed_verbatim_embedded":
+                require(p.text in body, (key, "missing literal complete prompt"))
+            elif reason in ("confirmed_layout_whole","confirmed_layout_embedded"):
+                require(literal_without_transport(p.text,p) in literal_without_transport(body,p), (key, "not a case-sensitive complete layout copy"))
+            else:
+                raise ValueError(f"unknown confirmed reason: {reason}")
+        if h["exact_span_tokens"] is not None:
+            require(t[a:b] == vt[x:y] and h["exact_span_tokens"] == b-a, (key, "bad contiguous span"))
+        elif h["token_edit_distance"] is not None:
+            require(distance_oracle(vt[x:y],t[a:b],False)[-1] == h["token_edit_distance"], (key, "incorrect edit distance"))
+        elif h["shared_trigram_count"] is not None:
+            common = set(trigrams(t[a:b])) & set(trigrams(vt[x:y]))
+            small = vt if len(vt) <= len(t) else t
+            require(len(common) == h["shared_trigram_count"] and len(set(trigrams(small))) == h["short_side_distinct_trigrams"], (key, "incorrect containment count"))
+        else:
+            raise ValueError((key, "no verifiable evidence"))
+        checked[reason] += 1
+        examples.setdefault(reason, {k:h[k] for k in ("source_row","user_ordinal","benchmark_id","disposition","match_view","text_start_token",
+                        "text_end_token","view_start_token","view_end_token","exact_span_tokens","token_edit_distance",
+                        "rare_anchors","shared_content_terms","shared_trigram_count","short_side_distinct_trigrams")})
+    require(len(seen) == report["held_turn_benchmark_pairs"] and sum(a["corpus_turns"] for a in report["by_corpus_source"]) == 1884616, "incomplete coverage")
+    return checked, examples
+
+
+def verify_parents(conn):
+    tests = json.loads((HERE / "control_results.json").read_text())
+    require(tests["all_passed"] and all(t["passed"] for t in tests["fixture_results"]), "failed controls")
+    actual = conn.execute("SELECT parent_key,reason,benchmark_id FROM read_parquet(?) ORDER BY ALL", [str(HERE / "control_parent_hits.parquet")]).fetchall()
+    want = sorted((case["case"],h["reason"],h["benchmark_id"]) for case in tests["fixture_results"] for h in case["actual"])
+    require(actual == want, "parent command disagrees with fixture evidence")
+    return {"fixture_parent_keys": tests["fixture_count"], "expected_and_observed_parent_hold_pairs": len(actual),
+            "parent_keys_held": len({x[0] for x in actual}), "full_parent_output_matches_controls": True}
+
+
+def verify_recovered_parents(conn):
+    primary = HERE / "parent_benchmark_hits.parquet"
+    receipt = primary.with_suffix(".coverage.json")
+    if not receipt.exists():
+        return None
+    run = json.loads(receipt.read_text())
+    src = Path(run["source"])
+    ev = primary.with_suffix(".evidence.parquet")
+    require(sha_file(src) == run["source_sha256"] and sha_file(primary) == run["output_sha256"]
+            and sha_file(ev) == run["evidence_sha256"], "recovered parent input/output digests changed")
+    counts = conn.execute("SELECT count(*),count(DISTINCT parent_key),count(DISTINCT parent_text) FROM read_parquet(?)", [str(src)]).fetchone()
+    require(counts == (run["input_rows"],run["distinct_parent_keys"],run["distinct_exact_parent_texts"]), "incorrect recovered parent coverage")
+    orphans = conn.execute("""
+        SELECT count(*) FROM read_parquet(?) e ANTI JOIN (SELECT DISTINCT parent_key,unhex(sha256(parent_text)) AS parent_text_sha256
+            FROM read_parquet(?)) p USING(parent_key,parent_text_sha256)""", [str(ev),str(src)]).fetchone()[0]
+    missing = conn.execute("""
+        SELECT count(*) FROM read_parquet(?) h ANTI JOIN read_parquet(?) e USING(parent_key,reason,benchmark_id)""", [str(primary),str(ev)]).fetchone()[0]
+    unresolved = conn.execute("SELECT count(*) FROM read_parquet(?) h ANTI JOIN read_parquet(?) r USING(benchmark_id)", [str(primary),str(HERE / "benchmark_registry.parquet")]).fetchone()[0]
+    pairs, ids = conn.execute("SELECT count(*),count(DISTINCT parent_key) FROM read_parquet(?)", [str(primary)]).fetchone()
+    require((orphans, missing, unresolved) == (0,0,0) and (pairs,ids) == (run["held_parent_benchmark_pairs"],run["held_parent_keys"]), "recovered parent evidence mismatch")
+    prompts = load_prompts()
+    views = {(prompts[v.prompt].bid,v.kind): v for v in make_views(prompts)}
+    cur = conn.execute("""
+        SELECT e.*,p.parent_text FROM read_parquet(?) e JOIN (
+            SELECT DISTINCT parent_key,parent_text,unhex(sha256(parent_text)) parent_text_sha256 FROM read_parquet(?)
+        ) p USING(parent_key,parent_text_sha256)""", [str(ev),str(src)])
+    names = [c[0] for c in cur.description]
+    metrics, datasets = Counter(), Counter()
+    for raw in cur.fetchall():
+        h = dict(zip(names, raw, strict=True))
+        v = views[h["benchmark_id"],h["match_view"]]
+        t = tokens(h["parent_text"])
+        a,b,x,y = (h[k] for k in ("text_start_token","text_end_token","view_start_token","view_end_token"))
+        st, sv = t[a:b],v.t[x:y]
+        require(0 <= a < b <= len(t) and 0 <= x < y <= len(v.t), "parent evidence offsets out of bounds")
+        if h["exact_span_tokens"] is not None:
+            require(st == sv and len(st) == h["exact_span_tokens"], "incorrect parent overlap length")
+        elif h["token_edit_distance"] is not None:
+            require(distance_oracle(sv,st,False)[-1] == h["token_edit_distance"], "incorrect parent edit distance")
+        else:
+            require(len(set(trigrams(sv)) & set(trigrams(st))) == h["shared_trigram_count"], "incorrect parent trigram overlap")
+        metrics[h["reason"]] += 1
+        datasets.update(prompts[v.prompt].files)
+    return {"input_rows_and_keys_and_distinct_texts": counts, "held_keys": ids, "held_key_benchmark_pairs": pairs,
+            "source_sha256": run["source_sha256"], "unresolved_parent_or_benchmark_or_evidence_records": 0,
+            "independently_rechecked_metrics_by_reason": metrics, "parent_evidence_dataset_counts_including_aliases": datasets}
+
+
+def seal():
+    files = [
+        "README.md", "pinned_tree.json", "benchmark_hits.parquet", "benchmark_registry.parquet", "benchmark_coverage.json",
+        "catalog_coverage.json","registry_coverage.json","shingle_coverage.json","shingle_frequencies.json.gz","catalog_texts.parquet",
+        "control_results.json","control_parents.parquet","control_parent_hits.parquet","control_parent_hits.evidence.parquet",
+        "control_parent_hits.coverage.json","evidence_readback.json",
+    ]
+    for name in ("source", "catalog_inputs"):
+        files.extend(str(p.relative_to(HERE)) for p in (HERE / name).rglob("*") if p.is_file())
+    if (HERE / "parent_benchmark_hits.coverage.json").is_file():
+        files.extend(("parent_benchmark_hits.coverage.json","parent_benchmark_hits.parquet","parent_benchmark_hits.evidence.parquet"))
+    if (HERE / "lineage_parent_texts.parquet").is_file():
+        files.append("lineage_parent_texts.parquet")
+    files.extend(p.name for p in HERE.glob("*.py"))
+    tmp = HERE / ".sha256sums.tmp"
+    tmp.write_text("".join(sha_file(HERE / name) + "  " + name + "\n" for name in sorted(files)))
+    os.replace(tmp, HERE / "SHA256SUMS")
+
+
+def run():
+    verify_structural_files(CATALOG)
+    conn = db()
+    locations, prompts = verify_registry(conn)
+    checked, examples = verify_hits(conn)
+    parents = verify_parents(conn)
+    recovered = verify_recovered_parents(conn)
+    conn.close()
+    dump(HERE / "evidence_readback.json", {"all_evidence_verified": True, "source_locations_resolved_to_exact_prompt": locations,
+         "distinct_exact_prompts_verified": prompts, "reported_pairs_verified": sum(checked.values()), "checks_by_reason": checked,
+         "deterministic_example_by_reason": examples, "parent_command_readback": parents, "recovered_parent_readback": recovered})
+    seal()
+    print(f"Read back {locations} prompt aliases, {sum(checked.values())} reported corpus pairs and the parent fixture. SHA256SUMS sealed.", flush=True)
+
+
+if __name__ == "__main__":
+    run()

@@ -1,0 +1,45 @@
+{
+  "passes": [
+    {
+      "engine": "target_only",
+      "round": 1,
+      "service_seconds": 517.8325506910005,
+      "tokens_per_second": 205.21657547320766
+    },
+    {
+      "engine": "native_mtp",
+      "round": 1,
+      "service_seconds": 607.6141480739998,
+      "tokens_per_second": 331.4927843420712
+    },
+    {
+      "engine": "A",
+      "round": 1,
+      "service_seconds": 547.6792348749996,
+      "tokens_per_second": 179.20229996269225
+    },
+    {
+      "engine": "A_weighted",
+      "round": 1,
+      "service_seconds": 543.5339370199999,
+      "tokens_per_second": 178.5358202259085
+    },
+    {
+      "engine": "G_weighted",
+      "round": 1,
+      "service_seconds": 563.8838917869998,
+      "tokens_per_second": 172.26043611158303
+    },
+    {
+      "engine": "G",
+      "round": 1,
+      "service_seconds": 544.8142026859987,
+      "tokens_per_second": 179.15938624377802
+    }
+  ],
+  "qualified": [
+    "A_weighted",
+    "G_weighted",
+    "B_weighted"
+  ]
+}

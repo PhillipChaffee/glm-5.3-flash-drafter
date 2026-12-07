@@ -1,0 +1,36 @@
+{
+  "call": "fc-01M8Z7N5K7SWCPRCM8QK8121W8",
+  "capture_id": "14e29974-14f0-4815-94e6-314ed29bdeaf",
+  "current_reply_positions": 1483,
+  "first_input_excluded": 473,
+  "first_row": 472,
+  "native_manifest_sha256": "be4f27dd4a7ecd32362ad77d295131e95dc0587ef932db9f0932f23b8bed1566",
+  "passed": true,
+  "probe_checks": [
+    {
+      "exact": true,
+      "max_logprob_error": 2.86102294921875e-06,
+      "output_offset": 0,
+      "row": 472,
+      "tied": false
+    },
+    {
+      "exact": true,
+      "max_logprob_error": 2.384185791015625e-07,
+      "output_offset": 19,
+      "row": 491,
+      "tied": false
+    },
+    {
+      "exact": true,
+      "max_logprob_error": 0.0,
+      "output_offset": 1482,
+      "row": 1954,
+      "tied": false
+    }
+  ],
+  "proof_source": "local independent download and published target head/RMSNorm",
+  "tensor_sha256": "49c82dc803b10c596b85a9ad963ac2104380eea4fc4702b3a9adbc761701cc16",
+  "terminal_row": 1954,
+  "turn_id": "5de3abd840cbf31af9b4cdd43a211144457296a763a8f5d3885c29f7ff5119ac:t0"
+}

@@ -1,0 +1,61 @@
+# Offline native wave writer and final trainer manifest
+
+`{"dispatch_authorized":false}`
+
+The writer can continue one authenticated training shard from the pilot and its own journal. The merger can verify ten completed shard roots, copy the accepted connector bytes, and publish one manifest that the existing trainer data loader reads. Both ran locally with a fake engine. No provider call, model startup, training, reservation, or ten-worker launch ran.
+
+Integrate `99fd231be20757626730f0cca18e71d7204bcc48` on `e31f8969577addbf6f1aff1be196fcbc3bebe6ae`. It is a single direct-child commit on `native-wave-writer-offline`. Worktree: `/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/native-wave-writer-offline`. The funded pilot uses its separate frozen package.
+
+## Caller interface
+
+Use `WaveRun` from `gpu/modal_workers/native_wave_journal.py`. Supply the independent handoff digest returned by `stage_wave_inputs`, the unchanged pilot queues, and all quiescent pilot origins. Give a wave its own UUID4, a persistent coordinator registry on a local filesystem, and an explicit logical byte cap per shard. The default target is 1,000,000 fresh reply positions per shard. Smaller targets support bounded checks.
+
+```python
+from gpu.modal_workers.native_wave_journal import WaveOrigin, WaveRun, inspect_wave_origin
+from gpu.modal_workers.native_wave_writer import write_wave_shard
+from gpu.modal_workers.native_wave_merge import merge_wave_capture
+
+run = WaveRun(
+    inputs=inputs_dir, receipt_sha256=trusted_handoff_sha256,
+    pilot_queues=pilot_queues, pilot_roots=tuple(pilot_downloads),
+    wave_id=wave_uuid, shard_byte_limit=shard_bytes, registry=registry_dir,
+)
+# One local invocation. The caller supplies the already-open engine and its lifetime.
+receipt = write_wave_shard(
+    run, shard_index, shard_root, engine=supplied_engine,
+    deadline=absolute_monotonic_deadline,
+)
+origin = WaveOrigin(shard_root, receipt["journal_sha256"])
+# If the process crashed before returning a receipt, first establish quiescence.
+rechecked_origin = inspect_wave_origin(run, shard_index, shard_root)
+# The normal final requires ten independently pinned origins and ten finished shards.
+final = merge_wave_capture(run, origins_by_shard_index, new_output_directory)
+```
+
+The writer replays the pilot before opening a wave journal. It compares the imported addresses, outcomes, owner, recipe, and accepted history to the pinned handoff. The wave root has `wave-run.json` and its own queue digest. It contains no copied pilot acceptance markers. An eligible successor can refer to an original pilot marker while its generation intent belongs only to the wave. One registry binds each logical shard to one root. Nonblocking local directory locks exclude a second writer. Keep that registry and its immutable-file checkpoints outside the shard roots.
+
+On resume, the writer replays source order, engine IDs, seeds, publisher receipts and actual tensors. It recovers a complete unmarked tensor before offering a new request. It withholds a shard with an ambiguous attempt or a storage stop. Acknowledged holds and rejections remain branch barriers. The existing collector owns the rolling lanes, terminal reservations, stop validation, connector copying and durable acceptance. The only shared-source change gives `bound_shard_writes` an explicit byte cap. Its pilot default stays 16 GiB.
+
+`native_wave_merge` also has a local CLI. Supply `--origin INDEX ROOT JOURNAL_SHA256` once for each shard. Run `python -m gpu.modal_workers.native_wave_merge --help` for the full argument list. The merger accepts relocated copies under the original journal digests. `--snapshot` explicitly permits fewer or unfinished roots. A final requires a whole-family boundary or an exhausted frozen queue on every shard. Read `remaining_position_target` and `overshoot_positions` per shard; `all_shards_finished` does not promise 10M positions.
+
+The output contains `native-capture.json`, `native-origins.json`, and `merge-receipt.json`. The native manifest orders records by their unchanged logical turn IDs. The provenance file orders them by frozen admission and user ordinal. It identifies each original root by capture and shard, binds the acceptance and invocation receipts, and gives both file paths. The merger copies bytes into `origins/pilot/...` and `origins/wave/...`, then uses the existing sealer and reader. It publishes a new directory only after readback succeeds. The run and merge receipts set `dispatch_authorized:false`. The native trainer manifest keeps its existing data-only schema.
+
+## Executed proofs
+
+| Local check | Result |
+| --- | --- |
+| [One-million boundary](../../native-wave-continuation-final/wave-writer-57596/final-million/test_real_format_one_million_s0/one-million.json) | The fake engine emitted 31 complete native BF16 files on shard 02. They contained 1,015,808 fresh positions, an overshoot of 15,808. A reopened writer selected no further turn. Peak logical shard bytes: 25,102,825,295. This run had no imported credit on shard 02. |
+| [Ten-root final](../../native-wave-continuation-final/wave-writer-57596/independent-final/merge-receipt.json) | Ten local roots, each called separately, used a one-position fixture target. The full pilot supplied six retained replies and 48 positions. Eight new fake replies supplied another 64. The final has 14 unique replies and 112 positions. |
+| [Separate CLI and trainer process](../../native-wave-continuation-final/wave-writer-57596/independent-readback.json) | Passing the same ten origins in reverse order reproduced the manifest `8decb706762cf4fa47e3a81e90f4b6166f4e5ac474a57f56cfa21dce0be31038`. `stage3_runtime.open_training_data` reopened all 14 files and their supervised masks. The test compared every merged connector hash to its original. No training step ran. |
+| [Cross-root continuation](../../native-wave-continuation-final/wave-writer-57596/verified/test_interruption_and_cross_ro0/snapshot/merge-receipt.json) | With 16 imported positions and a 17-position target, the writer stopped after the first new acceptance. On resume it finished the family at 32 positions. Source row 1,183,515 retained the original successor prompt IDs, source seeds, continuity witnesses and parent markers. Only `t1` and `t2` went to the fake engine. |
+| Interrupted writes and failures | A complete connector interrupted before publication recovered under a different invocation without a second generation. An intent-only ambiguity stayed blocked. A bounded writer stopped before copying a connector that did not fit. The writer and merger rejected mixed owners, changed bytes, duplicate attempts, duplicate root claims and stale journal pins. |
+
+The tests used the final-format fixture `paid-candidate-tests/test_actual_frozen_200_mixed_n0/download`, the authenticated release, and `pilot-queues` alongside this report. The isolated million-position test used `GLM_WAVE_MILLION=1` and real-format tensors with synthetic values. These proofs measure local correctness only. They give no production yield, speed, storage forecast, or cost estimate.
+
+The [integration suite](../../native-wave-continuation-final/wave-writer-57596/integration.log) passed 128 tests across the writer, input adapter, pilot capture and weight mount, and native reader. All eight writer scenarios passed: [seven standard cases](../../native-wave-continuation-final/wave-writer-57596/writer-final.log) and the [separate million-position case](../../native-wave-continuation-final/wave-writer-57596/final-million.log). The independent CLI at final HEAD reproduced the same trainer manifest. `python -m glm_flash_drafter` verified the reference checksums. The [network-disabled repository gates](../../native-wave-continuation-final/wave-writer-57596/handoff-gates.log) passed 18 of 21. OSV lacked local advisory and license data. Vulture reported the two unchanged variables at `glm_flash_drafter/offline_eval.py:56-57`.
+
+## Deployment boundary
+
+The caller still owns authorization, deployment identity, storage provisioning, engine creation, and any distributed lease or watchdog. The tested coordinator registry and locks are local. A provider deployment needs equivalent cross-host exclusion, stable origin identity, and a durable commit callback. New attempts must not start while an earlier writer or unknown engine submission can still be live. An input or merge receipt confers no permission to allocate.
+
+The [frozen funded V2 package](../../native-wave-continuation-final/wave-writer-57596/frozen-v2-package.json) stayed at `f00c70920f88158a3098a019098b8e821582b0da`. All 46 staged Python sources matched that commit. Local recomputation reproduced execution hash `93c51b3c359485cd601bd59d12344663f91b8f96641393e550f6fa8a9dbb44e2` and both pinned queue digests. Nothing was rebuilt or written to that package.

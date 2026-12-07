@@ -1,0 +1,290 @@
+"""One single-use TP4 worker; never creates an App or submits a request on import."""
+import errno
+import fcntl
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import cap_contract as c
+from cap_history import Hold, Renderer
+
+
+class Deadline(TimeoutError):
+    pass
+
+
+def time_left(deadline, minimum=0):
+    if deadline - time.monotonic() <= minimum:
+        raise Deadline(f"insufficient time (required more than {minimum:.0f}s)")
+
+
+def check_target(stage):
+    for name, expected in {**c.ASSETS, "chat_template.jinja": c.MOUNT_TEMPLATE,
+                            "model.safetensors.index.json": c.INDEX_DIGEST}.items():
+        c.require(c.digest(c.TARGET / name) == expected, f"mounted {name} differs from known readback")
+    for name, size, sidecar_sha, etag in stage["weights"]:
+        path = c.TARGET / name
+        meta = c.TARGET / ".cache/huggingface/download" / (name + ".metadata")
+        c.require(path.is_file() and path.stat().st_size == size and c.digest(meta) == sidecar_sha and
+                  meta.read_text().splitlines()[1] == etag, f"target shard metadata differs: {name}")
+
+
+def check_runtime(llm):
+    cfg = llm.llm_engine.vllm_config
+    model, spec = cfg.model_config, cfg.speculative_config
+    taps = spec.draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids
+    c.require(c.sha(llm.chat_template.encode()) == c.ASSETS["chat_template.jinja"] and
+              llm.get_tokenizer().eos_token_id == c.EOS[0] and
+              list(taps) == [43, 44, 45] and spec.method == "extract_hidden_states" and
+              model.hf_config.model_type == "glm5_next" and cfg.parallel_config.tensor_parallel_size == 4 and
+              cfg.parallel_config.pipeline_parallel_size == 1 and model.enforce_eager and
+              model.logprobs_mode == "raw_logprobs" and model.max_model_len == c.CONTEXT and
+              cfg.scheduler_config.max_num_batched_tokens == c.BATCH_TOKENS and not cfg.cache_config.enable_prefix_caching,
+              "resolved native runtime differs from proposal")
+    return {"boundaries": list(taps), "decoder_indices": [42, 43, 44], "tensor_parallel_size": 4,
+            "max_model_len": model.max_model_len, "max_num_batched_tokens": cfg.scheduler_config.max_num_batched_tokens,
+            "raw_logprobs_mode": model.logprobs_mode, "runtime_template_sha256": c.sha(llm.chat_template.encode()),
+            "mounted_template_sha256": c.MOUNT_TEMPLATE, "tokenizer_sha256": c.ASSETS["tokenizer.json"],
+            "eos_token_id": llm.get_tokenizer().eos_token_id}
+
+
+def final_output(llm, prompt, seed, deadline):
+    from vllm import SamplingParams
+    from vllm.sampling_params import RequestOutputKind
+    params = SamplingParams(n=1, temperature=1.0, top_p=.95, top_k=0, seed=seed,
+                            max_tokens=c.MAX_OUT, ignore_eos=False, stop_token_ids=list(c.EOS),
+                            logprobs=2, flat_logprobs=True, detokenize=False, output_kind=RequestOutputKind.FINAL_ONLY,
+                            extra_args={"kv_transfer_params": {"include_output_tokens": True}})
+    engine = llm.llm_engine
+    internal, = llm.enqueue(prompts=[{"prompt_token_ids": prompt}], sampling_params=params, use_tqdm=False)
+    external = engine.output_processor.request_states[internal].external_req_id
+    try:
+        while engine.has_unfinished_requests():
+            time_left(deadline)
+            outputs = engine.step()
+            time_left(deadline)
+            if outputs:
+                out, = outputs
+                c.require(out.finished and out.request_id == external and len(out.outputs) == 1 and
+                          out.outputs[0].index == 0 and list(out.prompt_token_ids) == prompt,
+                          "final vLLM request or engine prompt IDs differ")
+                return out
+        raise ValueError("engine drained without the matching terminal event")
+    except BaseException:
+        engine.abort_request([internal], internal=True)
+        raise
+
+
+def probes_for(out, prompt_len, ids):
+    logs = out.logprobs
+    c.require(logs is not None and len(logs) == len(ids), "native probability rows missing")
+    offsets = set(c.offsets(len(ids)))
+    for k, tok in enumerate(ids):
+        if logs[k][tok].rank != 1:
+            offsets.add(k)
+            break
+    result = []
+    for k in sorted(offsets):
+        values = {idx: {"id": idx, "rank": x.rank, "logprob": x.logprob} for idx, x in logs[k].items()}
+        result.append(dict(output_offset=k, row=prompt_len - 1 + k, chosen=values[ids[k]],
+                           top=sorted((x for x in values.values() if x["rank"] in (1, 2)), key=lambda x: x["rank"])))
+    c.check_probes(result, prompt_len, ids)
+    return result
+
+
+def connector_file(out, spool, deadline):
+    path = Path(out.kv_transfer_params["hidden_states_path"])
+    c.require(path.is_absolute() and path.parent == spool and path.suffix == ".safetensors" and
+              not path.is_symlink(), "untrusted connector path")
+    lock = Path(str(path) + ".lock")
+    c.require(not lock.is_symlink(), "unexpected connector lock link")
+    # v0.34's writer holds this precreated lock until save_file returns. Its load_hidden_states
+    # helper blocks without a deadline, so take the same shared flock with a bounded wait.
+    with lock.open("rb") as lf:
+        while True:
+            time_left(deadline)
+            try:
+                fcntl.flock(lf, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                time.sleep(.05)
+        c.require(path.is_file() and path.resolve() == path and 0 < path.stat().st_size <= c.MAX_FILE,
+                  "missing or over-limit connector file")
+    return path
+
+
+def verify_tensor(path, ids, deadline):
+    import torch
+    from safetensors import safe_open
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        c.require(set(f.keys()) == {"hidden_states", "token_ids"}, "connector tensor keys differ")
+        h, toks = f.get_slice("hidden_states"), f.get_slice("token_ids")
+        c.require(h.get_dtype() == "BF16" and h.get_shape() == [len(ids), 3, 4096] and
+                  toks.get_dtype() == "I64" and toks.get_shape() == [len(ids)] and
+                  f.get_tensor("token_ids").tolist() == ids, "capture dtype, shape or IDs differ")
+        for lo in range(0, len(ids), 256):
+            time_left(deadline)
+            c.require(torch.isfinite(h[lo:lo + 256]).all().item(), "nonfinite native activation")
+
+
+def persist_turn(root, src, raw, i, commit, cleanup, deadline):
+    dst = root / (c.turn_stem(i) + ".safetensors")
+    size = src.stat().st_size
+    rows = raw["prompt_token_ids"] + raw["generated_ids"][:-1]
+    c.require(len(rows) * 24584 < size <= min(c.MAX_FILE, len(rows) * 24584 + 4096), "unbounded tensor payload")
+    c.require(sum(p.stat().st_size for p in root.iterdir() if p.is_file()) + size + 4 * c.MAX_JSON <= c.MAX_TOTAL,
+              "output Volume bound reached")
+    import hashlib
+    sha = hashlib.sha256()
+    with src.open("rb") as inp, dst.open("xb") as target:
+        while chunk := inp.read(2**20):
+            time_left(deadline)
+            target.write(chunk)
+            sha.update(chunk)
+        target.flush()
+        os.fsync(target.fileno())
+    c.require(dst.stat().st_size == size and c.digest(dst) == sha.hexdigest(), "published payload byte mismatch")
+    verify_tensor(dst, rows, deadline)
+    raw.update(file=dst.name, sha256=sha.hexdigest(), stored_bytes=size, feature_rows=len(rows))
+    sidecar = root / (c.turn_stem(i) + ".json")
+    raw_sha = c.put_json(sidecar, raw)
+    time_left(deadline)
+    commit()  # Both the JSON and the original connector bytes must be durable before cleanup.
+    c.require(c.digest(sidecar) == raw_sha, "committed sidecar mismatch")
+    marker = {"turn_id": raw["turn_id"], "file": dst.name, "sha256": sha.hexdigest(), "stored_bytes": size,
+              "raw_file": sidecar.name, "raw_sha256": raw_sha, "capture_recipe_sha256": raw["capture_recipe_sha256"]}
+    c.put_json(root / (c.turn_stem(i) + ".committed.json"), marker)
+    commit()
+    cleanup(str(src))
+    return marker
+
+
+def capture_once(root, spool, stage, recipe_sha, output_vol, remaining_deadline, turn_limit):
+    import torch
+    import vllm
+    from vllm.distributed.kv_transfer.kv_connector.v1 import example_hidden_states_connector as connector
+    gpus = subprocess.check_output(["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"],
+                                   text=True, timeout=5).splitlines()
+    c.require(vllm.__version__ == "0.34.0" and len(set(gpus)) == 4 and all("H200" in x for x in gpus),
+              "expected vLLM 0.34.0 and exactly four H200s")
+    check_target(stage)
+    renderer = Renderer(c.HERE / "assets")
+    prompt = renderer.opening(stage)
+    torch.set_num_threads(2)
+    time_left(remaining_deadline, c.WRITE_WINDOW + c.MIN_FIRST)
+    began = time.monotonic()
+    llm = vllm.LLM(**c.engine_kwargs(spool, c.HERE / "assets"))
+    resolved = check_runtime(llm)
+    resolved.update(engine_setup_seconds=time.monotonic() - began, devices=gpus, torch=str(torch.__version__),
+                    vllm=vllm.__version__, weights_volume_id=c.WEIGHTS_ID, weight_metadata_matches=62)
+    c.put_json(root / "runtime.json", resolved)
+    output_vol.commit()
+    progress = []
+    history = None
+    previous_seconds = 0
+    for i in range(turn_limit):
+        if i == 1:
+            # Reconstruct only from the committed JSON; capture provenance includes its digest.
+            prior = root / progress[0]["raw_file"]
+            c.require(c.digest(prior) == progress[0]["raw_sha256"], "committed predecessor changed")
+            try:
+                prompt, history = renderer.successor(stage, c.json_file(prior))
+            except Hold as err:
+                return progress, "followup_held", str(err)
+            history["predecessor_raw_sha256"] = progress[0]["raw_sha256"]
+        turn = stage["turns"][i]
+        minimum = c.MIN_FIRST if i == 0 else max(c.MIN_NEXT, 1.35 * previous_seconds)
+        try:
+            time_left(remaining_deadline, c.WRITE_WINDOW + minimum)
+        except Deadline as err:
+            return progress, "held_before_enqueue", str(err)
+        c.check_ids(prompt, c.MAX_PROMPT)
+        c.put_json(root / (c.turn_stem(i) + ".intent.json"),
+                   {"turn_id": turn["turn_id"], "generation_seed": turn["generation_seed"],
+                    "prompt_ids_sha256_le_u32": c.ids_digest(prompt), "status": "intent_before_enqueue"})
+        output_vol.commit()
+        # An intent is not an acknowledgement of enqueue, a stopped result, or an accepted example.
+        try:
+            time_left(remaining_deadline, c.WRITE_WINDOW + minimum)
+            began = time.monotonic()
+            out = final_output(llm, prompt, turn["generation_seed"], remaining_deadline - c.WRITE_WINDOW)
+        except Deadline as err:
+            return progress, "deadline_no_accepted_turn", str(err)
+        result = out.outputs[0]
+        ids = list(result.token_ids)
+        if result.finish_reason != "stop":
+            c.put_json(root / (c.turn_stem(i) + ".rejected.json"),
+                       {"turn_id": turn["turn_id"], "prompt_token_ids": list(out.prompt_token_ids),
+                        "generated_ids": ids, "finish_reason": result.finish_reason, "stop_reason": result.stop_reason,
+                        "terminal_label": ids[-1] if ids else None, "usable_training_labels": 0})
+            output_vol.commit()
+            return progress, "rejected_" + str(result.finish_reason), "no natural stop"
+        c.check_stop(ids, result.finish_reason, result.stop_reason)
+        raw = {k: turn[k] for k in ("turn_id", "user_ordinal", "source_message_index", "user_text_sha256",
+                                     "generation_seed", "domain", "split")}
+        raw.update(family_id=c.FAMILY, source_row=1067826, source_revision=c.SOURCE_REV, admission_order=16,
+                   capture_recipe_sha256=recipe_sha, generation_recipe_sha256=c.GEN_DIGEST, stage_sha256=c.STAGE_DIGEST,
+                   request_id=out.request_id, prompt_token_ids=list(out.prompt_token_ids), generated_ids=ids,
+                   finish_reason=result.finish_reason, stop_reason=result.stop_reason, terminal_label=ids[-1],
+                   decoder_indices=[42, 43, 44], boundaries=[43, 44, 45], history_proof=history,
+                   native_logprobs=probes_for(result, len(prompt), ids), native_logprobs_mode="raw_logprobs")
+        file = connector_file(out, spool, remaining_deadline - 15)
+        progress.append(persist_turn(root, file, raw, i, output_vol.commit, connector.cleanup_hidden_states,
+                                     remaining_deadline - 10))
+        previous_seconds = time.monotonic() - began
+        # Expose a compact independent local recovery receipt immediately, even if the next turn hangs.
+        print("COMMITTED", c.canonical(progress[-1]).decode(), flush=True)
+    return progress, "stopped_pair" if turn_limit == 2 else "stopped_opener", None
+
+
+def execute_allocation(ticket):
+    """Modal calls this only through the gated ephemeral launcher; never enqueue a successor job."""
+    import modal
+    start = time.monotonic()
+    stage = c.frozen_stage()
+    recipe = c.capture_recipe(stage)
+    c.require(ticket["run_id"] == c.RUN and ticket["recipe"] == c.sha(c.canonical(recipe)) and
+              ticket["hard_cap_usd"] == str(c.HARD_CAP) and type(ticket["turn_limit"]) is int and
+              ticket["turn_limit"] in (1, 2), "run ticket mismatch")
+    c.require(ticket["start_before"] == ticket["launched_at"] + c.STARTUP and
+              ticket["finish_before"] == ticket["start_before"] + c.LIMIT, "run ticket exceeds the absolute lease")
+    c.require(ticket["launched_at"] - 5 <= time.time() <= ticket["launched_at"] + c.STARTUP and
+              time.time() < ticket["start_before"], "unsafe queue/startup delay")
+    # Budget clock also began on the client. Never extend it because the worker started late.
+    deadline = min(start + c.LIMIT, start + ticket["finish_before"] - time.time())
+    time_left(deadline, c.WRITE_WINDOW + c.MIN_FIRST)
+    volume = modal.Volume.from_name(c.VOLUME, version=2, create_if_missing=False, environment_name="main")
+    volume.hydrate()
+    c.require(volume.object_id == ticket["volume_id"], "output volume identity changed")
+    root = Path("/capture") / c.RUN
+    root.mkdir(exist_ok=False)
+    recipe_sha = ticket["recipe"]
+    c.put_json(root / "recipe.json", recipe)
+    c.put_json(root / "allocation.json", {**ticket, "status": "single-allocation-intent", "image": c.IMAGE})
+    volume.commit()
+    # Do not implicitly erase the connector spool on an unsuccessful commit.
+    spool = Path(tempfile.mkdtemp(prefix="arm-a-qualification-")).resolve()
+    try:
+        progress, status, detail = capture_once(root, spool, stage, recipe_sha, volume, deadline, ticket["turn_limit"])
+    except Exception as exc:
+        # A failure after t0 must not hide its independent, committed recovery record.
+        status, detail = "failed", f"{type(exc).__name__}: {str(exc)[:500]}"
+        progress = []
+        for i in (0, 1):
+            side = root / (c.turn_stem(i) + ".json")
+            if not side.is_file():
+                break
+            # Failure may have happened inside commit; never imply these files were accepted.
+            progress.append({"unconfirmed_raw_file": side.name, "requires_independent_recovery": True})
+    summary = {"status": status, "detail": detail, "turns": progress, "recipe": recipe_sha, "run_id": c.RUN,
+               "volume_id": ticket["volume_id"], "elapsed_seconds": time.monotonic() - start}
+    summary_hash = c.put_json(root / "result.json", summary)
+    volume.commit()
+    if status in ("stopped_pair", "stopped_opener", "followup_held", "held_before_enqueue"):
+        shutil.rmtree(spool)
+    return {"result_sha256": summary_hash, **summary}

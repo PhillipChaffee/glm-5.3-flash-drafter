@@ -1,0 +1,28 @@
+{
+  "zero_count_checks": {
+    "audit_leak": 0,
+    "audit_overlap": 0,
+    "audit_wrong_address": 0,
+    "confirmed_parent_in_two_families": 0,
+    "duplicate_members": 0,
+    "exact_substantive_repeat_across_available_splits": 0,
+    "exact_substantive_repeat_between_available_families": 0,
+    "excluded_but_passes": 0,
+    "extra_source_rows": 0,
+    "false_eligibility": 0,
+    "held_without_reason": 0,
+    "historical_origin_invented": 0,
+    "historical_prompt_missed": 0,
+    "history_evidence_invented": 0,
+    "history_evidence_lost": 0,
+    "incoherent_family_coverage": 0,
+    "incorrect_source_sizes": 0,
+    "invalid_split": 0,
+    "missing_annotations": 0,
+    "missing_source_rows": 0,
+    "not_one_exact_path_rep": 0,
+    "opening_in_two_families": 0,
+    "path_in_two_families": 0,
+    "previous_assignment_moved": 0
+  }
+}

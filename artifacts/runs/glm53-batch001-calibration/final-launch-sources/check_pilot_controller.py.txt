@@ -1,0 +1,51 @@
+"""Test submission bounds and conservation of pilot leases with a local SDK stand-in."""
+from contextlib import nullcontext
+from decimal import Decimal as D
+import json
+from pathlib import Path
+from types import SimpleNamespace as NS
+import tempfile
+from unittest.mock import patch
+import pilot_controller as p
+from pilot_limits import priced_pilot
+
+def run():
+    bounds=priced_pilot()
+    assert D(bounds["conservative_bound_usd"])<=D(bounds["proposed_hard_cap_usd"])
+    calls=[];decos=[]
+    class App:
+        def __init__(self,name,**kw):self.app_id="mock-"+name
+        def function(self,**kwargs):
+            decos.append(kwargs)
+            def wrap(_):
+                def spawn(t):
+                    calls.append(t)
+                    result={k:t[k] for k in p.BINDING}
+                    result.update(call_id="mock-"+t["slot"],input_id="mock-input",result={"status":"interrupted" if t["slot"].endswith("recovery") else "complete","accepted_this_invocation":1})
+                    return NS(object_id="mock-"+t["slot"],get=lambda **kw:result,cancel=lambda **kw:None)
+                return NS(spawn=spawn)
+            return wrap
+        def run(self,**kwargs):return nullcontext()
+    class Image:
+        def add_local_file(self,*args,**kw):return self
+        def add_local_dir(self,*args,**kw):return self
+    modal=NS(App=App,Image=NS(from_id=lambda _:Image()))
+    with tempfile.TemporaryDirectory(dir=p.HERE) as td,patch.object(p,"CTL",Path(td)),patch.object(p,"authorized",return_value={"queues":{"0":"q0","1":"q1"},"code_sha256":"test"}):
+        p.write_once(Path(td)/"volume.json",{"id":"mock-volume","capture_id":"mock-capture"})
+        vol=NS(object_id="mock-volume");weights=NS(read_only=lambda:"mock-weight-mount")
+        try:p.phase(modal,vol,weights,"collect",["shard0-resume"]*10)
+        except ValueError as e:assert "planned recovery" in str(e)
+        else:raise AssertionError("ten-worker phase was accepted")
+        a=p.phase(modal,vol,weights,"interrupt",["shard0-prove-recovery"])
+        assert p.is_interrupted(a["shard0-prove-recovery"]["result"])
+        p.phase(modal,vol,weights,"collect",["shard0-resume","shard1-collect"])
+        try:p.phase(modal,vol,weights,"collect",["shard0-resume","shard1-collect"])
+        except FileExistsError:pass
+        else:raise AssertionError("second submit accepted")
+    assert len(calls)==3 and [x["max_containers"] for x in decos]==[1,2]
+    assert all(x["gpu"]=="H200:4" and x["single_use_containers"] and x["retries"]==0 for x in decos)
+    assert [x["queue_sha256"] for x in calls]==["q0","q0","q1"]
+    print(json.dumps({"scope":"offline fake Modal SDK; no submissions","recovery_slots":1,"normal_shards":[0,1],
+                      "max_concurrent_gpu_workers":2,"rejects_ten":True,"rejects_duplicate_phase":True,
+                      "proposed_cap_usd":bounds["proposed_hard_cap_usd"]}))
+if __name__=="__main__":run()

@@ -1,0 +1,168 @@
+"""Certify the actual generated message and render its successor with the pinned GLM template."""
+import re
+import cap_contract as c
+
+
+class Hold(ValueError):
+    """Keep the committed opening and do not submit the dependent request."""
+
+
+def saved_successor(renderer, stage):
+    """Verify this reviewed reply and rebuild its prompt from the original, unmodified engine tokens."""
+    inp, src = c.HERE / "saved-followup.json", c.HERE / "accepted-opening.json"
+    c.require(c.digest(inp) == c.SAVED_INPUT and c.digest(src) == c.OPENING_RAW, "unrecognized saved successor or predecessor")
+    prepared, original = c.json_file(inp), c.json_file(src)
+    c.require(original["sha256"] == prepared["predecessor_tensor_sha256"] == c.OPENING_TENSOR and
+              prepared["predecessor_raw_sha256"] == c.OPENING_RAW and prepared["turn_id"] == f"{c.FAMILY}:t1" and
+              original["turn_id"] == f"{c.FAMILY}:t0" and prepared["generation_seed"] == c.generation_seed(1),
+              "saved turn lineage differs")
+    output = original["generated_ids"]
+    c.check_stop(output, original["finish_reason"], original["stop_reason"])
+    c.require(output[:-1].count(154842) == 1 and original["prompt_token_ids"] == renderer.opening(stage),
+              "predecessor token boundaries differ")
+    split = output.index(154842)
+    reasoning, answer = renderer.strict_text(output[:split]), renderer.strict_text(output[split+1:-1])
+    users = [t["user_content"] for t in stage["turns"]]
+    text = renderer.render([{"role":"user","content":users[0]},
+                            {"role":"assistant","reasoning_content":reasoning,"content":answer},
+                            {"role":"user","content":users[1]}])
+    prompt = renderer.encode(text)
+    proof = prepared["witness"]
+    c.require(proof["raw_content_utf8_sha256"] == c.sha(answer.encode()) and proof["reasoning_utf8_sha256"] == c.sha(reasoning.encode()) and
+              proof["rendered_utf8_sha256"] == c.sha(text.encode()) and prompt == prepared["prompt_token_ids"] and
+              c.ids_digest(prompt) == c.SUCCESSOR_IDS and len(prompt) == 5245 and len(prompt) <= c.MAX_PROMPT,
+              "the exact, reviewed successor could not be reconstructed")
+    return prompt, {**proof, "predecessor_raw_sha256": c.OPENING_RAW, "predecessor_tensor_sha256": c.OPENING_TENSOR}
+
+
+def must(ok, reason):
+    if not ok:
+        raise Hold(reason)
+
+
+class Renderer:
+    def __init__(self, assets):
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+        from tokenizers import Tokenizer
+        for name, digest in c.ASSETS.items():
+            c.require(c.digest(assets / name) == digest, "renderer asset mismatch: " + name)
+        self.tokenizer = Tokenizer.from_file(str(assets / "tokenizer.json"))
+        c.require(self.tokenizer.truncation is None and self.tokenizer.padding is None, "unexpected truncation/padding")
+        self.template = ImmutableSandboxedEnvironment(
+            trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+        ).from_string((assets / "chat_template.jinja").read_text())
+        self.special = {x.content for x in self.tokenizer.get_added_tokens_decoder().values()}
+        # The tokenizer's ByteLevel alphabet: its printable bytes keep their codepoints.
+        printable = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+        other = [i for i in range(256) if i not in printable]
+        self.byte_of = {chr(i): i for i in printable}
+        self.byte_of.update({chr(256 + k): v for k, v in enumerate(other)})
+
+    def encode(self, text):
+        return self.tokenizer.encode(text, add_special_tokens=False).ids
+
+    def decode(self, ids):
+        return self.tokenizer.decode(ids, skip_special_tokens=False)
+
+    def render(self, messages):
+        return self.template.render(messages=messages, tools=None, add_generation_prompt=True,
+                                    reasoning_effort="max", clear_thinking=False)
+
+    def opening(self, stage):
+        row = stage["turns"][0]
+        text = self.render([{"role": "user", "content": row["user_content"]}])
+        ids = self.encode(text)
+        c.require(ids == row["offline_opening_ids"] and self.decode(ids) == text and ids[-2:] == [154828, 154841],
+                  "pinned opener does not reproduce staged IDs")
+        return ids
+
+    def strict_text(self, ids):
+        # Noncanonical sampled BPE sequences can decode correctly without re-encoding to identical IDs.
+        # Reconstruct UTF-8 from token bytes before trusting the tokenizer's possibly lossy decoder.
+        try:
+            pieces = [self.tokenizer.id_to_token(i) for i in ids]
+            must(all(p is not None and p not in self.special for p in pieces), "unexpected control or unknown token")
+            value = bytes(self.byte_of[ch] for p in pieces for ch in p).decode("utf-8", "strict")
+        except (KeyError, UnicodeDecodeError) as exc:
+            raise Hold("cannot recover lossless UTF-8 from native IDs") from exc
+        must(value == self.decode(ids) and not any(marker in value for marker in self.special),
+             "ambiguous text, including a control literal spelled by ordinary tokens")
+        return value
+
+    def successor(self, stage, raw):
+        prompt = self.opening(stage)
+        must(raw["prompt_token_ids"] == prompt and raw["turn_id"] == f"{c.FAMILY}:t0", "wrong predecessor")
+        ids = raw["generated_ids"]
+        c.check_stop(ids, raw["finish_reason"], raw["stop_reason"])
+        must(ids[-1] != 154829, "observation/tool continuation is not a user follow-up")
+        must(ids[:-1].count(154842) == 1, "missing or ambiguous generated </think> delimiter")
+        split = ids.index(154842)
+        reasoning = self.strict_text(ids[:split])
+        content = self.strict_text(ids[split + 1:-1])
+        must(self.decode(ids[:-1]) == reasoning + "</think>" + content and content.strip(),
+             "reasoning and visible content cannot be certified")
+        witness = fortran_program_witness(content)
+        u0, u1 = [row["user_content"] for row in stage["turns"]]
+        messages = [{"role": "user", "content": u0},
+                    {"role": "assistant", "reasoning_content": reasoning, "content": content},
+                    {"role": "user", "content": u1}]
+        rendered = self.render(messages)
+        expected = self.decode(prompt) + reasoning + "</think>" + content.strip() + "<|user|>" + u1 + "<|assistant|><think>"
+        must(rendered == expected, "pinned template did not preserve the certified history")
+        follow = self.encode(rendered)
+        must(self.decode(follow) == rendered and follow[:len(prompt)] == prompt and follow[-2:] == [154828, 154841],
+             "rendered follow-up ID boundaries or UTF-8 round trip differ")
+        must(len(follow) <= c.MAX_PROMPT, "follow-up cannot reserve the full frozen output budget")
+        proof = {"predecessor_turn_id": raw["turn_id"], "terminal_removed": ids[-1],
+                 "closing_think_output_offset": split, "reasoning_utf8_sha256": c.sha(reasoning.encode()),
+                 "raw_content_utf8_sha256": c.sha(content.encode()), "rendered_utf8_sha256": c.sha(rendered.encode()),
+                 "prompt_ids_sha256_le_u32": c.ids_digest(follow), "semantic_witness": witness}
+        return follow, proof
+
+
+def fortran_program_witness(content):
+    """A conservative witness for this specific follow-up. Ambiguous programs are held."""
+    blocks = re.findall(r"(?ims)^```(?:fortran(?:\d+)?|f90|f95)?[ \t]*\r?\n(.*?)^```[ \t]*\r?$", content)
+    must(len(blocks) == 1, "no single Fortran program to extend")
+    code = re.sub(r"""'(?:''|[^'\n])*'|"(?:""|[^"\n])*"|![^\n]*""", " ", blocks[0].lower())
+    code = re.sub(r"&[ \t]*\r?\n\s*&?", "", code)
+    lines = [s.strip() for s in re.split(r"[\n;]", code) if s.strip()]
+    starts = [m[1] for s in lines if (m := re.fullmatch(r"program\s+(\w+)", s))]
+    must(len(starts) == 1 and any(re.fullmatch(r"end\s*program(?:\s+" + starts[0] + ")?", s) for s in lines),
+         "missing complete named Fortran program")
+    must(not re.search(r"\b(?:sum|average|avg|mean)\b", content, re.I), "opening may already supply the average")
+    sizes = {"50"}
+    for s in lines:
+        if re.match(r"integer\b", s) and re.search(r"\bparameter\b", s):
+            sizes.update(re.findall(r"\b([a-z]\w*)\s*=\s*50\b", s))
+    for size in sorted(sizes):
+        for decl in lines:
+            if not re.match(r"(?:real|integer|double\s+precision)\b", decl):
+                continue
+            arrs = re.findall(r"\b([a-z]\w*)\s*\(\s*" + size + r"\s*\)", decl.split("::")[-1])
+            if "::" in decl and re.search(r"\bdimension\s*\(\s*" + size + r"\s*\)", decl.split("::")[0]):
+                arrs.extend(name.strip() for name in decl.split("::")[1].split(",") if re.fullmatch(r"\s*\w+\s*", name))
+            for arr in arrs:
+                def output_line(s):
+                    return re.match(r"(?:print\b|write\s*\()", s)
+                emits = any(output_line(s) and re.search(r"\b" + arr + r"\b(?!\s*\()", s) for s in lines)
+                direct = any(re.fullmatch(r"call\s+random_number\s*\(\s*" + arr + r"\s*\)", s) for s in lines)
+                for j, s in enumerate(lines):
+                    loop = re.fullmatch(r"do\s+(\w+)\s*=\s*1\s*,\s*" + size + r"(?:\s*,\s*1)?", s)
+                    if not loop:
+                        continue
+                    ix = loop[1]
+                    end = next((k for k in range(j + 1, len(lines)) if re.match(r"end\s*do\b", lines[k])), j)
+                    body = lines[j + 1:end]
+                    emits |= any(output_line(line) and re.search(r"\b" + arr + r"\s*\(\s*" + ix + r"\s*\)", line)
+                                 for line in body)
+                    for k, line in enumerate(body):
+                        match = re.fullmatch(r"call\s+random_number\s*\(\s*(.*?)\s*\)", line)
+                        if match and (re.fullmatch(arr + r"\s*\(\s*" + ix + r"\s*\)", match[1]) or
+                                      (re.fullmatch(r"\w+", match[1]) and any(re.match(arr + r"\s*\(\s*" + ix +
+                                       r"\s*\)\s*=.*\b" + match[1] + r"\b", a) for a in body[k + 1:]))):
+                            direct = True
+                if direct and emits:
+                    return {"program": starts[0], "array": arr, "size_expression": size,
+                            "rule": "declared 50 elements; generated with random_number; printed; no existing average"}
+    raise Hold("cannot establish the generated and printed 50-element collection in the actual visible program")

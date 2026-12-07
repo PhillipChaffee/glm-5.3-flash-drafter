@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+import modal
+from gpu.modal_workers.common import (
+    DEFAULT_TARGET_MODEL_PATH,
+    EXPERIMENT_MOUNT_PATH,
+    WEIGHTS_MOUNT_PATH,
+    build_modal_image,
+    get_experiment_volume,
+    get_weights_volume,
+)
+
+app = modal.App("glm53-prep-openperfectblend")
+image = build_modal_image()
+exp_vol = get_experiment_volume()
+weights_vol = get_weights_volume()
+
+OPB_REVISION = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+
+
+def _classify_domain(source: str, text: str) -> str:
+    s = f"{source} {text[:256]}".lower()
+    if any(k in s for k in ("code", "python", "java", "cpp", "rust", "sql", "programming", "algorithm", "function")):
+        return "code"
+    if any(k in s for k in ("math", "algebra", "calculus", "equation", "theorem", "proof", "geometry", "olympiad")):
+        return "math"
+    if any(k in s for k in ("physics", "chemistry", "biology", "science", "engineering", "quantum", "stem")):
+        return "stem"
+    return "chat"
+
+
+@app.function(
+    image=image,
+    cpu=4,
+    memory=8192,
+    timeout=900,
+    volumes={
+        EXPERIMENT_MOUNT_PATH: exp_vol,
+        WEIGHTS_MOUNT_PATH: weights_vol,
+    },
+)
+def prepare_prompts(total_prompts: int = 600, seed: int = 42) -> dict[str, Any]:
+    from datasets import load_dataset
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(DEFAULT_TARGET_MODEL_PATH)
+    ds = load_dataset(
+        "mlabonne/open-perfectblend",
+        split="train",
+        revision=OPB_REVISION,
+        streaming=True,
+    )
+    quotas = {
+        "code": int(total_prompts * 0.40),
+        "math": int(total_prompts * 0.30),
+        "stem": int(total_prompts * 0.20),
+        "chat": total_prompts - int(total_prompts * 0.40) - int(total_prompts * 0.30) - int(total_prompts * 0.20),
+    }
+    long_target = int(total_prompts * 0.20)
+    buckets: dict[str, list[dict[str, Any]]] = {k: [] for k in quotas}
+    long_count = 0
+
+    for idx, row in enumerate(ds):
+        if all(len(buckets[k]) >= quotas[k] for k in quotas):
+            break
+        if idx > 80_000:
+            break
+        convs = row.get("conversations") or []
+        if not convs:
+            continue
+        messages: list[dict[str, str]] = []
+        for msg in convs:
+            role_raw = str(msg.get("from", "")).lower()
+            content = str(msg.get("value", "")).strip()
+            if not content:
+                continue
+            if role_raw in {"human", "user"}:
+                messages.append({"role": "user", "content": content})
+            elif role_raw in {"gpt", "assistant"}:
+                messages.append({"role": "assistant", "content": content})
+            elif role_raw == "system":
+                messages.append({"role": "system", "content": content})
+        # Keep prefix up to the first user turn (or multi-turn ending on user) for on-policy regen
+        while messages and messages[-1]["role"] != "user":
+            messages.pop()
+        if not messages:
+            continue
+        domain = _classify_domain(str(row.get("source", "")), messages[-1]["content"])
+        if len(buckets[domain]) >= quotas[domain]:
+            continue
+        try:
+            prompt_ids = tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                enable_thinking=True,
+            )
+        except TypeError:
+            prompt_ids = tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+            )
+        if hasattr(prompt_ids, "keys") and "input_ids" in prompt_ids:
+            prompt_ids = prompt_ids["input_ids"]
+        prompt_ids = [int(t) for t in prompt_ids]
+        if len(prompt_ids) < 16 or len(prompt_ids) > 32_768:
+            continue
+        is_long = len(prompt_ids) > 2048
+        # Ensure we collect enough long-context (>2048) prompts without starving short ones
+        remaining_slots = quotas[domain] - len(buckets[domain])
+        if not is_long and long_count < long_target and remaining_slots <= max(1, (long_target - long_count) // 4):
+            continue
+        if is_long:
+            long_count += 1
+        buckets[domain].append(
+            {
+                "turn_id": f"opb_{idx}:t0",
+                "family_id": f"opb_{idx}",
+                "domain": domain,
+                "source": str(row.get("source", "")),
+                "prompt_len": len(prompt_ids),
+                "prompt_token_ids": prompt_ids,
+            }
+        )
+
+    records = [rec for recs in buckets.values() for rec in recs]
+    rng = random.Random(seed)
+    rng.shuffle(records)
+    out_path = Path(EXPERIMENT_MOUNT_PATH) / "prompts" / "openperfectblend.jsonl"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec) + "\n")
+    exp_vol.commit()
+    return {
+        "total": len(records),
+        "by_domain": {k: len(v) for k, v in buckets.items()},
+        "long_context_gt_2048": sum(1 for r in records if r["prompt_len"] > 2048),
+        "out_path": str(out_path),
+    }
+
+
+@app.local_entrypoint()
+def main() -> None:
+    res = prepare_prompts.remote(total_prompts=600)
+    print(json.dumps(res, indent=2))

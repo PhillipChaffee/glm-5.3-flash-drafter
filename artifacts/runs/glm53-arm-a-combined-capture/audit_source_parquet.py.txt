@@ -1,0 +1,93 @@
+"""Count exact opening-input groups and conversation shapes on the original public snapshot."""
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+from pathlib import Path
+from urllib.request import urlopen
+
+import duckdb
+
+ROOT = Path(__file__).parent
+SHA = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+DATA = "https://huggingface.co/datasets/mlabonne/open-perfectblend"
+PILOT = Path("/tmp/opencode-scratch/usage-weighted-streams/combined-arm-a-27092/prompt_pool.jsonl")
+
+
+def fetch_file(entry):
+    path = ROOT / Path(entry["path"]).name
+    if path.exists():
+        with path.open("rb") as existing:
+            from hashlib import file_digest
+            assert file_digest(existing, "sha256").hexdigest() == entry["lfs"]["oid"]
+        return
+    partial = path.with_suffix(".part")
+    checksum = sha256()
+    with urlopen(f"{DATA}/resolve/{SHA}/{entry['path']}?download=true", timeout=24) as source, partial.open("wb") as target:
+        assert source.status == 200
+        while block := source.read(2**20):
+            checksum.update(block)
+            target.write(block)
+    assert partial.stat().st_size == entry["size"] and checksum.hexdigest() == entry["lfs"]["oid"]
+    partial.rename(path)
+
+
+if __name__ == "__main__":
+    with urlopen(f"https://huggingface.co/api/datasets/mlabonne/open-perfectblend/tree/{SHA}/data", timeout=15) as data:
+        files = json.load(data)
+    assert len(files) == 6
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(fetch_file, files))
+    db = duckdb.connect()
+    db.execute("SET threads=4")
+    pattern = str(ROOT / "train-*-of-00006.parquet")
+    sizes = db.execute("SELECT filename,count(*) FROM read_parquet(?, filename=true) GROUP BY filename ORDER BY filename",[pattern]).fetchall()
+    base = 0
+    db.execute("CREATE TEMP TABLE starts(filename VARCHAR, base BIGINT)")
+    for file, n in sizes:
+        db.execute("INSERT INTO starts VALUES (?,?)",[file,base])
+        base += n
+    db.execute("""
+      CREATE TEMP TABLE scan AS SELECT source,base+file_row_number AS row_id,
+        length(list_filter(roles,lambda r: r = 'human')) AS user_turns,
+        length(list_filter(roles,lambda r: r = 'gpt')) AS old_replies,
+        unhex(sha256(to_json(conversations))) AS whole,
+        CASE WHEN list_contains(roles, 'human')
+             THEN unhex(sha256(to_json(list_slice(conversations,1,list_position(roles,'human'))))) END AS opening
+      FROM (SELECT *,list_transform(conversations,lambda m: m."from") AS roles
+            FROM read_parquet(?,filename=true,file_row_number=true)) JOIN starts USING(filename)
+    """,[pattern])
+    summary = db.execute("""SELECT count(*) AS source_rows, count(DISTINCT whole) AS distinct_source_conversations,
+        count(DISTINCT opening) AS distinct_exact_opening_inputs, count(*) FILTER (WHERE user_turns=0) AS no_user,
+        count(*) FILTER (WHERE user_turns=1) AS one_user, count(*) FILTER (WHERE user_turns>1) AS multi_user,
+        count(*) FILTER (WHERE user_turns=1 AND old_replies=0) AS one_user_no_old_reply,
+        sum(user_turns) AS user_turns_total FROM scan""")
+    stats = dict(zip([c[0] for c in summary.description], summary.fetchone(), strict=True))
+    stats["per_source"] = db.execute("SELECT source,count(*),count(DISTINCT opening),countif(user_turns>1) FROM scan GROUP BY source ORDER BY count(*) DESC").fetchall()
+    if PILOT.exists():
+        db.execute("CREATE TEMP TABLE old(row_id BIGINT, source VARCHAR)")
+        db.executemany("INSERT INTO old VALUES (?,?)",[(int(r["family_id"][4:]),r["source"]) for r in map(json.loads,PILOT.open())])
+        overlap = db.execute("""
+          WITH matched AS (SELECT scan.row_id, scan.source, old.source AS original_source, opening FROM old JOIN scan USING(row_id)),
+          blocked AS (SELECT * FROM scan SEMI JOIN matched USING(opening))
+          SELECT (SELECT count(*) FROM matched) AS selected, (SELECT countif(source=original_source) FROM matched) AS verified_sources,
+             (SELECT count(DISTINCT opening) FROM matched) AS pilot_exact_openings,
+             (SELECT count(*) FROM blocked) AS blocked_total,
+             (SELECT count(*) FROM blocked ANTI JOIN old ON blocked.row_id=old.row_id) AS additional_exact_opening_matches
+        """)
+        stats["pilot_overlap"] = dict(zip([c[0] for c in overlap.description],overlap.fetchone(),strict=True))
+        assert stats["pilot_overlap"]["selected"] == stats["pilot_overlap"]["verified_sources"] == 576
+        excluded = db.execute("""
+          WITH matched AS (SELECT row_id,opening FROM old JOIN scan USING(row_id))
+          SELECT s.row_id, s.source, lower(hex(s.opening)), m.row_id FROM scan s JOIN matched m USING(opening)
+          ORDER BY s.row_id
+        """).fetchall()
+        assert len(excluded) == len({r[0] for r in excluded}) == stats["pilot_overlap"]["blocked_total"]
+        with (ROOT/"10m_pilot_opening_exclusions.jsonl").open("w") as out:
+            for i, source, opening, old in excluded:
+                out.write(json.dumps({"source_row":i,"source":source,"opening_sha256":opening,"pilot_id":f"opb_{old}"})+"\n")
+    stats["revision"] = SHA
+    stats["duckdb"] = duckdb.__version__
+    assert stats["source_rows"] == stats["no_user"] + stats["one_user"] + stats["multi_user"] == 1420909
+    print(json.dumps(stats, indent=2))
+    (ROOT/"source_population.json").write_text(json.dumps(stats, indent=2) + "\n")

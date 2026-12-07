@@ -1,0 +1,12 @@
+# Replacement collector: PASS
+
+Commit: `f00c70920f88158a3098a019098b8e821582b0da`. The 16-lane recipe remains `129953330b7efd2a875408e468305d30b4fbe9ac1d651878e8590beaae92e886`. This signoff stays within the approved $108 pilot and $148.59 cumulative cap.
+
+| Stage | Verdict |
+|---|---|
+| Replacement first call | **PASS** for fresh shard 00 with `interrupt_after=1`. The CPU precheck clears the mount failure that stopped the previous call before enqueue. |
+| Shard 00 continuation and shard 01 | **PASS only after full independent tensor verification of that replacement call.** Its returned result must match its durable `interrupted` end and identify exactly one new, observed acceptance. From a fresh download, verify the marker, publisher, sibling hashes and connector hash. Reopen the native tensor and verify its IDs, BF16 shape, finite values, natural stop and compact probe alignment. Resume with the same capture UUID and preserve the exact marker and tensor without a second acceptance. |
+
+The direct parent is the [previously approved collector](../collector-final-verdict.md). The 25-line source diff changes only mounted-weight verification. It resolves the target root once, requires each resolved input to be a regular file inside that root, and retains the seven content hashes and the shard size, metadata hash and ETag checks. Capture-file verification and the receipt format are unchanged.
+
+I reran the [nine mount tests](../../collector-review-30014/replacement-mount-tests.log) from a clean archive of the replacement SHA: **9 passed**. The [recorded CPU precheck](/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/runs/glm53-batch001-calibration-v2/read-only-target-probe/mounted-target.json) names that commit and matches the archived `calibration_engine.py` hash, `a2bd626647380c7c4a2f182e72f0e92b8c40794f087f8b5f41814f8bc9f9df41`. All seven resolved asset hashes match their pins. The probe verified all 62 shard sizes and metadata/ETags on `vo-Ui9FEDKtK5wwSZi6rhqj5V` and confirmed the previous check would refuse the mount. Its [intent](/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/runs/glm53-batch001-calibration-v2/read-only-target-probe/intent.json) names image `im-fCBjQGbNaxANP6uXkwNCfE` and the read-only mount. The probe used no GPU and imported neither Torch nor the model implementation. This review made no cloud calls or repository edits.

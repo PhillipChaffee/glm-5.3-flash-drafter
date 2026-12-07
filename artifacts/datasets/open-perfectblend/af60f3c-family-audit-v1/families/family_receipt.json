@@ -1,0 +1,139 @@
+{
+  "clean_by_split": {
+    "test": 69909,
+    "train": 560071,
+    "val": 69773
+  },
+  "counts": {
+    "exact_openings": 888588,
+    "exact_request_paths": 890621,
+    "families": 715473,
+    "families_passing_recorded_screens": 699753,
+    "historical_assignments": 139,
+    "historical_split_conflicts": 0,
+    "largest_family_openings": 47,
+    "largest_family_rows": 149,
+    "source_rows": 1420909,
+    "withheld_families": 15720
+  },
+  "families_per_overlapping_hold_reason": {
+    "benchmark_parent": 31,
+    "benchmark_user": 961,
+    "blank_current_input": 12,
+    "historical_input": 576,
+    "historical_pilot": 576,
+    "historical_serving_parent": 24,
+    "historical_serving_text": 160,
+    "literal_prompt_boundary": 8,
+    "repeated_user_turn_across_families": 462,
+    "unresolved_parent": 4,
+    "unreviewed_near_copy": 8754,
+    "unreviewed_spelling": 5012
+  },
+  "input_hashes": {
+    "assembly/extra-screens/historical_serving.parquet": "1ccccc2f6fbfa60957b4623bf49a63ea36417569d808e372fa34d2d93c3d2d13",
+    "assembly/near_opening_pairs.parquet": "4519681c0de753d4d3546a22fa4869da17fc73bd648602b816df17434ab8c864",
+    "assembly/parent_hits.parquet": "ffc738f6220a6b3ffc0904abfcdf5caa37aff07c0ab69df70b35f3e79aa23863",
+    "assembly/prompt_markers.parquet": "75fa0d9811e256a4b79f4400c55ec370a42d2a9b1f23d79a66cdbd5d41a4b7ed",
+    "assembly/spelling_candidates.parquet": "fb4d806773dd21cdbd5c21d4fdf992bae5564e02a45a06ffb49ef1908e46e18b",
+    "benchmark/benchmark_hits.parquet": "8606dfaae9dc6358895a07e48c8ec7d2cd6f431ef1859ba93157ada524495617",
+    "history/history_rows.parquet": "025622aea9c081301793f299a26b3b1d01a2d97c9b98716564e5b5d6d24af0ac",
+    "history/history_splits.parquet": "d048453ba033935c5d14103a849fc030e3dd2c47ef24321aa44d29fe8043b739",
+    "lineage/lineage_candidates.parquet": "63cb91a37977b918b48e8a00639e8c25b02be6198862aaaebb51ec3382d4e2a6",
+    "lineage/lineage_holds.parquet": "7e9cd917f7e6f2b6a637f60a070a0b6b21eab9d361050a3b70c09c1d954cbb36",
+    "lineage/lineage_links.parquet": "02803ba1b3187c15e4b3b0da80d554899f9345394df68691bdc698cc182816c7",
+    "lineage/lineage_math_body_aliases.parquet": "b7c8c7f35497be16ff94d4fae1b18b7cfa374d4d15d7f61f97b8e4c00c21d80f",
+    "lineage/lineage_parent_openings.parquet": "077d0178e72dc82416ea1e6e0abcf0f660f24f0ad558edf8e557fe7bd477aa44",
+    "lineage/lineage_parent_text_evidence.parquet": "23951fc0a6cb83b62e3de03eb429ab57d1fe719bbc7215c306d56ba545bea861",
+    "lineage/lineage_parent_texts.parquet": "2815ec5745af264ee9b37e7c25ea3414869e965b21825e7e271d0bfa8585158c"
+  },
+  "largest_components": [
+    {
+      "distinct_openings": 47,
+      "family_id": "078a2f676500e275568fa65d651b10883d8810e5f859f9e26aaa59b0accaab77",
+      "passes_recorded_screens": true,
+      "source_rows": 97
+    },
+    {
+      "distinct_openings": 42,
+      "family_id": "073d2bdc06209a098bfc8a53d68f5677353637bda671ffd7054929699066cf99",
+      "passes_recorded_screens": true,
+      "source_rows": 90
+    },
+    {
+      "distinct_openings": 42,
+      "family_id": "02ec592b2798199954a60a2cd8ca5d7891d22c649063062fd126da404c96905d",
+      "passes_recorded_screens": false,
+      "source_rows": 87
+    },
+    {
+      "distinct_openings": 39,
+      "family_id": "0149ddfa09b61eacf99d36c1e534ffb1433fc9517c08c9c2cc31183074c4aa43",
+      "passes_recorded_screens": true,
+      "source_rows": 70
+    },
+    {
+      "distinct_openings": 38,
+      "family_id": "0f6a13a1dfaaebf91da87b1aa0ca0df3f26fc3c2793da9a3db172ad98836fa92",
+      "passes_recorded_screens": true,
+      "source_rows": 77
+    },
+    {
+      "distinct_openings": 38,
+      "family_id": "155330355ed0e7cdd13b173cf8d8f977d349f28351eaf7c8770c83440a044490",
+      "passes_recorded_screens": true,
+      "source_rows": 76
+    },
+    {
+      "distinct_openings": 38,
+      "family_id": "019b0750d545b2474f9a6f18879a1d57fd5a84c6ff3a8082b32a625674285e7e",
+      "passes_recorded_screens": true,
+      "source_rows": 74
+    },
+    {
+      "distinct_openings": 38,
+      "family_id": "01bb0c517cf84e82d75ddaff47de0a2ca9421de278ad844d81767b8bc279f714",
+      "passes_recorded_screens": true,
+      "source_rows": 69
+    },
+    {
+      "distinct_openings": 36,
+      "family_id": "00e94db0adacd9e42a2c60d5d437634b1a87b080c539901eeb64be4ee999ffef",
+      "passes_recorded_screens": true,
+      "source_rows": 88
+    },
+    {
+      "distinct_openings": 36,
+      "family_id": "0489f96ce0a720e50b4b575bb7dbf58f119c95004e19eb01a2780e8ecc8b4dbe",
+      "passes_recorded_screens": true,
+      "source_rows": 81
+    },
+    {
+      "distinct_openings": 36,
+      "family_id": "01fa0689e6da13b0a3c6c1932f22b7b3c978835ecd80bfe786ed17c6edbe0cd8",
+      "passes_recorded_screens": true,
+      "source_rows": 79
+    },
+    {
+      "distinct_openings": 36,
+      "family_id": "0569411170b8dd5458e48d2311e7dda7fe4143d71317e742beeea16c2b002f89",
+      "passes_recorded_screens": true,
+      "source_rows": 71
+    }
+  ],
+  "merge_rule": "Identical openings and transitive disambiguated lineage; exact parent-to-opening joins, exact parent text across sources, and exact math-body bytes after one of two verified UltraInteract instruction headers. Held input rows do not supply supplemental edges. Canonical family ID is the smallest opening digest in the component. This edition's assignments are immutable.",
+  "output_hashes": {
+    "cross_family_turn_matches.parquet": "8e6c1d9c2529c6f6b7e9103141ba7de39199be2c05c5729bd62696e10d57c78f",
+    "exclusions.parquet": "bdf09e56550640823cc67e5be1bb152a3b7bc89c343e7ab083e6cef8c111e710",
+    "family_members.parquet": "223bd265636cc19b5c5f804aa5f734f113776143b643e09d3c7f795b412fa2c7",
+    "family_splits.parquet": "09eb43aded1f2d57ea26c97624358cdbb6bcfe999b38ce6c3e47734bc273f4bb",
+    "frozen_claims.parquet": "221351322bbe0048e8849d430c0aba5c164e84e271c5ffd64dab3a60394c679a",
+    "parent_opening_links.parquet": "e63f42478496f69013cdd2c6ead5f2d1a75fcb784e8d9336b74c83abf1a73b52"
+  },
+  "passing_source_data": {
+    "distinct_exact_request_paths": 850959,
+    "source_rows": 1346046
+  },
+  "screen_status": "A pass is only a pass against these inputs and rules, not semantic independence, language/eligibility, or human approval. The stable representative of each exact path is the lowest source row. Distinct branches within a family are retained.",
+  "source_receipt_sha256": "177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad"
+}

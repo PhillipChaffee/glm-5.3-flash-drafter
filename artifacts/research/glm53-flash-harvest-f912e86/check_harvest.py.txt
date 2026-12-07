@@ -1,0 +1,70 @@
+"""Aggregate the four immutable harvest files and intersect user-text hashes without exporting prompts."""
+from collections import Counter,defaultdict
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+import duckdb
+import pyarrow.parquet as pq
+
+root=Path(__file__).resolve().parent;batch=Path(sys.argv[1]).resolve(strict=True)
+rd=lambda p:json.loads(p.read_bytes())
+inv=rd(root/"pinned-inventory.json")
+paths=[root/"glm53_harvest.parquet",*(root/f"glm53_harvest_r{r}.parquet" for r in (2,3,4))]
+release=rd(batch/"release.json");turns=batch/"turns.parquet";assert sha256(turns.read_bytes()).hexdigest()==release["payloads"]["turns.parquet"]["sha256"]
+source=pq.read_table(turns,columns=["user_text_sha256","family_id","user_ordinal","split"]).to_pylist()
+hashed=defaultdict(set)
+for t in source:hashed[t["user_text_sha256"]].add((t["split"],t["family_id"],t["user_ordinal"]))
+assert len({f for s in hashed.values() for _,f,_ in s})==6000
+def sig(text):return sha256(text.encode("utf8")).digest()
+def text_messages(raw):
+    history=json.loads(raw) if raw else []
+    assert isinstance(history,list)
+    return [m["content"] for m in history if m["role"]=="user"]
+domain=Counter();schema=None;num,tokens,thinking=0,0,0
+all_pairs=set();all_ids=set();unique_prompt=set();all_users=set();all_open=set();rounds={};matches=defaultdict(set);external_matches=defaultdict(set);pair_counts=Counter()
+for i,path in enumerate(paths,1):
+    p=pq.ParquetFile(path)
+    assert schema is None or schema==p.schema_arrow.names
+    schema=p.schema_arrow.names
+    counts=Counter()
+    for b in p.iter_batches(batch_size=400,columns=['id','register','thinking','temp','prompt','tokens','turns','messages_json']):
+        for row in b.to_pylist():
+            key=(row['id'],row['temp']);assert key not in all_pairs
+            all_ids.add(row['id']);all_pairs.add(key);end=sig(row['prompt']);unique_prompt.add(end)
+            history=text_messages(row['messages_json'])
+            users={end,*(sig(t) for t in history)};opening=sig(history[0]) if history else end
+            all_users.update(users);all_open.add(opening)
+            counts["rows"]+=1;counts["tokens"]+=row["tokens"];counts["thinking_rows"]+=row["thinking"]
+            counts["at_1600"]+=row["tokens"]==1600;counts["over_32k"]+=row["tokens"]>32768
+            counts["different_temp_1"]+=row['temp']!=1
+            counts["multiple_turns"]+=row['turns']>1;domain[row['register']]+=1
+            inds=set()
+            for h in users:
+                for split,fam,n in hashed.get(h,()):
+                    matches[(split,"any_user_in_context")].add(fam)
+                    if n==0 and h==opening:matches[(split,"opener_to_opener")].add(fam)
+                    if h==end:matches[(split,"last_user")].add(fam)
+                    inds.add(split);external_matches[split].add(h)
+            for part in inds:pair_counts[(i,part)]+=1
+    rounds[str(i)]=dict(counts);num+=counts["rows"];tokens+=counts["tokens"];thinking+=counts["thinking_rows"]
+db=duckdb.connect(config={'threads':2,'autoinstall_known_extensions':False,'autoload_known_extensions':False});db.from_parquet(str(root/'glm53_harvest*.parquet')).create_view('h');db.from_parquet(str(root/'provenance_r34.parquet')).create_view('v')
+joined=db.sql('select count(*),count(distinct (h.id,h.temp)),sum(case when h.tokens!=v.tokens then 1 else 0 end) from h join v using(id,temp)').fetchone()
+assert joined==(20537,20537,0)
+eligible=db.sql("""select register,count(*),count(distinct h.id),sum(h.tokens) from h join v using(id,temp)
+where v.round=4 and h.thinking and v.finish='stop' and not v.truncated and not v.think_tag_in_off
+      and h.tokens<=32768 group by register order by register""").fetchall()
+out={'revision':'f912e86060f4b928ef2421d1398f3ea33c79c701','harvest_schema':schema,'companion_provenance_schema':pq.ParquetFile(root/'provenance_r34.parquet').schema_arrow.names,
+     'rows':num,'reported_token_counts_summed':tokens,'thinking_rows':thinking,'unique_row_temperature_keys':len(all_pairs),'unique_row_ids':len(all_ids),
+     'unique_final_user_texts':len(unique_prompt),'unique_user_texts_including_context':len(all_users),'unique_first_user_texts':len(all_open),'rounds':rounds,
+     'per_register':dict(domain),'overlap_method':'literal SHA-256 of the UTF-8 final user prompt and every original role=user text in messages_json; compare to precomputed reviewed user-text digests from all 6,000 local split families; opener-to-opener restricted on both sides',
+     'source_families_by_split':{s:len({r['family_id'] for r in source if r['split']==s}) for s in ('train','val','test')},
+     'source_reviewed_user_turns':len(source),'distinct_local_families_overlapping':{s:{k:len(matches[s,k]) for k in ('any_user_in_context','last_user','opener_to_opener')} for s in ('train','val','test')},
+     'distinct_overlapping_texts_by_split':{s:len(external_matches[s]) for s in ('train','val','test')},
+     'external_row_matches_by_round':{str(i):{s:pair_counts[i,s] for s in ('train','val','test')} for i in range(1,5)},
+     'r34_join_rows':joined[0],'r34_finish_counts':[list(x) for x in db.sql('select round,finish,truncated,count(*) from v group by all order by round,finish,truncated').fetchall()],
+     'r4_thinking_natural_stop_not_truncated_and_reported_output_le_32768':{g:{'rows':n,'unique_ids':ids,'reported_output_tokens':tok} for g,n,ids,tok in eligible},
+     'r4_swe_bench_unique_instances':db.sql("select count(distinct json_extract_string(meta_json,'$.instance_id')) from v where source='swe-bench-verified'").fetchone()[0],
+     'external_files_lfs':{x['path']:x['lfs']['oid'] for x in inv},'local_all_splits_user_hashes_sha256':release["payloads"]["turns.parquet"]["sha256"]}
+(root/'findings.json').write_text(json.dumps(out,sort_keys=True,indent=2)+'\n')
+print(json.dumps({k:out[k] for k in ['rows','thinking_rows','unique_row_ids','unique_final_user_texts','unique_first_user_texts','source_reviewed_user_turns','distinct_local_families_overlapping','external_row_matches_by_round','r4_thinking_natural_stop_not_truncated_and_reported_output_le_32768','r4_swe_bench_unique_instances']},indent=2))

@@ -1,0 +1,45 @@
+"""Bind independently delivered verdicts and actual offline receipt bytes to the frozen paid package."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+from pilot_controller import CODE,HERE,RECORD,REPO,check,code_identity,digest,read,write_once
+
+def archive(source,dest):
+    if not dest.exists():shutil.copyfile(source,dest)
+    check(digest(dest)==digest(source),f"archived object changed: {source}")
+
+def assemble(collector_path,reviewer_sha):
+    stage=read(RECORD/"staging.json");host=HERE/"host-replacement-verdict.md";dry=read(HERE/"final-staged-offline-proof.json")
+    check(stage["commit"]==dry["commit"] and stage["code_sha256"]==dry["code_sha256"]==code_identity(),"staged artifacts changed after offline wrapper test")
+    check(stage["native_recipe_sha256"]==dry["native_recipe_sha256"] and stage["queues"]==dry["queues"],"recipe or admissions changed")
+    check(digest(host)=="ae6bd7d353aa595b928f2b1fe873d611be82c01af8b38008ba3086121b09bd44" and stage["code_sha256"] in host.read_text(),"unrecognized replacement host verdict")
+    check(digest(collector_path)==reviewer_sha=="4ea6b8d6fba8f8975c889ce06991adb4eb0cf9620010774c4fb2d09221f7aa5d" and stage["commit"] in collector_path.read_text(),"independent collector verdict must identify replacement revision")
+    mounted=read(RECORD/"read-only-target-probe/mounted-target.json")
+    check(mounted["verified_target"] and mounted["gpu_requested"] is False and mounted["source_commit"]==stage["commit"]
+          and mounted["source_sha256"]==digest(CODE/"gpu/modal_workers/calibration_engine.py") and mounted["weight_shards_verified"]==62,"missing paid-volume CPU proof for replacement")
+    proofs=Path(dry["log_dir"]);logs=dry["local_proof_sha256"]
+    check(all(digest(proofs/(name+".log"))==expected for name,expected in logs.items()),"offline evidence changed")
+    gates=(HERE/"replacement-project-gates.log").read_text();bad=[l.split()[-1] for l in gates.splitlines() if l.startswith("FAIL  ")]
+    check(bad==["dead-code"] and sum(l.startswith("PASS  ") for l in gates.splitlines())==20,"unexpected project gate failure")
+    folder=RECORD/"final-review";folder.mkdir(exist_ok=True)
+    for s,n in [(host,"launcher.md.txt"),(collector_path,"collector.md.txt"),(HERE/"final-staged-offline-proof.json","wrapper.json"),(HERE/"replacement-project-gates.log","gates.log")]:
+        archive(s,folder/n)
+    sources=RECORD/"final-launch-sources";sources.mkdir(exist_ok=True)
+    for n in ("pilot_limits.py","pilot_remote.py","pilot_controller.py","pilot_prior_costs.py","pilot_reservation.py","pilot_receipts.py","pilot_recovery_gate.py",
+              "execute_funded_pilot.py","env_pilot.py","verify_staged_pilot.py","test_actual_remote_wrapper.py","test_recovery_gate.py","check_pilot_lifecycle.py",
+              "check_pilot_controller.py","readback_control.py","record_final_reviews.py","postflight_fixed_pilot.py","export_pilot_charges.py","check_first_connector.py"):
+        archive(HERE/n,sources/(n+".txt"))
+    receipt={"passed":True,"scope":"fixed 200; controlled interruption then at most 2 workers; full wave requires separate approval",
+             "commit":stage["commit"],"code_sha256":stage["code_sha256"],"native_recipe_sha256":stage["native_recipe_sha256"],
+             "host_verdict_sha256":digest(host),"collector_verdict_sha256":reviewer_sha,"staged_wrapper_sha256":digest(folder/"wrapper.json"),
+             "cpu_mount_proof_sha256":digest(RECORD/"read-only-target-probe/mounted-target.json"),"replacement_scope_sha256":digest(RECORD/"replacement-scope.json"),
+             "pre_resume_required":"reopen first connector on CPU, check every prompt/output ID, native mask and independent compact teacher probabilities before paired allocation",
+             "queues":stage["queues"],"full_wave_approved":False,"current_code_gates":{"pass":20,"existing_fail":"offline_eval.py:56,57"}}
+    write_once(RECORD/"independent-dry-review.json",receipt)
+    print("Bound candidate",stage["commit"],"to the reviewed, offline-tested code",stage["code_sha256"])
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser();parser.add_argument("collector_verdict",type=Path);parser.add_argument("--agreed-verdict-sha256",required=True)
+    a=parser.parse_args();assemble(a.collector_verdict,a.agreed_verdict_sha256)

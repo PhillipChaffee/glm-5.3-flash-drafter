@@ -1,0 +1,69 @@
+"""Submit just the authorized CPU-side model metadata check; it cannot call a GPU or the capture functions."""
+import datetime as dt
+from decimal import Decimal as D
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+HERE=Path(__file__).resolve().parent
+REPO=Path("/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture")
+OLD=REPO/"artifacts/runs/glm53-batch001-calibration"
+OUT=REPO/"artifacts/runs/glm53-batch001-calibration-v2"
+RECORD=OUT/"read-only-target-probe"
+NAME="glm53-first200-readonly-target-cpu-v1"
+COMMIT="f00c70920f88158a3098a019098b8e821582b0da"
+sys.path.insert(0,str(HERE/"live-driver"))
+import cap_contract as c
+from cap_launch import alarm
+from mount_probe import main
+
+def record(path,obj):c.put_json(path,obj)
+
+def submit():
+    import modal
+    approval=c.json_file(OUT/"replacement-scope.json")
+    assert c.digest(OUT/"replacement-scope.json")=="2fd4c26682919d4d467a48360233d4131d3cc76f7a1f401c116942a6558f2475" and approval["operator_decision"]=="Replace startup (Recommended)"
+    assert approval["maximum_total_gpu_calls_all_attempts"]==4 and approval["ten_worker_approval"] is False
+    old=c.json_file(OLD/"pilot-billing-settled.json");assert old["settled"] and D(old["published_total_usd"])<D("1.00") and len(old["leases"])==1
+    ledger=c.json_file(c.HIST/"budget.json")
+    assert D(str(ledger["cap_usd"]))==D("148.59") and D(str(ledger["reservations"][old["allowance_id"]]["estimated_usd"]))>=D(".05")
+    units=120+120+35
+    rate=D(".0000131")+4*D(".00000222")
+    max_cost=units*rate+D(".01")
+    assert max_cost < D(".05")
+    cli="/Users/phillipchaffee/.local/bin/modal";live=json.loads(subprocess.check_output([cli,"app","list","--json"],timeout=25))
+    assert not any(a["description"]==NAME or int(a.get("tasks") or 0)>0 for a in live)
+    assert D(c.json_file(OLD/"operator-pilot-budget.json")["limit_usd"])==108 and not (OUT/"control").exists()
+    frozen=HERE/"frozen-weight-fix";engine=frozen/"gpu/modal_workers/calibration_engine.py"
+    import hashlib
+    assert hashlib.sha256(subprocess.check_output(["git","show",COMMIT+":gpu/modal_workers/calibration_engine.py"],cwd=REPO)).hexdigest()==c.digest(engine)
+    RECORD.mkdir(exist_ok=False)
+    record(RECORD/"intent.json",{"scope":"single CPU input, no target inference","source_commit":COMMIT,"target_image":c.IMAGE,"volume_readonly":True,
+           "allowance_usd":".05","max_compute_plus_transfer_usd":str(max_cost),"funding":"part of unchanged $108 envelope",
+           "unix":time.time(),"approval_sha256":c.digest(OUT/"replacement-scope.json")})
+    image=modal.Image.from_id(c.IMAGE)
+    for package in ("gpu","glm_flash_drafter"):
+        image=image.add_local_dir(frozen/package,"/root/"+package,copy=False)
+    image=image.add_local_file(HERE/"mount_probe.py","/root/mount_probe.py",copy=False)
+    image=image.add_local_file(HERE/"evidence/target-weight-metadata.json","/root/target-assets/target-weight-metadata.json",copy=False)
+    w=modal.Volume.from_name(c.WEIGHTS_VOLUME,environment_name="main",create_if_missing=False);w.hydrate();assert w.object_id==c.WEIGHTS_ID
+    app=modal.App(NAME,include_source=False)
+    worker=app.function(image=image,cpu=(1,1),memory=(4096,4096),gpu=None,max_containers=1,min_containers=0,buffer_containers=0,
+          single_use_containers=True,retries=0,startup_timeout=120,timeout=120,scaledown_window=2,serialized=True,include_source=False,
+          env={"PYTHONPATH":"/root","HF_HUB_OFFLINE":"1","TRANSFORMERS_OFFLINE":"1"},volumes={"/weights":w.read_only()})(main)
+    with alarm(units),app.run(environment_name="main",detach=False):
+        record(RECORD/"app.json",{"app":app.app_id,"weights":w.object_id})
+        handle=worker.spawn({"commit":COMMIT,"engine_source_sha256":c.digest(engine),"weights_volume_id":w.object_id})
+        record(RECORD/"call.json",{"app":app.app_id,"call":handle.object_id})
+        try:res=handle.get(timeout=235)
+        except BaseException:
+            handle.cancel(terminate_containers=True);raise
+        assert res["call"]==handle.object_id and res["target_volume"]==w.object_id and res["gpu_requested"] is False
+        record(RECORD/"mounted-target.json",res)
+    record(RECORD/"closed.json",{"call":handle.object_id,"returned":True})
+    print(json.dumps({k:res.get(k) for k in ("verified_target","weight_shards_verified","previous_check_would_refuse","error","no_model_implementation_imported","gpu_requested")}),flush=True)
+    assert res["verified_target"] is True and res["no_model_implementation_imported"] and res["no_torch_imported"]
+if __name__=="__main__":submit()

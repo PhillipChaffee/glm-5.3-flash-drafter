@@ -1,0 +1,60 @@
+{
+  "train_usd_million_exposures": 10.555124499502002,
+  "eval_allowance_usd_per_checkpoint": 30,
+  "capture_node_usd_h": 21.102912000000003,
+  "capture_seconds_startup_per_worker": 782.3293051070001,
+  "workers_per_collection_wave": 10,
+  "assumed_capture_usable_tokens_per_worker_second_after_startup": 100,
+  "measured_capture_usable_tokens_per_second": null,
+  "scenarios": {
+    "cache_already_available": {
+      "through_10m": {
+        "new_capture": 0.0,
+        "train": 105.55124499502001,
+        "measure": 30,
+        "total": 135.55124499502
+      },
+      "additional_for_50m": {
+        "new_capture": 0.0,
+        "train": 422.20497998008005,
+        "measure": 30,
+        "total": 452.20497998008005
+      },
+      "through_50m": 587.7562249751
+    },
+    "collect_10m_then_reuse": {
+      "through_10m": {
+        "new_capture": 632.0515180019283,
+        "train": 105.55124499502001,
+        "measure": 30,
+        "total": 767.6027629969484
+      },
+      "additional_for_50m": {
+        "new_capture": 0.0,
+        "train": 422.20497998008005,
+        "measure": 30,
+        "total": 452.20497998008005
+      },
+      "through_50m": 1219.8077429770285
+    },
+    "collect_10m_then_collect_40m": {
+      "through_10m": {
+        "new_capture": 632.0515180019283,
+        "train": 105.55124499502001,
+        "measure": 30,
+        "total": 767.6027629969484
+      },
+      "additional_for_50m": {
+        "new_capture": 2390.627518001929,
+        "train": 422.20497998008005,
+        "measure": 30,
+        "total": 2842.832497982009
+      },
+      "through_50m": 3610.4352609789576
+    }
+  },
+  "input_files_sha256": {
+    "planning_scenarios.json": "108587b93e977b7b963bc71f12b8b6003ddd4ea3f0c01cd466abb4fcc072ad37",
+    "raw-a-v3.json": "f506217ca8439821c5d06fd3a673decfde87eee24051176a51b96d84d8cc4a75"
+  }
+}

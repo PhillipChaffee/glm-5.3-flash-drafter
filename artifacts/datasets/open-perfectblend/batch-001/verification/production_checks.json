@@ -1,0 +1,62 @@
+{
+  "all_splits_counts": {
+    "test": 600,
+    "train": 4800,
+    "val": 600
+  },
+  "batch_files": {
+    "cal": {
+      "path": "queues/calibration/first-200.parquet",
+      "sha256": "160fde65efc485741241d655a126471b559a0af2f67987b447652b2f7b079f6d"
+    },
+    "op": {
+      "path": "opening_tokens.parquet",
+      "sha256": "3375c38951a27c5110e63405e66bf1dc51ea18f32bfc1c7f80d3d5e6893c0995"
+    },
+    "q": {
+      "path": "queues/all_assignments.parquet",
+      "sha256": "84af5940577f90cecd6bb0e77fedf9ae942e4ba9a9d11755d96b5a7e842d2eb6"
+    },
+    "sel": {
+      "path": "selection.parquet",
+      "sha256": "cd53438d4dc4b6726689e0d9713bc209d07ae7c7f3579acf156a72f20c40e5c2"
+    },
+    "t": {
+      "path": "turns.parquet",
+      "sha256": "ffca2b540bed96add685092b88c9afada8b550872bda2d32946686f4a0bfb4cb"
+    }
+  },
+  "calibration": "200 of existing training families, exactly 100 from each of shards 0 and 1; 80/60/40/20 openings.",
+  "fresh_training_tokens": 0,
+  "read_only_source": "User-text hashes, declared contiguous prefix, and split compared with the full structural and family ledgers, independent of filenames.",
+  "token_readback": {
+    "digest": "int32 little-endian SHA256 and pinned prefix/suffix compared for all selected rows",
+    "offline_input_tokens": 999740,
+    "opening_families": 6000
+  },
+  "tranche_admissions": 0,
+  "zero_violation_checks": {
+    "all_user_positions_reviewed_on_chosen_path": 0,
+    "bad_calibration_or_overlap": 0,
+    "bad_opener_domain_or_address": 0,
+    "declared_prefix_wrong": 0,
+    "excluded_family_selected": 0,
+    "extra_train_source_payload": 0,
+    "family_identity_count": 0,
+    "family_not_in_frozen_split": 0,
+    "generation_seed_duplicates": 0,
+    "incorrect_user_message_bytes": 0,
+    "invalid_offline_opening_length": 0,
+    "missing_train_source_payload": 0,
+    "noncanonical_source_path": 0,
+    "parent_and_seed_inconsistent": 0,
+    "positive_turn_hidden_or_invented": 0,
+    "queue_family_pointing_to_heldout": 0,
+    "rank_uniqueness": 0,
+    "rejected_prefix_gap": 0,
+    "selected_noneligible_turns": 0,
+    "source_rows_not_physically_in_admission_order": 0,
+    "turn_missing_from_source": 0,
+    "wrong_shard_admission_or_family_order": 0
+  }
+}

@@ -1,0 +1,55 @@
+"""Recount the pilot families and current-response tokens; no inference required."""
+
+from collections import Counter, defaultdict
+from hashlib import file_digest, sha256
+import json
+from math import ceil
+from pathlib import Path
+from random import Random
+import sys
+
+
+def split(ids):
+    ordered = sorted(set(ids), key=lambda x: sha256(f"42:{x}".encode()).digest())
+    n = len(ordered)
+    k = round(n * .1)
+    return {family: "train" if i < n-2*k else "val" if i < n-k else "test"
+            for i, family in enumerate(ordered)}
+
+
+if __name__ == "__main__":
+    pool_path, journal_path = map(Path, sys.argv[1:3])
+    with journal_path.open("rb") as fp:
+        digest = file_digest(fp, "sha256").hexdigest()
+    assert digest == "b03748e913575b2a00f67d6c90150b381d043f398ad767003a8a78e1414065f4"
+    pool = {r["family_id"]: r for r in map(json.loads, pool_path.open())}
+    rows = [(r["turn_id"].split(":",1)[0], r) for r in map(json.loads,journal_path.open())]
+    assert len(rows) == len(set(f for f,_ in rows)) == 112
+    historical = split(f for f,r in rows if r["finish_reason"]=="stop")
+    extended = split(pool)
+    domains, sources, split_counts = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
+    ys = []
+    for family,row in rows:
+        assert row["prompt_token_ids"]==pool[family]["prompt_token_ids"]
+        n = len(row["completion_token_ids"])
+        assert n==row["completion_len"]
+        d,s = domains[pool[family]["domain"]],sources[pool[family]["source"]]
+        d["attempted"] += 1
+        keep = row["finish_reason"]=="stop"
+        used = n if keep and historical[family]=="train" else 0
+        ys.append(used)
+        if keep:
+            d["accepted"]+=1; d["accepted_tokens"]+=n
+            k=split_counts[historical[family]];k["families"]+=1;k["tokens"]+=n
+            d["training_tokens"]+=used;s["training_tokens"]+=used
+            s["accepted_train_families"]+=bool(used)
+    rng = Random(42)
+    attempts=sorted(10_000_000*len(ys)/sum(rng.choices(ys,k=len(ys))) for _ in range(20_000))
+    out = {"input_pool_families":len(pool),"pool_row_below_1000":sum(int(f[4:])<1000 for f in pool),
+           "journal_sha256":digest,"domains":domains,"sources":sources,"splits":split_counts,
+           "input_ids_matched":len(rows),"accepted":len(historical),"mean_train_tokens_per_attempt":sum(ys)/len(ys),
+           "required_attempts_at_pilot_yield":ceil(1e7*len(rows)/sum(ys)),
+           "required_accepted_train_families_at_pilot_yield":ceil(1e7*split_counts["train"]["families"]/sum(ys)),
+           "historical_only_95pct_bootstrap_attempts":[round(attempts[500]),round(attempts[19499])],
+           "old_val_into_train_if_resplit_pool":sum(v=="val" and extended[f]=="train" for f,v in historical.items())}
+    print(json.dumps(out,indent=2))

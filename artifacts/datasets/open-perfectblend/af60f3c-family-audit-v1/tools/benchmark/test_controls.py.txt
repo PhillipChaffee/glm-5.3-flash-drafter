@@ -1,0 +1,173 @@
+"""Executable control cases, an independent edit-distance oracle, and a registry-wide self match."""
+
+import hashlib
+import itertools
+import json
+import tempfile
+from pathlib import Path
+
+from index_prompts import tokens
+from io_util import HERE, db, dump, require, store_parquet
+from matcher import EVIDENCE, Matcher, approximate_windows, bit_masks, edit_scores
+from scan_catalog import materialize_turn_hits
+from scan_common import scan_texts
+from scan_parents import run as scan_parents
+
+
+def distance_oracle(pattern, text, free_prefix):
+    prev = list(range(len(pattern) + 1))
+    scores = []
+    for j, x in enumerate(text, 1):
+        row = [0 if free_prefix else j]
+        for i, y in enumerate(pattern, 1):
+            row.append(min(row[-1] + 1, prev[i] + 1, prev[i-1] + (x != y)))
+        prev = row
+        scores.append(row[-1])
+    return scores
+
+
+def test_distances():
+    n = 0
+    for m, k in itertools.product(range(1, 5), range(1, 6)):
+        for a, b in itertools.product(itertools.product("ab", repeat=m), itertools.product("ab", repeat=k)):
+            pm, rev = bit_masks(a), bit_masks(a[::-1])
+            for free in [False, True]:
+                observed = list(edit_scores(pm, b, free))
+                expected = distance_oracle(a, b, free)
+                require(observed == expected, "independent distance oracle mismatch")
+                n += 1
+            wins = list(approximate_windows(pm, rev, b, 1))
+            by_end = {end: d for start, end, d in wins}
+            expected_ends = {end: d for end, d in enumerate(expected, 1) if d <= 1}
+            require(by_end == expected_ends, "incomplete localized edit windows")
+            for start, end, d in wins:
+                require(distance_oracle(a, b[start:end], False)[-1] == d, "bad localized edit window")
+    return n
+
+
+def ref(file, line):
+    return json.loads((HERE / "source" / file).read_bytes().splitlines()[line-1])["prompt"]
+
+
+def controls():
+    math = ref("math_reasoning.jsonl", 1)
+    operator = ref("question.jsonl", 37)
+    symbolic = ref("question.jsonl", 36)
+    question = ref("question.jsonl", 1)
+    code = ref("HumanEval.jsonl", 1)
+    rag = ref("rag.jsonl", 1)
+    tool = ref("tool_call.jsonl", 1)
+    short = ref("qa.jsonl", 1)
+    tool_query = tool.partition("[USER QUERY]")[2].strip()
+    return [
+        ("01_exact", math, math, "confirmed_exact_whole"),
+        ("02_embedded_late", "Fictional index of postcard colors. " * 180 + "\n\n" + math + "\n\nAppend a conclusion.", math, "confirmed_verbatim_embedded"),
+        ("03_edited_interior", "Check this passage:\n" + question.replace("Hawaii", "Tahiti").replace("cultural", "local") + "\nAdd a title.", question, "quarantine_near_full"),
+        ("04_number_changed", math.replace("$400", "$410"), math, "quarantine_near_full"),
+        ("05_operator_changed", operator.replace("<", ">"), operator, "quarantine_near_full"),
+        ("06_symbolic_operator_changed", symbolic.replace("*", "+"), symbolic, "quarantine_near_full"),
+        ("07_layout_only_prose", question.replace("travel blog", "travel\nblog"), question, "confirmed_layout_whole"),
+        ("08_code_case", code.replace("List", "list"), code, "quarantine_normalized_whole"),
+        ("09_rag_context_without_question", rag.splitlines()[0], rag, "quarantine_specific_span"),
+        ("10_rag_standalone_question", rag.rsplit("\n", 1)[1], rag, "quarantine_component_whole"),
+        ("11_tool_user_query", tool_query, tool, "quarantine_component_whole"),
+        ("12_shared_tool_wrapper_other_request", '[AVAILABLE FUNCTIONS]\n[{"name":"sift_mica","description":"Count amber pebbles in a brass cup.", "parameters":{"type":"dict","properties":{"cup":{"type":"string","description":"The name of the cup."}},"required":["cup"]}}]\n[USER QUERY]\nWe have three violet pails. Which cup holds mica?', None, None),
+        ("13_generic_math_template", "Solve the following math problem step by step. A fictional lighthouse keeper inventories violet postcards at dawn. Explain your reasoning carefully and put the answer on the last line.", None, None),
+        ("14_generic_translation_template", "Translate German to English: Der dunkelviolette Drachen faltet winzige Reispapierboote im Innenhof.", None, None),
+        ("15_generic_short_tool_query", "hi there", None, None),
+        ("16_no_text", "", None, None),
+        ("17_short_qa_edit", short.replace("anna", "elsa"), short, "quarantine_near_full"),
+        ("18_reordered_semantic_paraphrase_limit", "A traveler spends a sum on equipment. Her tickets cost half again as much. What is the combined outlay if equipment was four hundred dollars?", None, None),
+        ("19_context_header_only", "Summarize: Translate German to English: [USER QUERY] [AVAILABLE FUNCTIONS] Answer the following question.", None, None),
+        ("20_tool_schema_only", tool.partition("[USER QUERY]")[0].strip(), tool, "quarantine_tool_schema_context"),
+        ("21_common_code_description", "Here is a description: return sorted unique elements in a list and then add foxgloves.", None, None),
+        ("22_code_outer_newlines_only", code.strip("\n"), code, "confirmed_layout_whole"),
+        ("23_distributed_trigram_overlap", " ".join("unrelated"+str(i) if i%11 < 3 else w for i,w in enumerate(tokens(math))), math, "quarantine_shingle_containment"),
+        ("24_code_internal_indentation_changed", code.replace("    ", "  "), code, "quarantine_normalized_whole"),
+        ("25_prose_case_only", question.upper(), question, "quarantine_normalized_whole"),
+    ]
+
+
+def test_fanout():
+    math = ref("math_reasoning.jsonl", 1)
+    sham = "Rare violet pebbles form a mosaic on a forgotten windowsill."
+    embedded = "Notebook:\n" + math + "\nEnd of notebook."
+    addresses = [(0,0,0,sham),(0,1,2,math),(1,0,0,math),(2,0,0,sham),(2,1,2,sham),(2,2,4,embedded)]
+    expected = [(0,1,2,"confirmed_exact_whole"), (1,0,0,"confirmed_exact_whole"), (2,2,4,"confirmed_verbatim_embedded")]
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".control-turns-") as tmp:
+        turn_path = Path(tmp) / "turns.parquet"
+        conn = db()
+        conn.execute("CREATE TABLE loc(source_row BIGINT,user_ordinal SMALLINT,source_message_index SMALLINT,user_text_sha256 BLOB)")
+        conn.executemany("INSERT INTO loc VALUES(?,?,?,?)", [(r,u,i,hashlib.sha256(text.encode()).digest()) for r,u,i,text in addresses])
+        store_parquet(conn, "loc", turn_path, "source_row,user_ordinal")
+        reader = db()
+        reader.execute("CREATE TABLE examples(body VARCHAR)")
+        reader.executemany("INSERT INTO examples VALUES(?)", [(text,) for *_,text in addresses])
+        scan_texts(conn, reader.execute("SELECT unhex(sha256(body)),body,count(*) FROM examples GROUP BY body"))
+        reader.close()
+        materialize_turn_hits(conn, turn_path)
+        actual = conn.execute("SELECT source_row,user_ordinal,source_message_index,reason FROM hits ORDER BY 1,2").fetchall()
+        conn.close()
+    require(actual == expected, f"lost an alias or late user turn: {actual}")
+    return {"input_addresses": len(addresses), "expected": expected, "actual": actual}
+
+
+def test_parent_edges():
+    summary = {}
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".control-parent-edges-") as tmp:
+        conn = db()
+        conn.execute("CREATE TABLE p(parent_key VARCHAR,parent_text VARCHAR)")
+        inp, out = (Path(tmp) / name for name in ("p.parquet", "out.parquet"))
+        store_parquet(conn, "p", inp, "parent_key")
+        zero = scan_parents(inp, out)
+        require(zero["held_parent_keys"] == zero["input_rows"] == zero["independent_exact_symmetric_difference"] == 0, "empty parent input")
+        summary["empty_input_rows_and_holds"] = [zero["input_rows"], zero["held_parent_keys"]]
+        raw = ref("math_reasoning.jsonl", 1)
+        rows = [("same-key",raw.replace("$400","$410")),("same-key",raw.replace("$400","$420")),("other-key",raw.replace("$400","$410"))]
+        conn.executemany("INSERT INTO p VALUES(?,?)", rows)
+        store_parquet(conn, "p", inp, "parent_key,parent_text")
+        mixed = scan_parents(inp, out)
+        observed = conn.execute("SELECT parent_key,reason FROM read_parquet(?) ORDER BY 1", [str(out)]).fetchall()
+        require(mixed["independent_distinct_exact_join"] == mixed["independent_exact_symmetric_difference"] == 0
+                and mixed["distinct_exact_parent_texts"] == 2 and observed ==
+                [("other-key","quarantine_near_full"),("same-key","quarantine_near_full")], "duplicate parent key/text fanout")
+        summary.update({"zero_exact_with_near_holds": observed, "input_rows": mixed["input_rows"], "distinct_parent_texts": mixed["distinct_exact_parent_texts"]})
+        conn.close()
+    return summary
+
+
+def run():
+    m = Matcher()
+    oracle = test_distances()
+    confirmed_self = 0
+    for p in m.prompts:
+        hits = m.scan(p.text)
+        require(any(e[0] == "confirmed_exact_whole" and e[1] == p.bid for e in hits), f"missing registry exact: {p.bid}")
+        confirmed_self += 1
+    results, fixtures = [], []
+    for key, text, target, expected in controls():
+        bid = "specbench:" + hashlib.sha256(target.encode()).hexdigest() if target is not None else None
+        actual = [dict(zip([k for k, _ in EVIDENCE], hit, strict=True)) for hit in m.scan(text)]
+        passed = not actual if expected is None else any(h["reason"] == expected and h["benchmark_id"] == bid for h in actual)
+        if expected and expected.startswith("quarantine_"):
+            passed = passed and not any(h["disposition"] == "exclude" for h in actual)
+        results.append({"case": key, "expected_reason": expected, "expected_benchmark_id": bid, "actual": actual, "passed": passed})
+        fixtures.append((key, text))
+    checks = (("42", "43"), ("<", "<="), ("x<y", "x>y"), ("x++", "x + +"), ("a_b", "a b"), ("3.50", "3.5"))
+    for left, right in checks:
+        require(tokens(left) != tokens(right), f"tokenizer erased distinction: {left!r} / {right!r}")
+    conn = db()
+    conn.execute("CREATE TABLE fixtures(parent_key VARCHAR, parent_text VARCHAR)")
+    conn.executemany("INSERT INTO fixtures VALUES (?,?)", fixtures)
+    store_parquet(conn, "fixtures", HERE / "control_parents.parquet", "parent_key")
+    conn.close()
+    report = {"all_passed": all(c["passed"] for c in results), "fixture_results": results, "fixture_count": len(results),
+              "registry_raw_self_matches": confirmed_self, "oracle_comparisons": oracle,
+              "distinct_tokenization_checks": checks, "synthetic_turn_fanout": test_fanout(), "parent_edge_cases": test_parent_edges()}
+    dump(HERE / "control_results.json", report)
+    require(report["all_passed"], [(r["case"], r["expected_reason"], [h["reason"] for h in r["actual"]]) for r in results if not r["passed"]])
+    print(f"{len(results)} behavioral controls passed; all {confirmed_self} self matches; {oracle} independent edit-oracle comparisons.", flush=True)
+
+
+if __name__ == "__main__":
+    run()

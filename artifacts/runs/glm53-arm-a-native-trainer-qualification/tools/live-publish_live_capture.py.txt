@@ -1,0 +1,48 @@
+"""Archive one independent readback locally, preserving bytes and hashes and never making an admission."""
+import argparse
+from datetime import datetime,UTC
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+
+
+def h(p):
+    with p.open('rb') as f:return file_digest(f,'sha256').hexdigest()
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('driver',type=Path);p.add_argument('out',type=Path);a=p.parse_args()
+    ctrl=a.driver.resolve()/'control';src=ctrl/'readback';out=a.out.resolve();out.mkdir(exist_ok=True,parents=True)
+    c=json.loads((ctrl/'call.json').read_text());approval=json.loads((a.driver/'approval.json').read_text())
+    assert c['turn_limit']==2 and c['approval_sha256']==h(a.driver/'approval.json') and approval['training_authorized'] is False
+    # Preserve failures too; an empty or unsealed readback never becomes a training dataset.
+    ctl=out/'live-control';ctl.mkdir(exist_ok=True)
+    for f in ctrl.glob('*.json'):
+        dest=ctl/f.name
+        if dest.exists():assert h(dest)==h(f)
+        else:shutil.copyfile(f,dest)
+    g=json.loads((src/'volume-get.json').read_text())
+    assert g['schema']=='independent-volume-get-v1' and g['call']==c['call'] and g['volume_id']==c['volume_id']
+    dest=out/'live-readback'
+    if dest.exists():raise FileExistsError(dest)
+    within=Path(tempfile.mkdtemp(dir=out,prefix='.readback-'))
+    try:
+        fs={}
+        for f in sorted(src.iterdir()):
+            assert f.is_file() and not f.is_symlink() and f.suffix in ('.json','.safetensors')
+            new=within/f.name;shutil.copyfile(f,new);assert h(f)==h(new)
+            fs[f.name]={'bytes':new.stat().st_size,'sha256':h(new)}
+        for marker in g['committed_markers']:
+            assert fs[marker['file']]['sha256']==marker['sha256'] and fs[marker['raw_file']]['sha256']==marker['raw_sha256']
+        state={'utc':datetime.now(UTC).isoformat(),'app':c['app'],'call':c['call'],'volume_id':c['volume_id'],
+               'diagnostic_only':True,'production_families_admitted':0,'turns_durably_retrieved':len(g['committed_markers']),
+               'source_row':1067826,'status':g['result_status'],'objects':fs}
+        (within/'independent-copy.json').write_text(json.dumps(state,indent=2,sort_keys=True)+'\n')
+        os.rename(within,dest)
+    except BaseException:
+        shutil.rmtree(within,ignore_errors=True);raise
+    print('Preserved diagnostic readback only:',len(g['committed_markers']),'complete turns at',dest)
+
+if __name__=='__main__':main()

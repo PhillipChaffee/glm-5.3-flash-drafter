@@ -1,0 +1,82 @@
+"""Screen all verified user texts, restore every ordered locator and independently check exact hits."""
+
+import json
+from pathlib import Path
+
+from io_util import HERE, RECEIPT, db, dump, require, sha_file, store_parquet
+from scan_common import rows_to_dict, scan_texts
+
+
+def materialize_turn_hits(conn, turns):
+    conn.execute("""
+        CREATE TEMP TABLE hits AS SELECT t.source_row,s.reason,s.benchmark_id,s.disposition,t.user_ordinal,
+        t.source_message_index,s.user_text_sha256,s.* EXCLUDE (reason,benchmark_id,disposition,user_text_sha256)
+        FROM read_parquet(?) t JOIN scores s USING (user_text_sha256)
+    """, [str(turns)])
+
+
+def run():
+    stage = HERE / "catalog_texts.parquet"
+    coverage = json.loads((HERE / "catalog_coverage.json").read_text())
+    catalog = Path(coverage["catalog"])
+    require(sha_file(catalog / "receipt.json") == coverage["structural_receipt_sha256"] == RECEIPT, "catalog receipt mismatch")
+    turns = catalog / "user_turns.parquet"
+    rows = catalog / "source_rows.parquet"
+    for file in [turns, rows]:
+        require(sha_file(file) == coverage["structural_payloads_verified"][file.name]["sha256"], file.name)
+    require(sha_file(stage) == coverage["file_sha256"], "staged exact texts changed")
+    conn, reader = db(), db()
+    out = scan_texts(conn, reader.execute("SELECT user_text_sha256,body,occurrences FROM read_parquet(?)", [str(stage)]))
+    reader.close()
+    require(out["input_occurrences_covered"] == coverage["user_messages"] and out["distinct_texts_scanned"] == coverage["unique_exact_user_texts"], "incomplete input scan")
+    reg = str(HERE / "benchmark_registry.parquet")
+    independent = conn.execute("""
+        WITH exact AS (SELECT t.user_text_sha256,r.benchmark_id FROM read_parquet(?) t
+                       JOIN read_parquet(?) r ON t.body=r.prompt_text),
+        found AS (SELECT user_text_sha256,benchmark_id FROM scores WHERE reason='confirmed_exact_whole')
+        SELECT count(*),count(*) FILTER(WHERE exact.benchmark_id IS NULL OR found.benchmark_id IS NULL)
+        FROM exact FULL JOIN found USING (user_text_sha256,benchmark_id)
+    """, [str(stage), reg]).fetchone()
+    require(independent[1] == 0, f"independent exact join mismatch: {independent}")
+    materialize_turn_hits(conn, turns)
+    n, uniq, nrows, nturns = conn.execute("SELECT count(*),count(DISTINCT (source_row,user_ordinal,benchmark_id)),count(DISTINCT source_row),count(DISTINCT (source_row,user_ordinal)) FROM hits").fetchone()
+    require(n == uniq == out["weighted_held_occurrence_benchmark_pairs"], "missing or repeated mapped turn/benchmark pairs")
+    path = HERE / "benchmark_hits.parquet"
+    store_parquet(conn, "hits", path, "source_row,user_ordinal,benchmark_id")
+    out.update({"all_catalog_rows": sum(s["source_rows"] for s in coverage["shards"]),
+        "all_openings": coverage["user_messages"] - sum(s["later_user_messages"] for s in coverage["shards"]),
+        "all_followups": sum(s["later_user_messages"] for s in coverage["shards"]),
+        "blank_user_messages": sum(s["blank_texts"] for s in coverage["shards"]), "held_source_rows": nrows,
+        "held_turns": nturns, "held_turn_benchmark_pairs": n, "independent_distinct_raw_exact_join": independent[0],
+        "independent_raw_exact_symmetric_difference": independent[1], "structural_receipt_sha256": RECEIPT,
+        "benchmark_hits_sha256": sha_file(path), "benchmark_registry_sha256": sha_file(reg),
+        "shingle_frequencies_sha256": sha_file(HERE / "shingle_frequencies.json.gz")})
+    out["source_row_dispositions"] = rows_to_dict(conn.execute("""
+        WITH r AS (SELECT source_row,bool_or(disposition='exclude') ex,bool_or(disposition='quarantine') q,
+            bool_or(user_ordinal=0) op,bool_or(user_ordinal>0) later FROM hits GROUP BY source_row)
+        SELECT countif(ex) AS confirmed_rows,countif(q AND NOT ex) AS quarantine_only_rows,countif(ex AND q) AS both_evidence_types_rows,
+               countif(op) AS opening_hit_rows,countif(later) AS followup_hit_rows,countif(later AND NOT op) AS followup_only_hit_rows FROM r"""))[0]
+    out["reasons"] = rows_to_dict(conn.execute("""
+        SELECT reason,count(*) AS turn_benchmark_pairs,count(DISTINCT source_row) AS source_rows,
+        count(DISTINCT user_text_sha256) AS distinct_user_texts,count(DISTINCT benchmark_id) AS benchmark_ids,
+        countif(user_ordinal>0) AS followup_pairs FROM hits GROUP BY reason ORDER BY reason"""))
+    out["by_dataset_including_aliases"] = rows_to_dict(conn.execute("""
+        WITH r AS (SELECT benchmark_id,unnest(dataset_names) AS dataset FROM read_parquet(?))
+        SELECT r.dataset, count(DISTINCT r.benchmark_id) AS registry_prompts, count(h.benchmark_id) AS held_turn_pairs,
+        count(DISTINCT h.benchmark_id) AS benchmark_ids_with_hits,count(DISTINCT h.source_row) AS held_rows
+        FROM r LEFT JOIN hits h USING(benchmark_id) GROUP BY 1 ORDER BY 1""", [reg]))
+    out["by_corpus_source"] = rows_to_dict(conn.execute("""
+        WITH h AS (SELECT source_row,bool_or(disposition='exclude') ex,bool_or(disposition='quarantine') q FROM hits GROUP BY 1)
+        SELECT r.source,count(*) AS corpus_rows,sum(r.user_turns) AS corpus_turns,sum(r.user_turns-1) AS followups,
+               count(h.source_row) AS held_rows,count(*) FILTER(WHERE h.ex) AS confirmed_rows,
+               count(*) FILTER(WHERE h.q) AS any_quarantine_evidence_rows
+        FROM read_parquet(?) r LEFT JOIN h USING (source_row) GROUP BY 1 ORDER BY 1""", [str(rows)]))
+    out["schema"] = rows_to_dict(conn.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(path)]))
+    conn.close()
+    dump(HERE / "benchmark_coverage.json", out)
+    print("Held source rows / ordered turns / turn-benchmark pairs:", nrows, nturns, n, flush=True)
+    print(out["source_row_dispositions"], flush=True)
+
+
+if __name__ == "__main__":
+    run()

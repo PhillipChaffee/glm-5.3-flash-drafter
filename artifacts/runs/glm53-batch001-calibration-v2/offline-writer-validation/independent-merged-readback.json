@@ -1,0 +1,11 @@
+{
+  "first_million_fixture_positions": 1015808,
+  "first_million_overshoot": 15808,
+  "merged_files_verified": 14,
+  "merged_fixture_manifest_sha256": "8decb706762cf4fa47e3a81e90f4b6166f4e5ac474a57f56cfa21dce0be31038",
+  "merged_positions_verified": 112,
+  "scope": "offline fixture, zero live capture credit",
+  "ten_worker_authorized": false,
+  "v2_execution_sha256": "93c51b3c359485cd601bd59d12344663f91b8f96641393e550f6fa8a9dbb44e2",
+  "writer_commit": "4a296257cd28dc20facf807eabfc10be1b667f97"
+}

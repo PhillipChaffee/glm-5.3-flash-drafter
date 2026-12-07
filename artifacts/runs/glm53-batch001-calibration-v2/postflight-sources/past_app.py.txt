@@ -1,0 +1,20 @@
+"""Verify a stopped ephemeral App by full ID even after `modal app list` ages it out."""
+import asyncio
+from datetime import datetime
+
+def check_saved_stop(row):
+    from modal.client import _Client
+    from modal_proto import api_pb2 as pb
+    async def get():
+        c=await _Client.from_env()
+        lifecycle,tasks=await asyncio.gather(
+            c.stub.AppGetLifecycle(pb.AppGetLifecycleRequest(app_id=row["app_id"])),
+            c.stub.TaskList(pb.TaskListRequest(app_id=row["app_id"],environment_name="main")))
+        life=lifecycle.lifecycle
+        if not (life.app_state==pb.APP_STATE_STOPPED and row["state"]=="stopped" and int(row["tasks"])==len(tasks.tasks)==0 and
+                abs(datetime.fromisoformat(row["created_at"]).timestamp()-life.created_at)<1.01 and
+                abs(datetime.fromisoformat(row["stopped_at"]).timestamp()-life.stopped_at)<1.01):
+            raise ValueError("saved stop does not match current App lifecycle and tasks: "+row["app_id"])
+        return {"app_id":row["app_id"],"state":pb.AppState.Name(life.app_state),"active_tasks":0,
+                "created_unix":life.created_at,"stopped_unix":life.stopped_at,"source":"AppGetLifecycle + TaskList"}
+    return asyncio.run(get())

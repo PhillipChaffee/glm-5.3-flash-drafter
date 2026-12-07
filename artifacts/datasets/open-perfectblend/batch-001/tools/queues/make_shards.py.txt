@@ -1,0 +1,387 @@
+"""Build CPU-only candidate indices for the first 10M OpenPerfectBlend reserve."""
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from fractions import Fraction
+from pathlib import Path
+from typing import NamedTuple
+
+import duckdb
+
+
+OPB_REVISION = "af60f3c18201652a83a93f46fcfee1b646ba3df7"
+RECIPE = {
+    "id": "first-10m-opb-generation-v1",
+    "target": "zai-org/GLM-5.3-Flash",
+    "target_revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+    "tokenizer_sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+    "chat_template_sha256": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "reasoning_effort": "max",
+    "clear_thinking": False,
+    "max_output_tokens": 32768,
+    "stop_token_ids": [154820, 154827, 154829],
+}
+SEED_NAMESPACE = "opb-turn-seed-v1"
+ROOT_SEED = 42
+VOCAB_SIZE = 154880
+PROMPT_LIMIT = 40960 - RECIPE["max_output_tokens"]
+SHARDS = 10
+SPLIT_CAP = {"train": 4800, "val": 600, "test": 600}
+WHEEL = ("code", "math", "stem", "code", "chat", "math", "code", "stem", "code", "math")
+MIX = Counter(WHEEL)
+BANDS = ("<=2048", "2049..8192", ">8192")
+HELDOUT = {"val": "heldout/validation/validation", "test": "heldout/sealed-final-test/final-test"}
+INTEGER_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "BIGINT",
+                           "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT"})
+TEXT = {"VARCHAR"}
+ASSIGNMENT_SCHEMA = {
+    "family_id": "VARCHAR", "source_row": "BIGINT", "split": "VARCHAR",
+    "logical_shard": "INTEGER", "queue_order": "BIGINT",
+}
+FAMILY_SCHEMA = {
+    "queue_order": "BIGINT", "logical_shard": "INTEGER", "train_order": "BIGINT", "split": "VARCHAR",
+    "family_id": "VARCHAR", "source_row": "BIGINT", "opener_domain": "VARCHAR", "source": "VARCHAR",
+    "selection_rank": "BIGINT", "prompt_len": "BIGINT", "length_band": "VARCHAR", "prefix_turns": "BIGINT",
+    "requires_long_context_qualification": "BOOLEAN", "dispatch_authorized": "BOOLEAN",
+}
+TURN_SCHEMA = {
+    "queue_order": "BIGINT", "logical_shard": "INTEGER", "train_order": "BIGINT", "split": "VARCHAR",
+    "family_id": "VARCHAR", "source_row": "BIGINT", "user_ordinal": "BIGINT",
+    "source_message_index": "BIGINT", "domain": "VARCHAR", "turn_id": "VARCHAR",
+    "generation_seed": "BIGINT", "requires_accepted_predecessor": "BOOLEAN",
+    "requires_long_context_qualification": "BOOLEAN", "dispatch_authorized": "BOOLEAN",
+}
+
+
+def json_sha256(value):
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).digest()
+
+
+RECIPE_SHA256 = json_sha256(RECIPE).hex()
+
+
+def generation_seed(family_id, user_ordinal):
+    """Return the same signed-int64-safe RNG seed for every retry of this source turn."""
+    key = [SEED_NAMESPACE, ROOT_SEED, OPB_REVISION, RECIPE_SHA256, family_id, user_ordinal]
+    return int.from_bytes(json_sha256(key)[:8], "big") & ((1 << 63) - 1)
+
+
+def file_evidence(path):
+    with path.open("rb") as fp:
+        digest = hashlib.file_digest(fp, "sha256").hexdigest()
+    return {"sha256": digest, "bytes": path.stat().st_size}
+
+
+def file_identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+class SourceTurn(NamedTuple):
+    ordinal: int
+    domain: str
+    message_index: int | None
+
+
+class Selection(NamedTuple):
+    family_id: str
+    source: str
+    source_row: int
+    split: str
+    opener_domain: str
+    selection_rank: int
+
+
+class Family(NamedTuple):
+    selected: Selection
+    prompt_len: int
+    turns: tuple[SourceTurn, ...]
+
+    @property
+    def band(self):
+        return 0 if self.prompt_len <= 2048 else 1 if self.prompt_len <= PROMPT_LIMIT else 2
+
+    @property
+    def cell(self):
+        return self.band, self.selected.source, len(self.turns) > 1
+
+    @property
+    def rank(self):
+        return self.selected.selection_rank, self.selected.family_id
+
+
+def require_schema(db, path, label, required):
+    columns = {r[0]: r[1] for r in db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(path)]).fetchall()}
+    for name, allowed in required.items():
+        if columns.get(name) not in allowed:
+            raise ValueError(f"{label}.{name}: expected {' or '.join(sorted(allowed))}; got {columns.get(name)}")
+    return columns
+
+
+def address(value):
+    return value is not None and 0 <= value < (1 << 63)
+
+
+def read_selection(db, path):
+    required = dict(family_id=TEXT, source=TEXT, source_row=INTEGER_TYPES, split=TEXT,
+                    opener_domain=TEXT, selection_rank=INTEGER_TYPES)
+    require_schema(db, path, "selection", required)
+    db.execute("CREATE TEMP TABLE selected AS SELECT " + ", ".join(required) + " FROM read_parquet(?)", [str(path)])
+    selected = {}
+    locators = set()
+    counts = Counter()
+    for row in db.execute("SELECT * FROM selected").fetchall():
+        s = Selection(*row)
+        if not s.family_id or not s.family_id.strip() or not s.source or not s.source.strip():
+            raise ValueError("selection: blank family_id or source")
+        if not address(s.source_row) or not address(s.selection_rank):
+            raise ValueError("selection: source_row and selection_rank must be nonnegative BIGINT values")
+        if s.family_id in selected or s.source_row in locators:
+            raise ValueError("selection: duplicate family_id or representative source_row")
+        selected[s.family_id] = s
+        locators.add(s.source_row)
+        counts[s.split, s.opener_domain] += 1
+    required_counts = {(split, d): n * weight // 10 for split, n in SPLIT_CAP.items() for d, weight in MIX.items()}
+    if counts != required_counts:
+        raise ValueError(f"selection: wrong family caps by split and opener_domain: {dict(counts)}")
+    return selected
+
+
+def read_prefixes(db, path, selected):
+    fields = require_schema(db, path, "turns", dict(family_id=TEXT, source_row=INTEGER_TYPES,
+                                                   user_ordinal=INTEGER_TYPES, domain=TEXT))
+    has_split = "split" in fields
+    if has_split and fields["split"] != "VARCHAR":
+        raise ValueError("turns.split must be a VARCHAR column")
+    split_column = "split" if has_split else "NULL::VARCHAR"
+    index_column = "NULL::BIGINT"
+    if "source_message_index" in fields:
+        if fields["source_message_index"] not in INTEGER_TYPES:
+            raise ValueError("turns.source_message_index must be an integer column")
+        index_column = "source_message_index"
+    rows = db.execute(f"""SELECT family_id, source_row, user_ordinal, domain, {index_column}, {split_column}
+        FROM read_parquet(?) ORDER BY family_id, user_ordinal""", [str(path)]).fetchall()
+    prefixes = defaultdict(list)
+    last_known = {}
+    for fid, row, ordinal, domain, index, declared_split in rows:
+        if fid not in selected or selected[fid].source_row != row:
+            raise ValueError("turns: family_id and source_row do not match a selected representative")
+        if has_split and declared_split != selected[fid].split:
+            raise ValueError(f"turns: declared split disagrees with the selected family {fid}")
+        prefix = prefixes[fid]
+        if ordinal != len(prefix):
+            raise ValueError(f"turns: expected contiguous user_ordinal {len(prefix)} for {fid}; got {ordinal}")
+        if domain not in MIX or (ordinal == 0 and domain != selected[fid].opener_domain):
+            raise ValueError(f"turns: unknown domain or mismatched opener for {fid}")
+        if index is not None:
+            prev_ordinal, prev_index = last_known.get(fid, (-1, -1))
+            if not address(index) or index - prev_index < ordinal - prev_ordinal:
+                raise ValueError(f"turns: source_message_index cannot identify this source order for {fid}")
+            last_known[fid] = ordinal, index
+        prefix.append(SourceTurn(ordinal, domain, index))
+    if prefixes.keys() != selected.keys():
+        raise ValueError("turns: missing reviewed prefix for a selected family")
+    return prefixes
+
+
+def read_opening_lengths(db, path, selected):
+    require_schema(db, path, "opening_tokens", dict(source_row=INTEGER_TYPES, opening_ids={"INTEGER[]"},
+                                                    prompt_len=INTEGER_TYPES))
+    rows = db.execute("""SELECT o.source_row, o.prompt_len, len(o.opening_ids), list_count(o.opening_ids),
+            list_min(o.opening_ids), list_max(o.opening_ids)
+        FROM read_parquet(?) o SEMI JOIN selected s USING (source_row)""", [str(path)]).fetchall()
+    lengths = {}
+    for source_row, n, size, nonnull, lo, hi in rows:
+        if source_row in lengths:
+            raise ValueError(f"opening_tokens: duplicate selected source_row {source_row}")
+        if not n or n != size or n != nonnull or not (0 <= lo <= hi < VOCAB_SIZE):
+            raise ValueError(f"opening_tokens: invalid IDs or prompt_len for selected source_row {source_row}")
+        lengths[source_row] = n
+    if len(lengths) != len(selected):
+        raise ValueError("opening_tokens: missing selected source_row")
+    return lengths
+
+
+def mix_ranked_cells(cells, split, shard, domain):
+    """Space each cell's ranked entries at equal intervals, with a fixed phase per cell."""
+    arrivals = []
+    for cell, families in cells.items():
+        phase = int.from_bytes(json_sha256(["opb-cell-v1", ROOT_SEED, split, shard, domain, *cell])[:4], "big")
+        for i, f in enumerate(families):
+            arrivals.append((Fraction((i << 32) + phase, len(families)), f.rank, f))
+    return iter(f for _, _, f in sorted(arrivals))
+
+
+def make_split_queues(families, split):
+    """Deal whole families in rank order; interleave the source mix inside a fixed domain cycle."""
+    shard_count = SHARDS if split == "train" else 1
+    streams = [{} for _ in range(shard_count)]
+    for domain in MIX:
+        candidates = (f for f in families if f.selected.split == split and f.selected.opener_domain == domain)
+        ordered = sorted(candidates, key=lambda f: (f.cell, f.rank))
+        cells = [defaultdict(list) for _ in range(shard_count)]
+        for i, f in enumerate(ordered):
+            cells[i % shard_count][f.cell].append(f)
+        for shard, grouped in enumerate(cells):
+            streams[shard][domain] = mix_ranked_cells(grouped, split, shard, domain)
+    cycles = SPLIT_CAP[split] // (len(WHEEL) * shard_count)
+    return [[next(stream[d]) for _ in range(cycles) for d in WHEEL] for stream in streams]
+
+
+def training_orders():
+    """Visit the first ten blocks of shards 0 and 1 first, then the remaining blocks by depth."""
+    blocks_per_shard = SPLIT_CAP["train"] // (SHARDS * len(WHEEL))
+    blocks = [(b, s) for b in range(blocks_per_shard) for s in range(SHARDS)]
+    blocks.sort(key=lambda bs: not (bs[0] < 10 and bs[1] < 2))  # Stable partition preserves depth, then shard.
+    return {(s, 10 * b + ix): 10 * step + ix for step, (b, s) in enumerate(blocks) for ix in range(10)}
+
+
+def family_counts(families):
+    return {
+        "candidate_families": len(families),
+        "by_opener_domain": dict(Counter(f.selected.opener_domain for f in families)),
+        "by_source": dict(Counter(f.selected.source for f in families)),
+        "by_length_band": dict(Counter(BANDS[f.band] for f in families)),
+        "multi_turn_families": sum(len(f.turns) > 1 for f in families),
+        "candidate_prefix_turns": sum(len(f.turns) for f in families),
+        "prefix_turns_by_domain": dict(Counter(t.domain for f in families for t in f.turns)),
+    }
+
+
+def write_index(db, stage, files, name, schema, rows, order):
+    """Reopen the projected Parquet and compare all ordered metadata before recording its digest."""
+    path = stage / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    projection = ", ".join(f"unnest(?::{dtype}[]) AS {field}" for field, dtype in schema.items())
+    db.execute("CREATE OR REPLACE TEMP TABLE publication AS SELECT " + projection,
+               [list(column) for column in zip(*rows, strict=True)])
+    db.execute(f"COPY (SELECT * FROM publication ORDER BY {order}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)",
+               [str(path)])
+    observed = db.execute(f"SELECT * FROM read_parquet(?) ORDER BY {order}", [str(path)]).fetchall()
+    if observed != rows:
+        raise ValueError(f"Parquet readback differs from the ordered index: {name}")
+    files[name] = {**file_evidence(path), "rows": len(rows)}
+
+
+def publish_indices(db, stage, families):
+    files, summaries, shard_counts = {}, {}, {}
+    orders = training_orders()
+    calibration = []
+    assignments = []
+    ids, seeds = set(), set()
+    for split in SPLIT_CAP:
+        summaries[split] = family_counts([f for f in families if f.selected.split == split])
+        for number, queue in enumerate(make_split_queues(families, split)):
+            shard = number if split == "train" else None
+            family_rows, turn_rows = [], []
+            for i, f in enumerate(queue):
+                s = f.selected
+                train_order = orders[shard, i] if shard is not None else None
+                locator = (i, shard, train_order, split, s.family_id, s.source_row)
+                assignments.append((s.family_id, s.source_row, split, shard if shard is not None else -1, i))
+                long_opener = f.prompt_len > PROMPT_LIMIT
+                row = (*locator, s.opener_domain, s.source, s.selection_rank, f.prompt_len,
+                       BANDS[f.band], len(f.turns), long_opener, False)
+                family_rows.append(row)
+                if train_order is not None and train_order < 200:
+                    calibration.append((train_order, row, f))
+                for t in f.turns:
+                    turn_id = f"{s.family_id}:t{t.ordinal}"
+                    seed = generation_seed(s.family_id, t.ordinal)
+                    if turn_id in ids or seed in seeds:
+                        raise ValueError("duplicate logical turn_id or generation_seed")
+                    ids.add(turn_id)
+                    seeds.add(seed)
+                    turn_rows.append((*locator, t.ordinal, t.message_index, t.domain, turn_id, seed,
+                                      t.ordinal > 0, long_opener if t.ordinal == 0 else None, False))
+            if shard is not None:
+                prefix = f"train/shard-{shard:02}/"
+                shard_counts[f"shard-{shard:02}"] = family_counts(queue)
+            else:
+                prefix = HELDOUT[split] + "-"
+            write_index(db, stage, files, prefix + "families.parquet", FAMILY_SCHEMA, family_rows, "queue_order")
+            write_index(db, stage, files, prefix + "turns.parquet", TURN_SCHEMA, turn_rows, "queue_order, user_ordinal")
+    calibration.sort(key=lambda entry: entry[0])
+    if [i for i, _, _ in calibration] != list(range(200)):
+        raise ValueError("calibration must contain exactly the first 200 training families")
+    write_index(db, stage, files, "calibration/first-200.parquet", FAMILY_SCHEMA,
+                [row for _, row, _ in calibration], "train_order")
+    if len(assignments) != len(families) or len({r[0] for r in assignments}) != len(families):
+        raise ValueError("packaging index must assign each selected family exactly once")
+    write_index(db, stage, files, "all_assignments.parquet", ASSIGNMENT_SCHEMA,
+                sorted(assignments, key=lambda row: row[1]), "source_row")
+    return {
+        "files": files, "splits": summaries, "train_shards": shard_counts,
+        "calibration_subset": family_counts([f for _, _, f in calibration]),
+        "distinct_turn_ids": len(ids), "distinct_generation_seeds": len(seeds),
+    }
+
+
+def build(selection, turns, opening_tokens, new_dir):
+    out = new_dir.absolute()
+    if os.path.lexists(out):
+        raise ValueError(f"output already exists: {out}")
+    if not out.parent.is_dir():
+        raise ValueError(f"create the output parent directory first: {out.parent}")
+    inputs = dict(selection=selection.resolve(strict=True), turns=turns.resolve(strict=True),
+                  opening_tokens=opening_tokens.resolve(strict=True))
+    for path in inputs.values():
+        if not path.is_file() or any(char in str(path) for char in "*?["):
+            raise ValueError("each input must name one local Parquet file without glob characters")
+    before = {k: file_identity(p) for k, p in inputs.items()}
+    evidence = {k: file_evidence(p) for k, p in inputs.items()}
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".assembling-queues-") as tmp:
+        stage = Path(tmp) / "indices"
+        stage.mkdir()
+        config = dict(threads="1", autoinstall_known_extensions="false", temp_directory=str(Path(tmp) / "spill"))
+        with duckdb.connect(config=config) as db:
+            selected = read_selection(db, inputs["selection"])
+            prefixes = read_prefixes(db, inputs["turns"], selected)
+            lengths = read_opening_lengths(db, inputs["opening_tokens"], selected)
+            families = [Family(s, lengths[s.source_row], tuple(prefixes[s.family_id])) for s in selected.values()]
+            counts = publish_indices(db, stage, families)
+        receipt = {
+            "schema": "opb-first-10m-reserve-queues-v1", "status": "candidate_indices_only",
+            "dispatch_authorized": False, "generation_performed": False, "model_outcomes": "unmeasured",
+            "source_revision": OPB_REVISION, "recipe": RECIPE, "recipe_sha256": RECIPE_SHA256,
+            "seed_namespace": SEED_NAMESPACE, "root_seed": ROOT_SEED, "duckdb": duckdb.__version__,
+            "assembler_sha256": file_evidence(Path(__file__))["sha256"], "inputs": evidence,
+            "family_schema": FAMILY_SCHEMA, "turn_schema": TURN_SCHEMA, "assignment_schema": ASSIGNMENT_SCHEMA, **counts,
+            "domain_cycle": WHEEL, "candidate_family_caps": SPLIT_CAP,
+            "retained_training_reply_target_per_100": {d: w * 10 for d, w in MIX.items()},
+            "fresh_training_response_position_goal": 10_000_000,
+            "pilot_prompt_limit_with_full_output_budget": PROMPT_LIMIT,
+            "train_family_glob": "train/shard-??/families.parquet", "train_turn_glob": "train/shard-??/turns.parquet",
+            "offline_packaging_index": "all_assignments.parquet",
+            "calibration_is_part_of_train": True,
+        }
+        (stage / "receipt.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        if before != {k: file_identity(p) for k, p in inputs.items()}:
+            raise ValueError("input changed during assembly")
+        if os.path.lexists(out):
+            raise ValueError(f"output already exists: {out}")
+        stage.rename(out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("selection", "turns", "opening_tokens", "new_dir"):
+        parser.add_argument(arg, type=Path)
+    args = parser.parse_args()
+    try:
+        build(**vars(args))
+    except (OSError, ValueError, duckdb.Error) as error:
+        sys.exit(f"make_shards: {error}")
+    print(args.new_dir / "receipt.json")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,57 @@
+"""Derive the step-5 decision from a complete production pilot, never from a diagnostic or a mock."""
+from pathlib import Path
+import argparse
+from collections import Counter
+from decimal import Decimal as D
+import hashlib
+import json
+
+def number(value):
+    return D(str(value))
+
+def project(*,retained,per_shard,attempts,volume_bytes,reply_mix,reply_tokens,expense,active_seconds,wall_seconds,rate):
+    if attempts!=200 or sum(per_shard.values())!=retained or min(per_shard.values(),default=0)<0 or retained<=0:
+        raise ValueError("incomplete calibration or invalid token accounting")
+    if set(per_shard)!={0,1} or sum(reply_tokens.values())!=retained or sum(reply_mix.values())<=0:
+        raise ValueError("invalid per-shard or per-task totals")
+    if any(n.get(k,0)<0 for n in (reply_mix,reply_tokens) for k in n):
+        raise ValueError("negative task count")
+    if min(volume_bytes,expense,active_seconds,wall_seconds,rate)<=0:raise ValueError("missing measurement")
+    if any(k not in {"code","math","stem","chat"} for k in reply_mix|reply_tokens):raise ValueError("unexpected domain")
+    total=D(10_000_000);positions=D(retained);targets={s:max(0,1_000_000-per_shard.get(s,0)) for s in range(10)}
+    remaining_aggregate=max(D(0),total-positions);remaining=sum(targets.values())
+    gib=D(volume_bytes)/D(2**30)
+    return {"attempted_families":attempts,"effective_positions":retained,"on_pace_after_200":float(total*200/4800),
+            "mean_positions_per_attempted_family":float(positions/attempts),"projected_4800_family_yield":float(positions/attempts*4800),
+            "admitted_domain_mix_replies":{k:{"replies":reply_mix.get(k,0),"share":float(D(reply_mix.get(k,0))/sum(reply_mix.values())),"tokens":reply_tokens.get(k,0)} for k in ("code","math","stem","chat")},
+            "remaining_aggregate_positions":int(remaining_aggregate),"remaining_by_shard_target":targets,"remaining_for_10_individual_targets":remaining,
+            "pilot_usd_per_million":float(D(1_000_000)*expense/positions),"pilot_app_usd":str(expense),
+            "positions_per_billed_worker_second":float(positions/active_seconds),"positions_per_through_readback_wall_second":float(positions/wall_seconds),
+            "pilot_retained_gib":float(gib),"measured_bytes_per_retained_position":float(D(volume_bytes)/positions),
+            "projected_full_gib":float(total*gib/positions),"projected_remaining_gib":float(remaining*gib/positions),
+            "projected_remaining_compute_at_pilot_all_in_unit_rate_usd":float(remaining*expense/positions),
+            "projected_remaining_month_storage_list_usd":float(remaining*gib/positions*D(".09")),
+            "ten_workers_list_usd_per_hour":float(10*rate*3600),
+            "conditions":"Pilot compute price includes cold starts and recovery. Scaling assumes comparable length, rejection rate, batching and write performance. Whole families can overshoot their per-shard targets."}
+
+def read(p):return json.loads(p.read_bytes())
+def report(base,observed):
+    bill=read(base/"pilot-billing-settled.json");get=read(base/"volume-readback.json")
+    if bill["settled"] is not True or not bill["no_ten_worker_launch"] or get["run"]!=bill["run_id"]:
+        raise ValueError("no settled pilot or wrong readback run")
+    if not observed["verified_reader"] or not observed["recovery_verified"] or not observed["mixed_lengths_and_multiturn"]:
+        raise ValueError("missing independent capture evidence")
+    if observed["unattempted_families"] or observed["duplicate_committed_turns"] or observed["heldout_leakage"]:
+        raise ValueError("not eligible for step 5")
+    window=number(observed["verification_finished_unix"])-number(bill["started_unix"])
+    vals=project(retained=observed["retained_positions"],per_shard={int(k):v for k,v in observed["positions_by_shard"].items()},
+        attempts=observed["attempted_families"],volume_bytes=observed["retained_bytes"],reply_mix=observed["replies_by_domain"],
+        reply_tokens=observed["positions_by_domain"],expense=number(bill["published_app_usd"]),active_seconds=number(bill["paid_equivalent_worker_seconds"]),
+        wall_seconds=window,rate=D(".00586192"))
+    vals.update(billing_sha256=hashlib.sha256((base/"pilot-billing-settled.json").read_bytes()).hexdigest(),
+                volume_readback_sha256=hashlib.sha256((base/"volume-readback.json").read_bytes()).hexdigest(),
+                production_wave_dispatched=False, approval_decision="awaiting operator")
+    return vals
+if __name__=="__main__":
+    p=argparse.ArgumentParser();p.add_argument("pilot",type=Path);p.add_argument("observations",type=Path);args=p.parse_args()
+    print(json.dumps(report(args.pilot,read(args.observations)),indent=2,sort_keys=True))

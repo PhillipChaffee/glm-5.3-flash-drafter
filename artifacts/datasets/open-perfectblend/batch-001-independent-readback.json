@@ -1,0 +1,603 @@
+{
+  "all_selected_source_rows_are_canonical_exact_path_representatives": true,
+  "batch_payload_hashes": {
+    "annotations/reviewed_turns.parquet": {
+      "bytes": 1771974,
+      "sha256": "08fed7ed5bbfcf57b7e842a311e9dfdaedd622f7e5feaa2f844da5d2ccfa1421"
+    },
+    "candidate_dispositions.parquet": {
+      "bytes": 427947,
+      "sha256": "ec4f050a5bcc8ae172e67d4529e9c98cd8ce9d2caa6ede7e578883e0b8e1213d"
+    },
+    "data/calibration/first-200.parquet": {
+      "bytes": 133856,
+      "sha256": "26c063648815d94d9248428cc4641b9fd985e098c07386d6ec82d2cfdaf62f39"
+    },
+    "data/handoff_readback.json": {
+      "bytes": 2650,
+      "sha256": "187921908b4ead75d8f8419316221b5e46433e57bfaf8b2ea710372b00af306b"
+    },
+    "data/sealed-test/heldout.parquet": {
+      "bytes": 340920,
+      "sha256": "64adac02bb9bbc0a77d643d03594184f7c0b5a3e1260bbb1248d227ff4c8a7ad"
+    },
+    "data/train/shard-00.parquet": {
+      "bytes": 309999,
+      "sha256": "1071ce6cd026d3b9c240887526a3e25af30c0c93c7c7f51433c6664e15c8a0c5"
+    },
+    "data/train/shard-01.parquet": {
+      "bytes": 280623,
+      "sha256": "dfa14367c71612cc47f1e7bd43ef74586c9bf517c16fc869cccbcd3607069cba"
+    },
+    "data/train/shard-02.parquet": {
+      "bytes": 316120,
+      "sha256": "c6d192e7f4a7362a28657d5a692d2fc03d20294c50f123d0efb9adfc80d0b940"
+    },
+    "data/train/shard-03.parquet": {
+      "bytes": 267018,
+      "sha256": "8f1d0c375846eb512de9c5ca1033eb6751db22d03859de215cd870baef2afeb0"
+    },
+    "data/train/shard-04.parquet": {
+      "bytes": 344123,
+      "sha256": "f63ce01d510f64150e6a575d6c9f55994e5a10d406e894bf85bbd541e73bdeb9"
+    },
+    "data/train/shard-05.parquet": {
+      "bytes": 291192,
+      "sha256": "e93e56565ee39c994350d32a1c6e3e21c74118f8958d683b47c5eff771e677bc"
+    },
+    "data/train/shard-06.parquet": {
+      "bytes": 291590,
+      "sha256": "12fe2a072db3487f18471ab671e969454ff4015b8e86eef2354ebabfa8637cb1"
+    },
+    "data/train/shard-07.parquet": {
+      "bytes": 305339,
+      "sha256": "7b9913b777153ab536602bb5c4b959cba8a10199228cfd16595790877fc6264e"
+    },
+    "data/train/shard-08.parquet": {
+      "bytes": 280482,
+      "sha256": "ddd5e20e4437edfedbe41d6a76b77993e07fcd25914cd371c7547072b5049bdd"
+    },
+    "data/train/shard-09.parquet": {
+      "bytes": 311431,
+      "sha256": "1a763efcaae38034f2fe7a7648fd3b8a8d47c367795abd53cc96bafab0553d98"
+    },
+    "data/validation/heldout.parquet": {
+      "bytes": 324828,
+      "sha256": "00df3e16ae4c578c7deefd1d61e55686d8fd9748bbfb66fcaf46bbe7281ebc91"
+    },
+    "opening_tokens.parquet": {
+      "bytes": 1659079,
+      "sha256": "3375c38951a27c5110e63405e66bf1dc51ea18f32bfc1c7f80d3d5e6893c0995"
+    },
+    "queues/admission/policy.json": {
+      "bytes": 4415,
+      "sha256": "bc75789d0cb923981c570e9ecc55d02b6afe692c286b125db4a6adf9ed8ee35f"
+    },
+    "queues/admission/training_order.parquet": {
+      "bytes": 213663,
+      "sha256": "56e304368e0ca7299bcd929577eab8bbc79affa535ae367ea187560d9fa60959"
+    },
+    "queues/all_assignments.parquet": {
+      "bytes": 237380,
+      "sha256": "84af5940577f90cecd6bb0e77fedf9ae942e4ba9a9d11755d96b5a7e842d2eb6"
+    },
+    "queues/calibration/first-200.parquet": {
+      "bytes": 12446,
+      "sha256": "160fde65efc485741241d655a126471b559a0af2f67987b447652b2f7b079f6d"
+    },
+    "queues/heldout/sealed-final-test/final-test-families.parquet": {
+      "bytes": 29333,
+      "sha256": "b90c0d443ab85aa921c341528bdeade729faaa5b3084695517bc370d41d370d8"
+    },
+    "queues/heldout/sealed-final-test/final-test-turns.parquet": {
+      "bytes": 54762,
+      "sha256": "141fee121c66e9411b566008ec98a7d82aa5cb239e74e4867c1f8675510965fe"
+    },
+    "queues/heldout/validation/validation-families.parquet": {
+      "bytes": 29245,
+      "sha256": "928f2bd5debfece576069e566723cf4ad0cf9ffc7e0780525eaa98cc074a9b24"
+    },
+    "queues/heldout/validation/validation-turns.parquet": {
+      "bytes": 54528,
+      "sha256": "30f67da760bc94daac01e864ec7c3b1c9d6c1cc7a8f88af76c652ec8b74c4e72"
+    },
+    "queues/receipt.json": {
+      "bytes": 20317,
+      "sha256": "e1a99a58877da09c51b5754bad26b91bde712d9868325216c0c2252955141e64"
+    },
+    "queues/train/shard-00/families.parquet": {
+      "bytes": 25105,
+      "sha256": "71ecd74328401c8bc7ff5558f9beb468e5f662741ea0871c16199fc974fa7ece"
+    },
+    "queues/train/shard-00/turns.parquet": {
+      "bytes": 45253,
+      "sha256": "c8b1bbae0e94c7f90815ea2e1b513fa566c7e5e6a35e50ee573a8a3dc66f80bb"
+    },
+    "queues/train/shard-01/families.parquet": {
+      "bytes": 25047,
+      "sha256": "b0123616fc84bf4cc526b848ca2a2e3eb435a465a1eb312d83520be8c1e59585"
+    },
+    "queues/train/shard-01/turns.parquet": {
+      "bytes": 44997,
+      "sha256": "297674785461cbf29f88418d682c1a19addf00a376a613be414bf544e068066a"
+    },
+    "queues/train/shard-02/families.parquet": {
+      "bytes": 24906,
+      "sha256": "6a2372a485fbe7be9f4fe755cc3d6f6b5fbd54d1f1c4a3faa4b6abd6880c2373"
+    },
+    "queues/train/shard-02/turns.parquet": {
+      "bytes": 45065,
+      "sha256": "77d08ee4beae4a725b6e9f54087d4c04210b30e8440162fb516617c4fab46fea"
+    },
+    "queues/train/shard-03/families.parquet": {
+      "bytes": 24998,
+      "sha256": "cd66ae9830ebf07b2ce84988ae6a6f2b2e8aabeb8d0d88e9efc88012d14f3628"
+    },
+    "queues/train/shard-03/turns.parquet": {
+      "bytes": 44942,
+      "sha256": "0a08b0f0f1d5bcd92b9c5148aa1bafd168e1d76c4fa4f31ca1ff51c59f7d1770"
+    },
+    "queues/train/shard-04/families.parquet": {
+      "bytes": 24881,
+      "sha256": "42c07d4b0afb9dc96531c0e371c5c0ac8663a14929fa54a16d0a9b27ba966652"
+    },
+    "queues/train/shard-04/turns.parquet": {
+      "bytes": 45105,
+      "sha256": "9bfcc2b8ec9376b0a6eb8dac8391ec9dfe357fd9dec520366f4d762486e9d876"
+    },
+    "queues/train/shard-05/families.parquet": {
+      "bytes": 24894,
+      "sha256": "e6501c11e23c985aefe5948e9d0026d2031ba25f9ce9521aec16682745b1504a"
+    },
+    "queues/train/shard-05/turns.parquet": {
+      "bytes": 45031,
+      "sha256": "d94fa50cf1c83044f126347cdb376a523ddce4332419d0c144ef22b67ae68510"
+    },
+    "queues/train/shard-06/families.parquet": {
+      "bytes": 24764,
+      "sha256": "b60cd4ad244f0b70e9548998f0a0bf7af91ed3f594305c4654bc0c16e3868744"
+    },
+    "queues/train/shard-06/turns.parquet": {
+      "bytes": 44963,
+      "sha256": "d07ecbd8610fb975ff07d38849a06a99f692baf1976d4a709d07a8ef3864d547"
+    },
+    "queues/train/shard-07/families.parquet": {
+      "bytes": 24808,
+      "sha256": "587e387f45ff8deea5aa0453994d13015e03a7cd7239b4416b37157ea22ed88e"
+    },
+    "queues/train/shard-07/turns.parquet": {
+      "bytes": 45102,
+      "sha256": "320b171f8afdf9979519ad7e27104f36319dc47858289da11be5c9bdce233c64"
+    },
+    "queues/train/shard-08/families.parquet": {
+      "bytes": 24805,
+      "sha256": "1bb5aec8652189d640c5d35675f6a283d472f36e54bec97a3ffe4a6d73cb48b8"
+    },
+    "queues/train/shard-08/turns.parquet": {
+      "bytes": 44971,
+      "sha256": "5627a62eac7624e8f4891ffa2f2f0efff22d3e2f69f333533649955dc56e6df4"
+    },
+    "queues/train/shard-09/families.parquet": {
+      "bytes": 24846,
+      "sha256": "7912c5dfe46190f1eba22846619e0a71a09484966b10d7ea6a3013bed4f36cc2"
+    },
+    "queues/train/shard-09/turns.parquet": {
+      "bytes": 45139,
+      "sha256": "ffbe19235a83232b3b0b8e9e93092822322f5c40fcc148a3af360e0d93dc89e2"
+    },
+    "release.json": {
+      "bytes": 26544,
+      "sha256": "349584e4184a6ce7c1cb4e05dcdfb7263678466550ff9feb7bf0a6060f210c7d"
+    },
+    "selection.parquet": {
+      "bytes": 689815,
+      "sha256": "cd53438d4dc4b6726689e0d9713bc209d07ae7c7f3579acf156a72f20c40e5c2"
+    },
+    "selection_receipt.json": {
+      "bytes": 1886,
+      "sha256": "7b9531ba741d65c37eedad43ef692ae65d851edf8769005b017eaa0b46be0683"
+    },
+    "turns.parquet": {
+      "bytes": 758158,
+      "sha256": "ffca2b540bed96add685092b88c9afada8b550872bda2d32946686f4a0bfb4cb"
+    }
+  },
+  "batch_root": "/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/datasets/open-perfectblend/batch-001",
+  "cpu_packages": {
+    "duckdb": "2.0.1",
+    "jinja2": "3.1.6",
+    "tokenizers": "0.23.3"
+  },
+  "exact_opening_token_arrays_reproduced": 6000,
+  "extra_stable_turn_id_fields_checked_for_uniqueness": [],
+  "families_with_multiple_paths": 0,
+  "families_with_selected_followups": 731,
+  "family_choice": {
+    "candidate_families": 9850,
+    "scope": "Final family choice replayed from the published candidate inventory, final domains/holds and recorded candidate opening lengths. All selected opening lengths are independently rendered. This is not a semantic audit of unselected alternatives or a full re-extraction of the initial retrieval bank.",
+    "splits": {
+      "test": {
+        "eligible_openers": 937,
+        "exchanges": 25,
+        "selected": 600
+      },
+      "train": {
+        "eligible_openers": 7092,
+        "exchanges": 197,
+        "selected": 4800
+      },
+      "val": {
+        "eligible_openers": 924,
+        "exchanges": 28,
+        "selected": 600
+      }
+    },
+    "status": "verified_choice_from_published_candidate_bank"
+  },
+  "family_counts": {
+    "test": 600,
+    "train": 4800,
+    "val": 600
+  },
+  "family_intersections_between_splits": 0,
+  "final_eligibility": {
+    "checked_fields": {},
+    "compact_case_binding": true,
+    "missing_final_fields": [
+      "instruction",
+      "answer",
+      "context",
+      "disposition",
+      "reason"
+    ],
+    "scope": "For the compact format, known domain and accepted resolution on a case reconstructed from raw text are a recorded eligible disposition; individual language/context decisions are not exposed. Does not certify semantic correctness or consult peer reviews.",
+    "status": "verified_source_bound_declared_dispositions"
+  },
+  "finished_utc": "2026-12-03T00:08:35.908283+00:00",
+  "generation_authorized": false,
+  "historical_source_visibility": {
+    "named_run_directories": [
+      "/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/runs/glm53-arm-a-combined-capture",
+      "/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/layer-stream-selection-research/artifacts/runs/glm53-layer-stream-exp1",
+      "/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/usage-weighted-streams/artifacts/runs/glm53-usage-weighted-exp1"
+    ],
+    "unreachable": []
+  },
+  "independent_final_decision_join": {
+    "file": "/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/datasets/open-perfectblend/batch-001/annotations/reviewed_turns.parquet",
+    "resolved_source_addresses": 7791,
+    "scope": "Released final code, identity and first hold checked; raw peer reviews were not read.",
+    "sha256": "08fed7ed5bbfcf57b7e842a311e9dfdaedd622f7e5feaa2f844da5d2ccfa1421",
+    "status": "verified_final_dispositions"
+  },
+  "known_excluded_families_selected": 0,
+  "limits": [
+    "No target responses, output lengths, engine prompt IDs, retained or trained tokens were measured.",
+    "Follow-up selection is conditional on regenerated history; a confirmed source prefix is not permission to train.",
+    "Frozen screens and the named historical records do not establish universal decontamination.",
+    "Source-linked final decisions are evidence of declared eligibility, not independent semantic ground truth.",
+    "A published selection is not a generation authorization. Final test is reserved for the chosen checkpoint."
+  ],
+  "new_admissions_by_this_verifier": 0,
+  "opening_domains_by_split": {
+    "test": {
+      "chat": 60,
+      "code": 240,
+      "math": 180,
+      "stem": 120
+    },
+    "train": {
+      "chat": 480,
+      "code": 1920,
+      "math": 1440,
+      "stem": 960
+    },
+    "val": {
+      "chat": 60,
+      "code": 240,
+      "math": 180,
+      "stem": 120
+    }
+  },
+  "opening_length_bands": {
+    "medium": 63,
+    "short": 5937
+  },
+  "ordered_source_identity_sha256": "49b066fbccea4e6cba0249c1f0e8ab73b73e5b124fa5389e501b352456547e9f",
+  "physical_queue_readback": {
+    "all_queue_orders_reproduced": true,
+    "calibration_counted_once": 200,
+    "family_files": 12,
+    "generation_seeds_recomputed": 7367,
+    "payloads_rehashed": 26,
+    "queue_root": "/Users/phillipchaffee/worktrees/glm-5.3-flash-drafter/combined-regen-capture/artifacts/datasets/open-perfectblend/batch-001/queues",
+    "recipe_sha256": "8dc00b1713341ba0ef190802cd6952614a5249c675ec59614a873326f40f16d0",
+    "reserve_is_dispatch_authorization": false,
+    "sealed_final_test_queues": 1,
+    "source_bound_turn_ids": 7367,
+    "source_message_indices_recovered_where_queue_null": 0,
+    "status": "verified",
+    "train_shards": 10,
+    "turn_files": 12,
+    "validation_queues": 1
+  },
+  "publication": "named sealed release manifest present, consumed hashes checked",
+  "published_hashes_rechecked": [
+    [
+      "release.json",
+      "queues/heldout/validation/validation-turns.parquet"
+    ],
+    [
+      "release.json",
+      "queues/all_assignments.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-01.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-03/families.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-02/turns.parquet"
+    ],
+    [
+      "release.json",
+      "turns.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-03/turns.parquet"
+    ],
+    [
+      "release.json",
+      "queues/admission/training_order.parquet"
+    ],
+    [
+      "release.json",
+      "data/sealed-test/heldout.parquet"
+    ],
+    [
+      "release.json",
+      "queues/heldout/sealed-final-test/final-test-turns.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-08.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-05/families.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-05/turns.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-07/families.parquet"
+    ],
+    [
+      "release.json",
+      "candidate_dispositions.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-09/turns.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-09/families.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-04.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-08/families.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-02/families.parquet"
+    ],
+    [
+      "release.json",
+      "queues/receipt.json"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-06/families.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-07/turns.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-01/families.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-04/families.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-01/turns.parquet"
+    ],
+    [
+      "release.json",
+      "selection_receipt.json"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-06/turns.parquet"
+    ],
+    [
+      "release.json",
+      "queues/calibration/first-200.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-04/turns.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-00.parquet"
+    ],
+    [
+      "release.json",
+      "queues/heldout/sealed-final-test/final-test-families.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-03.parquet"
+    ],
+    [
+      "release.json",
+      "data/handoff_readback.json"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-08/turns.parquet"
+    ],
+    [
+      "release.json",
+      "data/validation/heldout.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-07.parquet"
+    ],
+    [
+      "release.json",
+      "queues/admission/policy.json"
+    ],
+    [
+      "release.json",
+      "queues/heldout/validation/validation-families.parquet"
+    ],
+    [
+      "release.json",
+      "selection.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-00/families.parquet"
+    ],
+    [
+      "release.json",
+      "opening_tokens.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-09.parquet"
+    ],
+    [
+      "release.json",
+      "annotations/reviewed_turns.parquet"
+    ],
+    [
+      "release.json",
+      "queues/train/shard-00/turns.parquet"
+    ],
+    [
+      "release.json",
+      "data/calibration/first-200.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-02.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-05.parquet"
+    ],
+    [
+      "release.json",
+      "data/train/shard-06.parquet"
+    ]
+  ],
+  "ranking": {
+    "hash_template": "batch-001-admit:42:{family_id}",
+    "ordered_families": 6000,
+    "ordered_family_sha256": "0a0013aa1d467f72adcbbbd426d2d2616a0e8422a6c3fb7d797d010d2b644cd6",
+    "rank_uniqueness_scope": "global",
+    "recipe_status": "verified_selected_hash_order",
+    "scope": "Replays final order. Choice among eligible alternates by stratum and vector swaps is a separate claim."
+  },
+  "raw_source_shard_coverage": {
+    "0": 1357,
+    "1": 1104,
+    "2": 982,
+    "3": 933,
+    "4": 858,
+    "5": 766
+  },
+  "raw_user_turns_by_split": {
+    "test": 743,
+    "train": 5891,
+    "val": 733
+  },
+  "release_binding": {
+    "actual_bytes": 1908009936,
+    "family_release": "9a46d17e74cbe29cdebb126b43bbb0c9ebacc50e82064f9f0ea3f44298701c43",
+    "files_rehashed": 48,
+    "preflight_sha256": "167026b166ece142a9bba0665fc1d02231e577ea6e08ec887993ae773873f9eb",
+    "structural_receipt": "177b2fc7fcabd413d70063598610150336acd8b4943933c7889f212a394bf8ad"
+  },
+  "source_handoff_readback": {
+    "future_input_lengths_fabricated": 0,
+    "heldout_in_admission_plan": 0,
+    "historical_assistant_outputs_exported": 0,
+    "source_bound_user_messages": 7367,
+    "source_role": "human",
+    "split_files": 12,
+    "status": "verified",
+    "train_only_planned_admission_order_recomputed": 4800
+  },
+  "source_order_checked_for_all_turns": true,
+  "source_revision": "af60f3c18201652a83a93f46fcfee1b646ba3df7",
+  "sources_by_family": {
+    "HuggingFaceH4/orca-math-word-problems-200k": 1336,
+    "HuggingFaceH4/ultrafeedback_binarized": 639,
+    "Post-training-Data-Flywheel/AutoIF-instruct-61k": 518,
+    "meta-math/MetaMathQA": 195,
+    "mlabonne/lmsys-arena-human-preference-55k-sharegpt": 601,
+    "mlabonne/ultrachat_200k_sft": 812,
+    "openbmb/UltraInteract_sft": 813,
+    "theblackcat102/evol-codealpaca-v1": 1086
+  },
+  "stable_source_turn_address": "(source_row, zero-based user_ordinal)",
+  "started_utc": "2026-12-03T00:08:29.491257+00:00",
+  "status": "verified_cpu_reserve",
+  "target_tokenizer": {
+    "chat_template.jinja": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+    "tokenizer.json": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+    "tokenizer_config.json": "98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc"
+  },
+  "training_authorized": false,
+  "training_shards": {
+    "counts": {
+      "0": 480,
+      "1": 480,
+      "2": 480,
+      "3": 480,
+      "4": 480,
+      "5": 480,
+      "6": 480,
+      "7": 480,
+      "8": 480,
+      "9": 480
+    },
+    "final_test_in_training": 0,
+    "logical_fields": [],
+    "physical_membership_read": true,
+    "status": "verified",
+    "validation_in_training": 0
+  },
+  "type": "Independent CPU reserve readback",
+  "unproven": []
+}

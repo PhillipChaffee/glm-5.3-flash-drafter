@@ -1,0 +1,36 @@
+"""Constants shared by the detached fixed-200 continuation host and the remote entry point."""
+from decimal import Decimal as D
+
+RUN = "batch001-first200-native-tail-v1"
+PRIOR_RUN = "batch001-first200-native-calibration-v2"
+PRIOR_VOLUME_NAME = "glm53-batch001-first200-native-calibration-v2"
+PRIOR_VOLUME_ID = "vo-SjvlCK2sctxD5aVhfKUOCd"
+PRIOR_CAPTURE = "14e29974-14f0-4815-94e6-314ed29bdeaf"
+PRIOR_MANIFEST = "61bbdf93482ff5c811eb7b1bac1fecdb68c234e56b310ab486116aab831753da"
+PLAN_SHA = "9fa5093525ffc07c0cf85b0d6860edcb881a3af8733d8bedff43aff4c6cf83e9"
+TERMINATED_INPUT_SHA = "924b9adbc88ea1d8ac6f4558a941321dac7f1487d3a2cc46a1aadfd0db883dcd"
+PLAN_NAMES = ("wave-inputs.json", "shard-00.json", "shard-01.json", "provider-terminal-inputs.json")
+RETRY_POLICY = "propose-one-retry-for-every-external-cutoff"
+VOLUME_NAME = "glm53-batch001-first200-native-tail-v1"
+WEIGHTS_NAME = "glm-serve-weights"
+WEIGHTS_ID = "vo-Ui9FEDKtK5wwSZi6rhqj5V"
+IMAGE = "im-fCBjQGbNaxANP6uXkwNCfE"
+OPERATOR_SCOPE = "eda60eab8ee803d9126062bef335d8057d00194093d7b93fe53141c80008cdee"
+WEIGHT_METADATA = "6974f46d7d3640dcf29ea755986e15e6b67cf3abd47fc6ec7a71c7bbc9fbbc17"
+SLOTS = {"tail-shard-00":0, "tail-shard-01":1}
+QUEUES = {"0":"1b55787914243907feef118d0e788d6c16fdd5bf6d032accbd6d636282c8d65b",
+          "1":"2dc98fc891a4015c3d3e75538b3731a1d480620c957a1e1bb3f310a3be5a0e21"}
+FUNCTION_SECONDS, STARTUP_SECONDS, TAIL_SECONDS = 4800,120,35
+SHARD_BYTES = 16*2**30
+RATE = 4*D(".001386")+8*D(".0000131")+96*D(".00000222")
+
+def cost_bound():
+    compute = 2*(FUNCTION_SECONDS+STARTUP_SECONDS+TAIL_SECONDS)*RATE
+    storage, transfer, other = 32*D(".09"), 32*5*D(".04"), D("1")
+    return {"incremental_reservation_usd":"69.00","incremental_bound_usd":str(compute+storage+transfer+other),
+            "compute_ceiling_usd":str(compute),"one_month_storage_usd":str(storage),
+            "transfer_ceiling_usd":str(transfer),"other_usd":str(other),"function_seconds":FUNCTION_SECONDS,
+            "startup_seconds":STARTUP_SECONDS,"tail_seconds":TAIL_SECONDS,"shard_byte_limit":SHARD_BYTES,
+            "maximum_calls_this_run":2,"maximum_gpu_calls_including_precursors":6,"maximum_workers":2,
+            "total_pilot_usd":"108.00","cumulative_experiment_usd":"148.59","detach":True,"retries":0,
+            "ten_worker_authorized":False}
